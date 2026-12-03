@@ -110,6 +110,9 @@ pub enum VoiceEvent {
         event_id: Option<String>,
         auto: bool,
     },
+    /// A moderator removed this program from the room. The room is closed and
+    /// not rejoined; joining again is allowed at once.
+    Kicked,
     /// The socket dropped, which ended the room on the hub; the SDK is
     /// joining again with a fresh key.
     Rejoining,
@@ -735,6 +738,18 @@ fn handle_event(core: &Arc<Core>, ev: Event) {
                     lock(&core.state).may_speak = true;
                     core.emit(VoiceEvent::TalkGranted);
                 }
+                // The hub already dropped us: no voice_leave, and no rejoin.
+                "voice_kicked" => {
+                    let mut st = lock(&core.state);
+                    if raw["channel_id"].as_str() != Some(st.channel_id.as_str()) {
+                        return;
+                    }
+                    st.in_room = false;
+                    st.conn = None;
+                    drop(st);
+                    core.emit(VoiceEvent::Kicked);
+                    let _ = core.cmd.send(Cmd::Leave);
+                }
                 "voice_move" => core.emit(VoiceEvent::MoveRequested {
                     target_channel_id: str_of(&raw, "target_channel_id").to_string(),
                     target_channel_name: str_of(&raw, "target_channel_name").to_string(),
@@ -1128,6 +1143,10 @@ impl Voice {
     /// `voice_leave`, then the audio session closes. Closing the session alone
     /// would not leave the roster.
     pub async fn leave(&self) -> Result<()> {
+        // The room already ended (a kick): there is nothing to leave.
+        if self.core.cmd.is_closed() {
+            return Ok(());
+        }
         let (channel_id, was_speaking, conn) = {
             let mut st = lock(&self.core.state);
             st.in_room = false;

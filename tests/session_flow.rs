@@ -3,7 +3,7 @@
 //! `examples/smoke.rs`.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -27,6 +27,8 @@ struct Mock {
     me_app_503s: AtomicU32,
     ws_conns: AtomicU32,
     resumes: Mutex<Vec<i64>>,
+    /// A kick, ban or leave: the hub refuses every new login.
+    refuse_logins: AtomicBool,
 }
 
 type Shared = Arc<Mock>;
@@ -65,6 +67,9 @@ async fn challenge(State(m): State<Shared>) -> Response {
 async fn verify(State(m): State<Shared>, Json(body): Json<Value>) -> Response {
     if body["signature"].as_str().map_or(0, str::len) != 128 {
         return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if m.refuse_logins.load(Ordering::SeqCst) {
+        return (StatusCode::FORBIDDEN, "banned").into_response();
     }
     let n = m.logins.fetch_add(1, Ordering::SeqCst) + 1;
     let token = format!("tok-{n}");
@@ -190,6 +195,7 @@ async fn spawn(caps: &[&'static str], challenge_429s: u32, me_app_503s: u32) -> 
         me_app_503s: AtomicU32::new(me_app_503s),
         ws_conns: AtomicU32::new(0),
         resumes: Mutex::new(Vec::new()),
+        refuse_logins: AtomicBool::new(false),
     });
     let app = Router::new()
         .route("/info", get(info))
@@ -211,6 +217,7 @@ async fn spawn(caps: &[&'static str], challenge_429s: u32, me_app_503s: u32) -> 
 fn fast() -> ConnectOptions {
     ConnectOptions {
         invite_code: None,
+        certifications: Vec::new(),
         retry: RetryPolicy {
             max_attempts: 4,
             base: Duration::from_millis(5),
@@ -337,4 +344,39 @@ async fn websocket_reconnects_and_resumes_from_the_last_seq() {
     );
     assert_eq!(*mock.resumes.lock().unwrap(), vec![2]);
     assert_eq!(events.last_seq(), Some(3));
+}
+
+#[tokio::test]
+async fn websocket_stops_for_good_when_the_hub_refuses_a_fresh_login() {
+    let (url, mock) = spawn(&["apps.register"], 0, 0).await;
+    let client = connect(&url).await;
+    let mut events = client.events(EventsOptions::default());
+    let first = tokio::time::timeout(Duration::from_secs(10), events.next()).await;
+    assert!(matches!(first, Ok(Some(Ok(Event::Hello { .. })))));
+    // The first connection closes on its own; the hub has dropped the session.
+    *mock.valid_token.lock().unwrap() = "revoked".into();
+    mock.refuse_logins.store(true, Ordering::SeqCst);
+
+    let ended = loop {
+        match tokio::time::timeout(Duration::from_secs(10), events.next())
+            .await
+            .expect("stream ends in time")
+        {
+            Some(Ok(_)) => continue,
+            other => break other,
+        }
+    };
+    assert!(matches!(
+        ended,
+        Some(Err(Error::Status { status: 403, .. }))
+    ));
+    assert!(
+        events.next().await.is_none(),
+        "no reconnect after the refusal"
+    );
+    assert_eq!(
+        *client.state().borrow(),
+        wavvon_sdk::ConnectionState::Closed
+    );
+    assert_eq!(mock.ws_conns.load(Ordering::SeqCst), 1);
 }

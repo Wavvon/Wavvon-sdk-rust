@@ -25,6 +25,10 @@ use crate::store::{MemoryStore, StateStore};
 pub struct ConnectOptions {
     /// Spent only when the hub is `invite_only` and this identity is new.
     pub invite_code: Option<String>,
+    /// Certificates presented at every login, from issuers the hub trusts, for
+    /// its fast lane past the lobby and approval. The hub confirms each one
+    /// with its issuer.
+    pub certifications: Vec<serde_json::Value>,
     pub retry: RetryPolicy,
     /// Where DH pins, DM ratchet sessions and group chains live. In memory
     /// when unset, so a restart forgets them (see [`StateStore`]).
@@ -62,6 +66,7 @@ struct Inner {
     http: reqwest::Client,
     identity: Identity,
     invite_code: Option<String>,
+    certifications: Vec<serde_json::Value>,
     retry: RetryPolicy,
     session: Session,
     api: generated::Client,
@@ -103,6 +108,7 @@ impl Client {
                 http,
                 identity,
                 invite_code: opts.invite_code,
+                certifications: opts.certifications,
                 retry: opts.retry,
                 session,
                 api,
@@ -385,6 +391,9 @@ impl Client {
             });
             if let Some(code) = &self.inner.invite_code {
                 body["invite_code"] = json!(code);
+            }
+            if !self.inner.certifications.is_empty() {
+                body["certifications"] = json!(self.inner.certifications);
             }
             let resp = self
                 .execute(Method::POST, "/auth/verify", &[], Some(&body), false)
