@@ -484,16 +484,19 @@ impl Client {
 
     /// Register before opening the event stream: the hub pushes `hub_event`
     /// only to a socket whose identity already had a profile when it connected.
+    ///
+    /// On a hub without `apps.needs`, `profile.needs` is left out and the
+    /// rest of the profile is still registered.
     pub async fn put_app_profile(&self, profile: &AppProfile) -> Result<AppRegistration> {
         self.require(caps::APPS_REGISTER)?;
-        self.json(
-            Method::PUT,
-            "/me/app/profile",
-            &[],
-            Some(&to_value(profile)?),
-            true,
-        )
-        .await
+        let mut body = to_value(profile)?;
+        if !self.capabilities().has(caps::APPS_NEEDS) {
+            if let Some(o) = body.as_object_mut() {
+                o.remove("needs");
+            }
+        }
+        self.json(Method::PUT, "/me/app/profile", &[], Some(&body), true)
+            .await
     }
 
     pub async fn put_app_commands(&self, commands: &[AppCommand]) -> Result<()> {

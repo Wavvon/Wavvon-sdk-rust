@@ -33,6 +33,53 @@ pub struct AppProfile {
     pub requires_camera: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub game: Option<GameLaunchCard>,
+    /// The permissions the program needs to run, so an admin sees what is
+    /// missing. A declaration only: it grants nothing. `None` keeps the
+    /// stored list, an empty list clears it. Left out on a hub without
+    /// `apps.needs`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub needs: Option<Vec<AppNeed>>,
+}
+
+/// One permission a program says it needs. `channel_id` is allowed only on a
+/// permission with a channel dimension (`hub_and_channel` in `GET /permissions`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppNeed {
+    /// An id from `GET /permissions`.
+    pub permission: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
+}
+
+impl AppNeed {
+    /// A need across the whole hub.
+    pub fn hub(permission: impl Into<String>) -> Self {
+        Self {
+            permission: permission.into(),
+            channel_id: None,
+        }
+    }
+
+    /// A need in one channel only.
+    pub fn channel(permission: impl Into<String>, channel_id: impl Into<String>) -> Self {
+        Self {
+            permission: permission.into(),
+            channel_id: Some(channel_id.into()),
+        }
+    }
+}
+
+/// A declared need as the hub reports it back.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct AppNeedStatus {
+    pub permission: String,
+    #[serde(default)]
+    pub channel_id: Option<String>,
+    #[serde(default)]
+    pub channel_name: Option<String>,
+    /// True when the program's roles already give it this permission (in that
+    /// channel, when one is named).
+    pub held: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -74,6 +121,9 @@ pub struct AppRegistration {
     pub homepage_url: Option<String>,
     #[serde(default)]
     pub commands: Vec<AppCommand>,
+    /// `None` on a hub without `apps.needs`.
+    #[serde(default)]
+    pub needs: Option<Vec<AppNeedStatus>>,
 }
 
 // ---- what the hub POSTs to webhook_url ----
