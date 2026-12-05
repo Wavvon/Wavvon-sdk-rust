@@ -15,7 +15,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures::StreamExt;
 use serde_json::{json, Value};
-use wavvon_sdk::apps::AppProfile;
+use wavvon_sdk::apps::{AppNeed, AppNeedStatus, AppProfile};
 use wavvon_sdk::retry::RetryPolicy;
 use wavvon_sdk::{Client, ConnectOptions, Error, Event, EventsOptions, Identity};
 
@@ -29,6 +29,7 @@ struct Mock {
     resumes: Mutex<Vec<i64>>,
     /// A kick, ban or leave: the hub refuses every new login.
     refuse_logins: AtomicBool,
+    profile: Mutex<Option<Value>>,
 }
 
 type Shared = Arc<Mock>;
@@ -84,11 +85,28 @@ async fn me_app(State(m): State<Shared>, h: HeaderMap) -> Response {
     if take_one(&m.me_app_503s) {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    (StatusCode::NOT_FOUND, "No app registered for this identity").into_response()
+    if m.profile.lock().unwrap().is_none() {
+        return (StatusCode::NOT_FOUND, "No app registered for this identity").into_response();
+    }
+    Json(registration()).into_response()
 }
 
-async fn always_503() -> StatusCode {
-    StatusCode::SERVICE_UNAVAILABLE
+fn registration() -> Value {
+    json!({
+        "pubkey": "me", "name": "Echo", "commands": [],
+        "needs": [
+            { "permission": "messages.send", "held": true },
+            { "permission": "messages.manage", "channel_id": "c1", "channel_name": "general", "held": false }
+        ]
+    })
+}
+
+async fn put_profile(State(m): State<Shared>, h: HeaderMap, Json(b): Json<Value>) -> Response {
+    if !authed(&m, &h) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    *m.profile.lock().unwrap() = Some(b);
+    Json(registration()).into_response()
 }
 
 async fn me_events(Query(q): Query<HashMap<String, String>>) -> Response {
@@ -196,13 +214,14 @@ async fn spawn(caps: &[&'static str], challenge_429s: u32, me_app_503s: u32) -> 
         ws_conns: AtomicU32::new(0),
         resumes: Mutex::new(Vec::new()),
         refuse_logins: AtomicBool::new(false),
+        profile: Mutex::new(None),
     });
     let app = Router::new()
         .route("/info", get(info))
         .route("/auth/challenge", post(challenge))
         .route("/auth/verify", post(verify))
         .route("/me/app", get(me_app))
-        .route("/me/app/profile", axum::routing::put(always_503))
+        .route("/me/app/profile", axum::routing::put(put_profile))
         .route("/me/events", get(me_events))
         .route("/channels/{id}/messages", post(post_message))
         .route("/users", get(users))
@@ -286,6 +305,52 @@ async fn missing_capability_is_a_typed_error_before_any_request() {
         .unwrap_err();
     assert!(matches!(err, Error::UnsupportedByHub(c) if c == "apps.register"));
     assert!(matches!(client.users(2), Err(Error::UnsupportedByHub(_))));
+}
+
+#[tokio::test]
+async fn needs_are_declared_only_to_a_hub_that_advertises_apps_needs() {
+    let needs = vec![
+        AppNeed::hub("messages.send"),
+        AppNeed::channel("messages.manage", "c1"),
+    ];
+    let profile = AppProfile {
+        name: "Echo".into(),
+        needs: Some(needs),
+        ..Default::default()
+    };
+
+    let (url, mock) = spawn(&["apps.register", "apps.needs"], 0, 0).await;
+    let client = connect(&url).await;
+    assert!(client.app_registration().await.unwrap().is_none());
+    client.put_app_profile(&profile).await.unwrap();
+    assert_eq!(
+        mock.profile.lock().unwrap().clone().unwrap(),
+        json!({
+            "name": "Echo",
+            "needs": [
+                { "permission": "messages.send" },
+                { "permission": "messages.manage", "channel_id": "c1" }
+            ]
+        })
+    );
+    let read = client.app_registration().await.unwrap().unwrap();
+    assert_eq!(
+        read.needs.unwrap()[1],
+        AppNeedStatus {
+            permission: "messages.manage".into(),
+            channel_id: Some("c1".into()),
+            channel_name: Some("general".into()),
+            held: false,
+        }
+    );
+
+    let (url, old) = spawn(&["apps.register"], 0, 0).await;
+    let client = connect(&url).await;
+    client.put_app_profile(&profile).await.unwrap();
+    assert_eq!(
+        old.profile.lock().unwrap().clone().unwrap(),
+        json!({ "name": "Echo" })
+    );
 }
 
 #[tokio::test]

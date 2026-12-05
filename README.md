@@ -30,7 +30,7 @@ a C compiler and cmake).
 ## Quick start
 
 ```rust
-use wavvon_sdk::apps::AppProfile;
+use wavvon_sdk::apps::{AppNeed, AppProfile};
 use wavvon_sdk::{Client, ConnectOptions, Event, EventsOptions, Identity};
 
 #[tokio::main]
@@ -41,7 +41,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Register before opening the socket: hub_event is pushed only to a socket
     // whose identity already had a profile when it connected.
-    client.put_app_profile(&AppProfile { name: "echo".into(), ..Default::default() }).await?;
+    client
+        .put_app_profile(&AppProfile {
+            name: "echo".into(),
+            // What the program needs to run, so an admin sees what is missing. Grants nothing.
+            needs: Some(vec![AppNeed::hub("messages.send")]),
+            ..Default::default()
+        })
+        .await?;
 
     let me = client.public_key();
     let mut events = client.events(EventsOptions::default());
@@ -70,7 +77,8 @@ A fuller bot with a slash command is `examples/echo_bot.rs`.
 | Keyset pager as a `Stream` (`Client::users`) | `pager` |
 | WebSocket loop: seq tracking, `resume`, `replay_unavailable` surfaced, `Event::Unknown { raw }` | `Client::events` |
 | HTTP polling `GET /me/events` | `Client::poll_events` (cursor = last `seq`) |
-| App registration | `Client::put_app_profile`, `put_app_commands`, `put_app_subscriptions` |
+| App registration | `Client::put_app_profile`, `put_app_commands`, `put_app_subscriptions`, `app_registration` |
+| Declared permission needs, read back with `held` per entry | `AppProfile::needs`, `AppRegistration::needs` |
 | Slash/component dispatch verifier, invocation decoding, reply shapes | `webhooks::verify_dispatch`, `apps` |
 | Outgoing-webhook verifier (HKDF + HMAC) | `webhooks::verify_outgoing_webhook` |
 | Invite-directory listing: publish and remove this program's signed `wavvon.identity` listing | `publish_listing`, `unpublish_listing`, `directory` |
@@ -84,6 +92,7 @@ A fuller bot with a slash command is `examples/echo_bot.rs`.
 | Feature | Capability |
 |---|---|
 | `put_app_profile`, `put_app_commands`, `put_app_subscriptions`, `app_registration` | `apps.register` (and a role holding it) |
+| `needs` in `put_app_profile` (left out, not refused, on a hub without it) | `apps.needs` |
 | `Client::users` paging | `list.cursor` |
 | Other `limit` + `cursor` lists (via the generated client) | `list.cursor.lists` |
 | `join_voice` | `channels.voice` (and a `voice_wt_url` in `voice_joined`) |
