@@ -90,7 +90,7 @@ async fn main() -> Out {
     .await?;
 
     // No key published by C: encrypting to it is refused, never downgraded.
-    let to_c = a.dms().create_conversation(&[c.public_key()]).await?;
+    let to_c = a.dms().create_conversation(&c.public_key()).await?;
     match a.dms().send_text(&to_c.id, "secret").await {
         Err(Error::RecipientHasNoKey { .. }) => println!("no DH key: refused, nothing sent"),
         other => return Err(format!("expected RecipientHasNoKey, got {other:?}").into()),
@@ -104,7 +104,7 @@ async fn main() -> Out {
     );
 
     // 1:1: A starts the ratchet, B answers, A ratchets forward.
-    let conv = a.dms().create_conversation(&[b.public_key()]).await?;
+    let conv = a.dms().create_conversation(&b.public_key()).await?;
     let (da, db) = (a.dms(), b.dms());
     a.dms().send_text(&conv.id, "hello B").await?;
     a.dms().send_text(&conv.id, "second").await?;
@@ -149,29 +149,6 @@ async fn main() -> Out {
         .count();
     assert!(again >= 3, "history re-read lost messages");
     println!("1:1 double ratchet: round trip, reply, ratchet step, re-read");
-
-    // Group: C publishes now, so it is in the distribution.
-    c.publish_dh_key().await?;
-    let group = a
-        .dms()
-        .create_conversation(&[b.public_key(), c.public_key()])
-        .await?;
-    let sent = a.dms().send_text(&group.id, "hello group").await?;
-    let dist = sent
-        .distribution
-        .ok_or("first group send must distribute")?;
-    assert_eq!(dist.delivered.len(), 2, "{:?}", dist.skipped);
-    for member in [&b, &c] {
-        let got = member.dms().poll(&group.id).await?;
-        let texts: Vec<_> = got.iter().map(text).collect::<Result<_, _>>()?;
-        assert_eq!(texts, ["hello group"]);
-    }
-    a.dms().rotate_group_key(&group.id).await?;
-    a.dms().send_text(&group.id, "after rotation").await?;
-    let got = c.dms().poll(&group.id).await?;
-    let texts: Vec<_> = got.iter().map(text).collect::<Result<_, _>>()?;
-    assert_eq!(texts, ["after rotation"]);
-    println!("group sender keys: distribute, read, rotate, read");
 
     let clear = a
         .dms()

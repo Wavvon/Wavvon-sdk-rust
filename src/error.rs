@@ -73,10 +73,6 @@ pub enum DmError {
     NoSession,
     #[error("more than 1000 skipped messages")]
     TooManySkipped,
-    #[error("no sender key from {sender} at version {version}")]
-    KeyNotFound { sender: String, version: u32 },
-    #[error("the sender's chain was already advanced past this message")]
-    ChainAdvancedPastMessage,
     #[error("{0}")]
     Crypto(String),
 }

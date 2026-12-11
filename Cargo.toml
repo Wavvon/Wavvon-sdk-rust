@@ -25,7 +25,7 @@ futures = "0.3"
 tokio = { version = "1.53.3", features = ["rt", "time", "sync", "macros", "net"] }
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 ed25519-dalek = "3.0.0"
-wavvon-identity = { version = "0.7.0", git = "https://github.com/Wavvon/Wavvon-server", rev = "1583b09004e7b927ae28123d65cddfa4a7762d1b" }
+wavvon-identity = { version = "0.8.0", git = "https://github.com/Wavvon/Wavvon-server", rev = "42b4741840760d98080c461b6fadfd80b67047ca" }
 hex = "0.4.3"
 x25519-dalek = "3"
 hmac = "0.13.0"

@@ -199,49 +199,6 @@ fn signed_dm_envelopes() {
             s(&i["dh_pubkey"]),
         ),
     );
-    let i = vectors.vector("group_dm_envelope")["inputs"].clone();
-    check_signed(
-        &vectors,
-        "group_dm_envelope",
-        group_dm_envelope_signing_bytes(
-            s(&i["conversation_id"]),
-            n32(&i["sender_key_version"]),
-            n32(&i["iteration"]),
-            s(&i["ciphertext"]),
-            s(&i["nonce"]),
-        ),
-    );
-    let i = vectors.vector("sender_key_dist")["inputs"].clone();
-    let recipients: Vec<(String, String)> = i["recipients"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| (s(&r[0]).to_string(), s(&r[1]).to_string()))
-        .collect();
-    check_signed(
-        &vectors,
-        "sender_key_dist",
-        sender_key_dist_signing_bytes(s(&i["conversation_id"]), n32(&i["version"]), &recipients),
-    );
-    let i = vectors.vector("dm_member_change")["inputs"].clone();
-    let list = |k: &str| -> Vec<String> {
-        i[k].as_array()
-            .unwrap()
-            .iter()
-            .map(|x| s(x).to_string())
-            .collect()
-    };
-    check_signed(
-        &vectors,
-        "dm_member_change",
-        dm_member_change_signing_bytes(
-            s(&i["conversation_id"]),
-            s(&i["actor"]),
-            &list("added"),
-            &list("removed"),
-            i["timestamp"].as_u64().unwrap(),
-        ),
-    );
     let i = vectors.vector("federated_plaintext_dm_v2")["inputs"].clone();
     let members: Vec<String> = i["members"]
         .as_array()
@@ -333,34 +290,4 @@ fn dr_session() {
     let (step_rk, step_ckr) = dr_kdf_rk(&alice.rk, &dr_dh(&a_eph, &x_pub(&b_eph)));
     assert_eq!(hex::encode(step_rk), want("reply_step_rk"));
     assert_eq!(hex::encode(step_ckr), want("reply_step_ckr"));
-}
-
-#[test]
-fn group_ratchet_and_key_wrap() {
-    use wavvon_identity::dm::*;
-    let Some(vectors) = load() else { return };
-    let v = vectors.vector("group_ratchet");
-    let i = &v["inputs"];
-    let ck = b32(&i["chain_key"]);
-    let it = n32(&i["iteration"]);
-    assert_eq!(hex::encode(group_msg_key(&ck, it)), s(&v["message_key"]));
-    assert_eq!(
-        hex::encode(group_next_chain_key(&ck, it)),
-        s(&v["next_chain_key"])
-    );
-    let (ct, nonce, _) = group_message_seal(&ck, it, s(&i["plaintext"]).as_bytes()).unwrap();
-    assert_eq!(hex::encode(nonce), s(&v["nonce"]));
-    assert_eq!(hex::encode(&ct), s(&v["ciphertext"]));
-
-    let v = vectors.vector("group_key_wrap");
-    let i = &v["inputs"];
-    let (a, a_pub) = dh_pair(&i["sender_seed"]);
-    let (b, b_pub) = dh_pair(&i["recipient_seed"]);
-    let conv = s(&i["conversation_id"]);
-    let nonce: [u8; 12] = unhex(&i["nonce"]).try_into().unwrap();
-    let (chain, iteration) = (b32(&i["chain_key"]), n32(&i["iteration"]));
-    let wrapped = group_key_wrap(&a, &b_pub, conv, &chain, iteration, &nonce).unwrap();
-    assert_eq!(hex::encode(&wrapped), s(&v["ciphertext"]));
-    let back = group_key_unwrap(&b, &a_pub, conv, &nonce, &wrapped).unwrap();
-    assert_eq!(back, (chain, iteration));
 }

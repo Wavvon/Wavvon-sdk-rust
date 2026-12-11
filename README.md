@@ -84,8 +84,8 @@ A fuller bot with a slash command is `examples/echo_bot.rs`.
 | Invite-directory listing: publish and remove this program's signed `wavvon.identity` listing | `publish_listing`, `unpublish_listing`, `directory` |
 | Mini-app host side | `EventSender::announce_mini_app`, `send_to_player`, `Event::MiniAppMessage` |
 | Voice: join, 20 ms-paced `send_opus` / `send_pcm`, mute, deafen, proximity, key rotation, rejoin on a dropped socket (features `voice`, `voice-pcm`) | `Client::join_voice`, `voice::Voice` |
-| E2E DMs: publish the DH key, send double-ratchet v2, read v2 and v1, group sender keys, signature checks incl. `signer_cert`; never a silent plaintext fallback | `Client::publish_dh_key`, `Client::dms()` |
-| DH pins, ratchet sessions and group chains behind a store trait (in-memory default) | `StateStore`, `ConnectOptions::store` |
+| E2E DMs: publish the DH key, send double-ratchet v2, read v2 and v1 (1:1 only), signature checks incl. `signer_cert`; never a silent plaintext fallback | `Client::publish_dh_key`, `Client::dms()` |
+| DH pins and ratchet sessions behind a store trait (in-memory default) | `StateStore`, `ConnectOptions::store` |
 
 ### Capabilities each feature needs
 
@@ -96,7 +96,6 @@ A fuller bot with a slash command is `examples/echo_bot.rs`.
 | `Client::users` paging | `list.cursor` |
 | Other `limit` + `cursor` lists (via the generated client) | `list.cursor.lists` |
 | `join_voice` | `channels.voice` (and a `voice_wt_url` in `voice_joined`) |
-| Signed membership changes in `Dms::add_members` / `leave` | `dms.group.signedmembers` |
 | v2 signed plaintext in `Dms::send_plaintext` | `dms.plaintext.v2` |
 | A hub that sends `X-Wavvon-Signature-V1` (the verifiers require it) | `webhooks.signedtimestamp` |
 
