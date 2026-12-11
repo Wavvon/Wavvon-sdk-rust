@@ -1,5 +1,5 @@
-//! Where the SDK keeps state it must not lose: DH pins, DM ratchet sessions
-//! and group sender chains. The default is in memory; a program that wants the
+//! Where the SDK keeps state it must not lose: DH pins and DM ratchet
+//! sessions. The default is in memory; a program that wants the
 //! state to survive a restart plugs in its own storage.
 
 use std::collections::HashMap;
@@ -10,8 +10,7 @@ use std::sync::Mutex;
 pub struct StoreError(pub String);
 
 /// A byte-valued key/value store. Keys are opaque strings the SDK chooses
-/// (`dh-pin/<pubkey>`, `dr/<conv>`, `group-own/<conv>`,
-/// `group-peer/<conv>/<sender>/<version>`); values are JSON.
+/// (`dh-pin/<pubkey>`, `dr/<conv>`); values are JSON.
 ///
 /// Losing DM ratchet state leaves the conversations it belongs to unreadable,
 /// so a persistent implementation should make `put` durable before it returns.

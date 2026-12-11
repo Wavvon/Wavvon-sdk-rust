@@ -30,7 +30,7 @@ pub struct ConnectOptions {
     /// with its issuer.
     pub certifications: Vec<serde_json::Value>,
     pub retry: RetryPolicy,
-    /// Where DH pins, DM ratchet sessions and group chains live. In memory
+    /// Where DH pins and DM ratchet sessions live. In memory
     /// when unset, so a restart forgets them (see [`StateStore`]).
     pub store: Option<Arc<dyn StateStore>>,
 }

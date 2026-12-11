@@ -33,10 +33,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Event::Dm {
                 conversation_id, ..
             } => conversation_id,
-            other => {
-                dms.handle_event(&other).await?;
-                continue;
-            }
+            _ => continue,
         };
         for message in dms.poll(&conv).await? {
             if message.sender == me {

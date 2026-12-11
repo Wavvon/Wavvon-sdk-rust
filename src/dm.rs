@@ -1,5 +1,5 @@
 //! End-to-end encrypted DMs for a program (sdk-dm.md): 1:1 double ratchet
-//! (v2 send, v2 and v1 receive) and group sender keys. The crypto is
+//! (v2 send, v2 and v1 receive); direct messages are 1:1 only. The crypto is
 //! `wavvon_identity::dm`; this module keeps the sessions and drives the REST
 //! endpoints. Nothing here ever falls back to plaintext: that is the separate,
 //! explicit [`Dms::send_plaintext`].
@@ -13,15 +13,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use wavvon_identity::dm as crypto;
 use wavvon_identity::{
-    dm_envelope_signing_bytes, dm_member_change_signing_bytes, dr_envelope_signing_bytes,
-    federated_plaintext_dm_signing_bytes, federated_plaintext_dm_v2_signing_bytes,
-    group_dm_envelope_signing_bytes, sender_key_dist_signing_bytes, verify_signature, SubkeyCert,
+    dm_envelope_signing_bytes, dr_envelope_signing_bytes, federated_plaintext_dm_signing_bytes,
+    federated_plaintext_dm_v2_signing_bytes, verify_signature, SubkeyCert,
 };
 
-use crate::client::{encode, ok_or_status, Client};
+use crate::client::{encode, Client};
 use crate::dh::key32;
 use crate::error::{DmError, Error, Result};
-use crate::events::Event;
 use crate::store::{get_json, put_json, StateStore};
 
 const MAX_SKIP: usize = 1000;
@@ -74,7 +72,7 @@ impl DmPlaintext {
 #[derive(Clone, Debug, Deserialize)]
 pub struct Conversation {
     pub id: String,
-    /// `"dm"` for 1:1, `"group"` otherwise.
+    /// `"dm"`: direct messages are 1:1 only.
     pub conv_type: String,
     pub members: Vec<String>,
 }
@@ -93,21 +91,10 @@ pub struct DmMessage {
     pub content: Result<DmPlaintext>,
 }
 
-/// Who got a group sender key and who was skipped (no DH key, a changed key).
-/// A skipped member cannot read messages under that key.
-#[derive(Debug)]
-pub struct Distribution {
-    pub version: u32,
-    pub delivered: Vec<String>,
-    pub skipped: Vec<(String, Error)>,
-}
-
 #[derive(Debug)]
 pub struct Sent {
     pub id: String,
     pub created_at: i64,
-    /// Set when this send created the group sender key first.
-    pub distribution: Option<Distribution>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -132,8 +119,6 @@ struct Row {
     attachments: Vec<Value>,
     #[serde(default)]
     encrypted_envelope: Option<Value>,
-    #[serde(default)]
-    group_encrypted_envelope: Option<Value>,
 }
 
 // ---------------------------------------------------------------------------
@@ -282,23 +267,6 @@ impl DrSession {
 }
 
 // ---------------------------------------------------------------------------
-// Group sender chains
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Serialize, Deserialize)]
-struct GroupOwn {
-    version: u32,
-    chain_key: String,
-    iteration: u32,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-struct GroupPeer {
-    chain_key: String,
-    iteration: u32,
-}
-
-// ---------------------------------------------------------------------------
 // Envelope checks
 // ---------------------------------------------------------------------------
 
@@ -312,18 +280,7 @@ fn verify_envelope(conv: &str, env: &Value, sender: &str) -> std::result::Result
     if text("sender_pubkey") != sender {
         return Err(bad);
     }
-    let signed = if env.get("sender_key_version").is_some() {
-        let (Some(version), Some(iteration)) = (int("sender_key_version"), int("iteration")) else {
-            return Err(bad);
-        };
-        group_dm_envelope_signing_bytes(
-            conv,
-            version,
-            iteration,
-            text("ciphertext_hex"),
-            text("nonce_hex"),
-        )
-    } else if env["v"].as_u64() == Some(2) {
+    let signed = if env["v"].as_u64() == Some(2) {
         let (Some(index), Some(prev)) = (int("message_index"), int("prev_count")) else {
             return Err(bad);
         };
@@ -355,6 +312,10 @@ fn verify_envelope(conv: &str, env: &Value, sender: &str) -> std::result::Result
         }
     };
     verify_signature(&signer, &signed, &sig).map_err(|_| DmError::NotSignedBySender)
+}
+
+fn is_direct(c: &Conversation) -> bool {
+    c.conv_type == "dm" && c.members.len() == 2
 }
 
 fn parse_plaintext(bytes: &[u8]) -> std::result::Result<DmPlaintext, DmError> {
@@ -451,20 +412,23 @@ impl Dms {
             let n = page.len();
             out.extend(page);
             if !paged || n < 500 {
+                // Direct messages are 1:1 only: a group an older hub still
+                // holds is not listed.
+                out.retain(is_direct);
                 return Ok(out);
             }
         }
     }
 
-    /// `members` are the others; the hub adds the caller. A 1:1 with a
-    /// member you already talk to is returned, not duplicated.
-    pub async fn create_conversation(&self, members: &[String]) -> Result<Conversation> {
+    /// A direct conversation with `member`; the hub adds the caller. One
+    /// with a member you already talk to is returned, not duplicated.
+    pub async fn create_conversation(&self, member: &str) -> Result<Conversation> {
         self.client
             .json(
                 Method::POST,
                 "/conversations",
                 &[],
-                Some(&json!({ "members": members })),
+                Some(&json!({ "members": [member] })),
                 true,
             )
             .await
@@ -474,23 +438,18 @@ impl Dms {
         self.send(conv, &DmPlaintext::text(text)).await
     }
 
-    /// Encrypts and sends: the double ratchet in a 1:1, the sender-key chain
-    /// in a group. Fails with `RecipientHasNoKey` or `DhKeyChanged` rather
-    /// than ever sending in the clear.
+    /// Encrypts with the double ratchet and sends. Fails with
+    /// `RecipientHasNoKey` or `DhKeyChanged` rather than ever sending in the
+    /// clear.
     pub async fn send(&self, conv: &str, message: &DmPlaintext) -> Result<Sent> {
         let _guard = self.client.dm_shared().lock.lock().await;
         let c = self.conversation(conv).await?;
+        if !is_direct(&c) {
+            return Err(DmError::Malformed("not a direct conversation".into()).into());
+        }
         let plaintext = serde_json::to_vec(message).map_err(|e| Error::Request(e.to_string()))?;
-        let (body, distribution) = if c.conv_type == "dm" {
-            (self.seal_dr(&c, &plaintext).await?, None)
-        } else {
-            self.seal_group(&c, &plaintext).await?
-        };
-        let created = self.post_message(conv, &body).await?;
-        Ok(Sent {
-            distribution,
-            ..created
-        })
+        let body = self.seal_dr(&c, &plaintext).await?;
+        self.post_message(conv, &body).await
     }
 
     /// The explicit, signed plaintext DM. Whether to ever call it is the
@@ -542,7 +501,6 @@ impl Dms {
         Ok(Sent {
             id: v["id"].as_str().unwrap_or_default().to_string(),
             created_at: v["created_at"].as_i64().unwrap_or_default(),
-            distribution: None,
         })
     }
 
@@ -588,205 +546,6 @@ impl Dms {
             "message_index": index,
             "prev_count": prev,
         }}))
-    }
-
-    // ---- group send ----
-
-    async fn seal_group(
-        &self,
-        c: &Conversation,
-        plaintext: &[u8],
-    ) -> Result<(Value, Option<Distribution>)> {
-        let own_key = format!("group-own/{}", c.id);
-        let (mut own, distribution) = match get_json::<GroupOwn>(self.store(), &own_key)? {
-            Some(o) => (o, None),
-            None => {
-                let (own, dist) = self.new_chain(c, 1).await?;
-                (own, Some(dist))
-            }
-        };
-        let iteration = own.iteration;
-        let (ct, nonce, next) =
-            crypto::group_message_seal(&h32(&own.chain_key)?, iteration, plaintext)
-                .map_err(crypto_err)?;
-        let version = own.version;
-        own.chain_key = hex::encode(next);
-        own.iteration += 1;
-        put_json(self.store(), &own_key, &own)?;
-        let (ct_hex, nonce_hex) = (hex::encode(ct), hex::encode(nonce));
-        let signature = self
-            .client
-            .identity()
-            .sign_hex(&group_dm_envelope_signing_bytes(
-                &c.id, version, iteration, &ct_hex, &nonce_hex,
-            ));
-        Ok((
-            json!({ "group_encrypted_envelope": {
-                "sender_pubkey": self.me(),
-                "conv_id": c.id,
-                "sender_key_version": version,
-                "iteration": iteration,
-                "ciphertext_hex": ct_hex,
-                "nonce_hex": nonce_hex,
-                "signature_hex": signature,
-            }}),
-            distribution,
-        ))
-    }
-
-    /// A fresh chain at `version`, distributed to every other member, stored
-    /// once the hub accepted the distribution.
-    async fn new_chain(&self, c: &Conversation, version: u32) -> Result<(GroupOwn, Distribution)> {
-        let own = GroupOwn {
-            version,
-            chain_key: hex::encode(random32()),
-            iteration: 0,
-        };
-        let dist = self.distribute(c, &own).await?;
-        put_json(self.store(), &format!("group-own/{}", c.id), &own)?;
-        Ok((own, dist))
-    }
-
-    async fn distribute(&self, c: &Conversation, own: &GroupOwn) -> Result<Distribution> {
-        let me = self.me();
-        let my_dh = self.client.identity().dh_secret();
-        let chain_key = h32(&own.chain_key)?;
-        let (mut delivered, mut skipped, mut blobs, mut pairs) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        for member in c.members.iter().filter(|m| **m != me) {
-            let their = match self.client.peer_dh_key(member).await {
-                Ok(k) => k,
-                Err(e) if per_message(&e) => {
-                    skipped.push((member.clone(), e));
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
-            let mut nonce = [0u8; 12];
-            rand::rng().fill(&mut nonce);
-            let wrapped = hex::encode(
-                crypto::group_key_wrap(&my_dh, &their, &c.id, &chain_key, own.iteration, &nonce)
-                    .map_err(crypto_err)?,
-            );
-            blobs.push(json!({
-                "recipient_pubkey": member,
-                "wrapped_key_hex": wrapped,
-                "wrap_nonce_hex": hex::encode(nonce),
-                "iteration": own.iteration,
-            }));
-            pairs.push((member.clone(), wrapped));
-            delivered.push(member.clone());
-        }
-        let signature = self
-            .client
-            .identity()
-            .sign_hex(&sender_key_dist_signing_bytes(&c.id, own.version, &pairs));
-        let resp = self
-            .client
-            .execute(
-                Method::PUT,
-                &format!("/conversations/{}/sender-keys", encode(&c.id)),
-                &[],
-                Some(&json!({
-                    "sender_key_version": own.version,
-                    "recipients": blobs,
-                    "signature_hex": signature,
-                })),
-                true,
-            )
-            .await?;
-        ok_or_status(resp).await?;
-        Ok(Distribution {
-            version: own.version,
-            delivered,
-            skipped,
-        })
-    }
-
-    /// New sender key (`version + 1`), re-distributed to the members now in
-    /// the conversation, so someone who left cannot read what follows. Earlier
-    /// messages stay readable: peers keep a chain per version.
-    pub async fn rotate_group_key(&self, conv: &str) -> Result<Distribution> {
-        let _guard = self.client.dm_shared().lock.lock().await;
-        let c = self.conversation(conv).await?;
-        let old = get_json::<GroupOwn>(self.store(), &format!("group-own/{conv}"))?;
-        Ok(self
-            .new_chain(&c, old.map_or(1, |o| o.version + 1))
-            .await?
-            .1)
-    }
-
-    /// Rotates the sender key on `dm_member_changed` when this program has
-    /// one for that conversation; a no-op for every other event. Call it with
-    /// the events you read, or call [`Dms::rotate_group_key`] yourself.
-    pub async fn handle_event(&self, event: &Event) -> Result<Option<Distribution>> {
-        let Event::DmMemberChanged {
-            conversation_id, ..
-        } = event
-        else {
-            return Ok(None);
-        };
-        if get_json::<GroupOwn>(self.store(), &format!("group-own/{conversation_id}"))?.is_none() {
-            return Ok(None);
-        }
-        self.rotate_group_key(conversation_id).await.map(Some)
-    }
-
-    /// The signed membership change the hub's `dms.group.signedmembers`
-    /// wants; `None` on a hub without it.
-    fn signed_change(&self, conv: &str, added: &[String], removed: &[String]) -> Option<Value> {
-        if !self.client.capabilities().has("dms.group.signedmembers") {
-            return None;
-        }
-        let issued_at = unix_now();
-        let signing = dm_member_change_signing_bytes(conv, &self.me(), added, removed, issued_at);
-        Some(json!({
-            "issued_at": issued_at,
-            "signature": self.client.identity().sign_hex(&signing),
-        }))
-    }
-
-    /// Adds members (one request each, as the hub takes them), then rotates
-    /// the sender key if this program holds one.
-    pub async fn add_members(&self, conv: &str, members: &[String]) -> Result<()> {
-        for member in members {
-            let mut body = json!({ "public_key": member });
-            if let Some(signed) = self.signed_change(conv, std::slice::from_ref(member), &[]) {
-                body["signed"] = signed;
-            }
-            let resp = self
-                .client
-                .execute(
-                    Method::POST,
-                    &format!("/conversations/{}/members", encode(conv)),
-                    &[],
-                    Some(&body),
-                    true,
-                )
-                .await?;
-            ok_or_status(resp).await?;
-        }
-        if get_json::<GroupOwn>(self.store(), &format!("group-own/{conv}"))?.is_some() {
-            self.rotate_group_key(conv).await?;
-        }
-        Ok(())
-    }
-
-    /// Leaves a group. The hub lets a member remove only themselves.
-    pub async fn leave(&self, conv: &str) -> Result<()> {
-        let me = self.me();
-        let body = self.signed_change(conv, &[], std::slice::from_ref(&me));
-        let resp = self
-            .client
-            .execute(
-                Method::DELETE,
-                &format!("/conversations/{}/members/{}", encode(conv), encode(&me)),
-                &[],
-                body.as_ref(),
-                true,
-            )
-            .await?;
-        ok_or_status(resp).await.map(|_| ())
     }
 
     // ---- receive ----
@@ -882,7 +641,7 @@ impl Dms {
     }
 
     async fn read_row(&self, conv: &str, row: Row) -> Result<DmMessage> {
-        let encrypted = row.encrypted_envelope.is_some() || row.group_encrypted_envelope.is_some();
+        let encrypted = row.encrypted_envelope.is_some();
         let content = match self.open_row(conv, &row).await {
             Err(e) if !per_message(&e) => return Err(e),
             other => other,
@@ -921,12 +680,6 @@ impl Dms {
                 self.open_v1(conv, env)?
             };
             parse_plaintext(&bytes)?
-        } else if let Some(env) = &row.group_encrypted_envelope {
-            verify_envelope(conv, env, &row.sender)?;
-            if row.sender == self.me() {
-                return Err(DmError::OwnMessage.into());
-            }
-            parse_plaintext(&self.open_group(conv, env, &row.sender).await?)?
         } else {
             DmPlaintext {
                 content: row.content.clone().unwrap_or_default(),
@@ -983,86 +736,6 @@ impl Dms {
         )?;
         put_json(self.store(), &key, &session)?;
         Ok(plain)
-    }
-
-    async fn open_group(&self, conv: &str, env: &Value, sender: &str) -> Result<Vec<u8>> {
-        let version = u32_field(env, "sender_key_version")?;
-        let iteration = u32_field(env, "iteration")?;
-        let key = format!("group-peer/{conv}/{sender}/{version}");
-        let mut chain = get_json::<GroupPeer>(self.store(), &key)?;
-        if chain.is_none() {
-            self.refresh_sender_keys(conv).await?;
-            chain = get_json(self.store(), &key)?;
-        }
-        let chain = chain.ok_or_else(|| DmError::KeyNotFound {
-            sender: sender.to_string(),
-            version,
-        })?;
-        if chain.iteration > iteration {
-            return Err(DmError::ChainAdvancedPastMessage.into());
-        }
-        crypto::group_message_open(
-            &h32(&chain.chain_key)?,
-            chain.iteration,
-            iteration,
-            &hex_field(env, "nonce_hex")?,
-            &hex_field(env, "ciphertext_hex")?,
-        )
-        .map_err(|_| DmError::DecryptionFailed.into())
-    }
-
-    /// Unwraps the sender keys the hub holds for this program and stores the
-    /// ones not held yet. A sender whose DH key is missing or changed is
-    /// skipped: its messages then report `KeyNotFound`.
-    async fn refresh_sender_keys(&self, conv: &str) -> Result<()> {
-        let entries: Vec<Value> = self
-            .client
-            .json(
-                Method::GET,
-                &format!("/conversations/{}/sender-keys", encode(conv)),
-                &[],
-                None,
-                true,
-            )
-            .await?;
-        let my_dh = self.client.identity().dh_secret();
-        for e in entries {
-            let (Some(sender), Some(version), Some(wrapped), Some(nonce)) = (
-                e["sender_pubkey"].as_str(),
-                e["sender_key_version"].as_u64(),
-                e["wrapped_key_hex"]
-                    .as_str()
-                    .and_then(|h| hex::decode(h).ok()),
-                e["wrap_nonce_hex"]
-                    .as_str()
-                    .and_then(|h| hex::decode(h).ok()),
-            ) else {
-                continue;
-            };
-            let key = format!("group-peer/{conv}/{sender}/{version}");
-            if self.store().get(&key)?.is_some() {
-                continue;
-            }
-            let their = match self.client.peer_dh_key(sender).await {
-                Ok(k) => k,
-                Err(e) if per_message(&e) => continue,
-                Err(e) => return Err(e),
-            };
-            let Ok((chain_key, iteration)) =
-                crypto::group_key_unwrap(&my_dh, &their, conv, &nonce, &wrapped)
-            else {
-                continue;
-            };
-            put_json(
-                self.store(),
-                &key,
-                &GroupPeer {
-                    chain_key: hex::encode(chain_key),
-                    iteration,
-                },
-            )?;
-        }
-        Ok(())
     }
 }
 
