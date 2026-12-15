@@ -23,7 +23,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 futures = "0.3"
 tokio = { version = "1.53.3", features = ["rt", "time", "sync", "macros", "net"] }
-tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect"] }
 ed25519-dalek = "3.0.0"
 wavvon-identity = { version = "0.8.0", git = "https://github.com/Wavvon/Wavvon-server", rev = "42b4741840760d98080c461b6fadfd80b67047ca" }
 hex = "0.4.3"
@@ -41,6 +41,9 @@ url = { version = "2", optional = true }
 audiopus = { version = "0.2", optional = true }
 
 [features]
+default = ["webpki-roots"]
+webpki-roots = ["tokio-tungstenite/rustls-tls-webpki-roots"]
+native-roots = ["tokio-tungstenite/rustls-tls-native-roots"]
 axum = ["dep:axum"]
 voice = ["dep:str0m", "dep:url"]
 voice-pcm = ["voice", "dep:audiopus"]

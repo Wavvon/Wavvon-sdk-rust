@@ -27,6 +27,11 @@ data channel through `str0m`, on hubs with `voice.webrtc`; Opus passthrough; DTL
 builds C code); `voice-pcm` adds `send_pcm` and decoded PCM on receive (links libopus through `audiopus`, which needs
 a C compiler and cmake).
 
+TLS roots: REST (reqwest) always verifies through the platform verifier, so a hub behind a corporate CA installed in the
+OS store works. The WebSocket trusts the bundled Mozilla roots by default (feature `webpki-roots`); feature
+`native-roots` also loads the platform's root certificates for it (`rustls-native-certs`). For the OS store only,
+use `default-features = false, features = ["native-roots"]`.
+
 ## Quick start
 
 ```rust
