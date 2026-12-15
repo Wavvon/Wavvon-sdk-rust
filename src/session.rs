@@ -17,11 +17,20 @@ impl Session {
     }
 }
 
+tokio::task_local! {
+    /// Set by [`Client::call`](crate::Client::call) around one attempt so the
+    /// pre-hook can tell it which method the generated request used.
+    pub(crate) static SENT_METHOD: std::sync::Arc<std::sync::Mutex<Option<reqwest::Method>>>;
+}
+
 /// Pre-hook of the generated client: adds `Authorization: Bearer`.
 pub(crate) async fn attach_bearer(
     session: &Session,
     request: &mut reqwest::Request,
 ) -> Result<(), String> {
+    let _ = SENT_METHOD.try_with(|m| {
+        *m.lock().unwrap_or_else(|e| e.into_inner()) = Some(request.method().clone());
+    });
     if let Some(token) = session.get() {
         let value = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
             .map_err(|e| e.to_string())?;
