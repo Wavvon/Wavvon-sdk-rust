@@ -16,14 +16,19 @@ same. Run `rustup update stable` first; toolchain skew breaks clippy.
 
 - `src/generated/` is progenitor output from Wavvon-docs `openapi.yaml`. **Never edit by hand.** `SPEC_COMMIT` holds
   the docs commit. Regenerate with `cargo xtask generate [docs] [--ref <ref>]`.
-- `xtask/` is the generator. The only in-memory spec change left drops the multipart operations
-  (`POST /channels/{id}/upload`, `POST /stickers/packs/{id}/stickers`, `POST /soundboard`), which progenitor cannot generate; it prints what it dropped.
+- `xtask/` is the generator. The only in-memory spec change left drops the operations with a non-JSON body
+  (`POST /channels/{id}/upload`, `POST /stickers/packs/{id}/stickers`, `POST /soundboard`, `POST /hub/themes`,
+  `PUT /hub/themes/{id}`, `PUT /hub/languages`), which progenitor cannot generate; it prints what it dropped.
   A spec gap belongs in Wavvon-docs, not in a new patch here.
 - `src/session.rs`: the bearer token shared with the generated client (its pre-hook).
 - `src/client.rs`, `src/ws.rs`: session, retry, re-auth, paging, registration, the WebSocket task.
 - `src/auth.rs`, `src/webhooks.rs`: thin wrappers over `wavvon-identity` (Wavvon-server `crates/identity`,
   Apache-2.0 since 2026-10-18, a git dependency pinned by rev until it is on crates.io) for the signing bytes, the
   webhook key and HMAC, and the header names. Bump the rev to pick up a wire-format change.
+- `src/directory.rs`: signed invite-directory listings (`publish_listing`); the document matches the Wavvon clients' builder byte for byte.
+- `src/dm.rs`, `src/dh.rs`, `src/store.rs`: E2E DMs (ratchet, sender keys), the DH key (publish, verify, pin) and the
+  state store trait. `tests/conformance_dm_voice.rs` asserts the DM and voice vectors.
+- `src/voice/` (features `voice`, `voice-pcm`): a program in a voice room; `examples/smoke_voice.rs` is its real-hub check.
 - `tests/conformance.rs`: byte equality against `wire-vectors.json` (Wavvon-server owns it). Never copy the file in.
 - `tests/session_flow.rs`: retry, re-auth and resume against an in-process fake hub.
   `examples/smoke.rs` is the real-hub check.
@@ -42,9 +47,8 @@ same. Run `rustup update stable` first; toolchain skew breaks clippy.
 
 ## Facts that cost time
 
-- `tagged-v2` (Wavvon-server#294) signs the hub key from `/info`, never one from the challenge response. Its bytes
-  are mirrored in `src/auth.rs` because `wavvon-identity` 0.4.0 (which has `bound_auth_challenge_signing_bytes`) is
-  not on crates.io yet; once it is, bump the dependency and call it instead.
+- `tagged-v2` (Wavvon-server#294) signs the hub key from `/info`, never one from the challenge response;
+  `wavvon_identity::bound_auth_challenge_signing_bytes` builds the bytes.
 - The challenge is **hex**: decode it and sign the bytes. The OpenAPI text saying "UTF-8 bytes of the string" is stale.
 - `hub_event` and `resume` work only on a socket whose identity had an app profile when it connected: register first.
 - The hub answers `app_join` itself; the host side is `app_announce`/`app_dismiss` plus `mini_app_message`.
@@ -55,8 +59,10 @@ same. Run `rustup update stable` first; toolchain skew breaks clippy.
 
 Bump `version` in `Cargo.toml` on `develop`, open a PR from `develop` to
 `main`; a maintainer merges it with a merge commit. `.github/workflows/release.yml`
-then runs on `main`: if tag `v<version>` does not exist it runs the check,
-publishes to crates.io through trusted publishing (`rust-lang/crates-io-auth-action`
+then runs on `main`: if tag `v<version>` does not exist a `build` job with no
+credentials runs the check and `cargo package`; a separate `publish` job (environment
+`release`, the only one holding `id-token: write`) runs `cargo publish --no-verify`, so no
+dependency code runs while it holds the token. It publishes to crates.io through trusted publishing (`rust-lang/crates-io-auth-action`
 exchanges the workflow's OIDC identity for a short-lived token; nothing is
 stored), tags the commit and creates the GitHub release. A version already on
 crates.io is only tagged. The `wavvon-identity` dependency carries both a

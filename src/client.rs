@@ -19,12 +19,20 @@ use crate::generated;
 use crate::pager::pager;
 use crate::retry::{classify, RetryPolicy, Verdict};
 use crate::session::Session;
+use crate::store::{MemoryStore, StateStore};
 
 #[derive(Clone, Debug, Default)]
 pub struct ConnectOptions {
     /// Spent only when the hub is `invite_only` and this identity is new.
     pub invite_code: Option<String>,
+    /// Certificates presented at every login, from issuers the hub trusts, for
+    /// its fast lane past the lobby and approval. The hub confirms each one
+    /// with its issuer.
+    pub certifications: Vec<serde_json::Value>,
     pub retry: RetryPolicy,
+    /// Where DH pins and DM ratchet sessions live. In memory
+    /// when unset, so a restart forgets them (see [`StateStore`]).
+    pub store: Option<Arc<dyn StateStore>>,
 }
 
 /// What a program can observe about its session.
@@ -58,12 +66,15 @@ struct Inner {
     http: reqwest::Client,
     identity: Identity,
     invite_code: Option<String>,
+    certifications: Vec<serde_json::Value>,
     retry: RetryPolicy,
     session: Session,
     api: generated::Client,
     info: RwLock<(String, Capabilities)>,
     reauth: Mutex<()>,
     state: watch::Sender<ConnectionState>,
+    pub(crate) store: Arc<dyn StateStore>,
+    pub(crate) dm: crate::dm::Shared,
 }
 
 /// A session with one hub. Cheap to clone; clones share the session.
@@ -97,17 +108,34 @@ impl Client {
                 http,
                 identity,
                 invite_code: opts.invite_code,
+                certifications: opts.certifications,
                 retry: opts.retry,
                 session,
                 api,
                 info: RwLock::new((String::new(), Capabilities::default())),
                 reauth: Mutex::new(()),
                 state,
+                store: opts
+                    .store
+                    .unwrap_or_else(|| Arc::new(MemoryStore::default())),
+                dm: crate::dm::Shared::default(),
             }),
         };
         client.refresh_info().await?;
         client.login().await?;
         Ok(client)
+    }
+
+    pub(crate) fn identity(&self) -> &Identity {
+        &self.inner.identity
+    }
+
+    pub(crate) fn store(&self) -> &dyn StateStore {
+        self.inner.store.as_ref()
+    }
+
+    pub(crate) fn dm_shared(&self) -> &crate::dm::Shared {
+        &self.inner.dm
     }
 
     pub fn public_key(&self) -> String {
@@ -253,7 +281,7 @@ impl Client {
 
     /// One request with the retry rules. A 429 or 5xx never comes back as an
     /// answer; a 401 on an authenticated call re-authenticates once.
-    async fn execute(
+    pub(crate) async fn execute(
         &self,
         method: Method,
         path: &str,
@@ -302,7 +330,7 @@ impl Client {
         })
     }
 
-    async fn json<T: DeserializeOwned>(
+    pub(crate) async fn json<T: DeserializeOwned>(
         &self,
         method: Method,
         path: &str,
@@ -363,6 +391,9 @@ impl Client {
             });
             if let Some(code) = &self.inner.invite_code {
                 body["invite_code"] = json!(code);
+            }
+            if !self.inner.certifications.is_empty() {
+                body["certifications"] = json!(self.inner.certifications);
             }
             let resp = self
                 .execute(Method::POST, "/auth/verify", &[], Some(&body), false)
@@ -453,16 +484,19 @@ impl Client {
 
     /// Register before opening the event stream: the hub pushes `hub_event`
     /// only to a socket whose identity already had a profile when it connected.
+    ///
+    /// On a hub without `apps.needs`, `profile.needs` is left out and the
+    /// rest of the profile is still registered.
     pub async fn put_app_profile(&self, profile: &AppProfile) -> Result<AppRegistration> {
         self.require(caps::APPS_REGISTER)?;
-        self.json(
-            Method::PUT,
-            "/me/app/profile",
-            &[],
-            Some(&to_value(profile)?),
-            true,
-        )
-        .await
+        let mut body = to_value(profile)?;
+        if !self.capabilities().has(caps::APPS_NEEDS) {
+            if let Some(o) = body.as_object_mut() {
+                o.remove("needs");
+            }
+        }
+        self.json(Method::PUT, "/me/app/profile", &[], Some(&body), true)
+            .await
     }
 
     pub async fn put_app_commands(&self, commands: &[AppCommand]) -> Result<()> {
@@ -606,6 +640,12 @@ impl EventSender {
         self.tx.send(msg).await.map_err(|_| Error::Closed)
     }
 
+    /// Queues without waiting, for callers that cannot await. A full queue
+    /// is `Closed` and the message is not sent.
+    pub fn try_send(&self, msg: ClientMessage) -> Result<()> {
+        self.tx.try_send(msg).map_err(|_| Error::Closed)
+    }
+
     /// Needed only for channels created after the socket connected.
     pub async fn subscribe(&self, channel_id: &str) -> Result<()> {
         self.send(ClientMessage::Subscribe {
@@ -659,7 +699,7 @@ fn to_value<T: Serialize>(v: &T) -> Result<Value> {
     serde_json::to_value(v).map_err(|e| Error::Request(e.to_string()))
 }
 
-fn encode(segment: &str) -> String {
+pub(crate) fn encode(segment: &str) -> String {
     segment
         .bytes()
         .map(|b| match b {
@@ -671,7 +711,7 @@ fn encode(segment: &str) -> String {
         .collect()
 }
 
-async fn ok_or_status(resp: reqwest::Response) -> Result<reqwest::Response> {
+pub(crate) async fn ok_or_status(resp: reqwest::Response) -> Result<reqwest::Response> {
     if resp.status().is_success() {
         return Ok(resp);
     }

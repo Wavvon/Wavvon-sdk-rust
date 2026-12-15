@@ -3,7 +3,7 @@ members = [".", "xtask"]
 
 [package]
 name = "wavvon-sdk"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Rust SDK for Wavvon hubs: write bots and apps (tier 1)"
@@ -25,8 +25,9 @@ futures = "0.3"
 tokio = { version = "1.53.3", features = ["rt", "time", "sync", "macros", "net"] }
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 ed25519-dalek = "3.0.0"
-wavvon-identity = { version = "0.1.0", git = "https://github.com/Wavvon/Wavvon-server", rev = "14918c02314c4808a95514181e0e00bb2cae2e72" }
+wavvon-identity = { version = "0.8.0", git = "https://github.com/Wavvon/Wavvon-server", rev = "42b4741840760d98080c461b6fadfd80b67047ca" }
 hex = "0.4.3"
+x25519-dalek = "3"
 hmac = "0.13.0"
 sha2 = "0.11.1"
 base64 = "0.23.1"
@@ -34,11 +35,18 @@ rand = "0.10.3"
 thiserror = "2.0.21"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "json"], optional = true }
 uuid = { version = "1.26.1", features = ["serde"] }
+chrono = { version = "0.4", default-features = false, features = ["serde"] }
+str0m = { version = "0.25", optional = true, default-features = false, features = ["aws-lc-rs"] }
+url = { version = "2", optional = true }
+audiopus = { version = "0.2", optional = true }
 
 [features]
 axum = ["dep:axum"]
+voice = ["dep:str0m", "dep:url"]
+voice-pcm = ["voice", "dep:audiopus"]
 
 [dev-dependencies]
+ogg = "0.9"
 axum = { version = "0.8.9", features = ["ws"] }
 tokio = { version = "1.53.3", features = ["rt-multi-thread", "macros", "time", "net"] }
 
@@ -48,6 +56,14 @@ doctest = false
 [[example]]
 name = "echo_bot"
 required-features = ["axum"]
+
+[[example]]
+name = "voice_ogg"
+required-features = ["voice"]
+
+[[example]]
+name = "smoke_voice"
+required-features = ["voice-pcm"]
 
 [[example]]
 name = "smoke"

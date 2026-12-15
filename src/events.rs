@@ -91,6 +91,20 @@ pub enum Event {
     },
     /// A player's mini-app session talking to this program (`from_pubkey` set).
     MiniAppMessage(MiniAppMessage),
+    /// A DM arrived. For an encrypted one `content` is the placeholder
+    /// `[encrypted]`: fetch and decrypt with [`Dms::poll`](crate::Dms::poll).
+    Dm {
+        conversation_id: String,
+        sender: String,
+        sender_name: Option<String>,
+        content: String,
+        timestamp: i64,
+    },
+    DmMemberChanged {
+        conversation_id: String,
+        added: Vec<String>,
+        removed: Vec<String>,
+    },
     Unknown {
         raw: Value,
     },
@@ -162,6 +176,24 @@ impl Event {
             channel_id: String,
         }
 
+        #[derive(Deserialize)]
+        struct Dm {
+            conversation_id: String,
+            sender: String,
+            #[serde(default)]
+            sender_name: Option<String>,
+            content: String,
+            timestamp: i64,
+        }
+        #[derive(Deserialize)]
+        struct DmMemberChanged {
+            conversation_id: String,
+            #[serde(default)]
+            added: Vec<String>,
+            #[serde(default)]
+            removed: Vec<String>,
+        }
+
         fn parse<T: serde::de::DeserializeOwned>(v: &Value) -> Option<T> {
             serde_json::from_value(v.clone()).ok()
         }
@@ -207,6 +239,20 @@ impl Event {
                 app_id: m.app_id,
                 channel_id: m.channel_id,
             }),
+            Some("dm") => parse::<Dm>(&raw).map(|m| Event::Dm {
+                conversation_id: m.conversation_id,
+                sender: m.sender,
+                sender_name: m.sender_name,
+                content: m.content,
+                timestamp: m.timestamp,
+            }),
+            Some("dm_member_changed") => {
+                parse::<DmMemberChanged>(&raw).map(|m| Event::DmMemberChanged {
+                    conversation_id: m.conversation_id,
+                    added: m.added,
+                    removed: m.removed,
+                })
+            }
             Some("mini_app_message") => parse::<MiniAppMessage>(&raw).map(Event::MiniAppMessage),
             _ => None,
         };
@@ -238,6 +284,40 @@ pub enum ClientMessage {
         #[serde(skip_serializing_if = "Option::is_none")]
         to_pubkey: Option<String>,
     },
+    #[serde(rename = "voice_join")]
+    VoiceJoin { channel_id: String },
+    #[serde(rename = "voice_leave")]
+    VoiceLeave { channel_id: String },
+    /// Binds the WebRTC voice transport with the token from `voice_joined`.
+    #[serde(rename = "voice_rtc_offer")]
+    VoiceRtcOffer { token: String, sdp: String },
+    #[serde(rename = "voice_speaking")]
+    VoiceSpeaking { channel_id: String, speaking: bool },
+    #[serde(rename = "voice_key_offer")]
+    VoiceKeyOffer {
+        channel_id: String,
+        bundles: Vec<VoiceKeyBundle>,
+    },
+    #[serde(rename = "voice_position_update")]
+    VoicePositionUpdate { zone_id: String, position: Vec<f64> },
+    #[serde(rename = "voice_zone_create")]
+    VoiceZoneCreate {
+        zone_id: String,
+        name: String,
+        coordinate_system: String,
+        attenuation: Value,
+        auth_mode: String,
+    },
+    #[serde(rename = "voice_zone_destroy")]
+    VoiceZoneDestroy { zone_id: String },
+}
+
+/// One wrapped voice sender key for one recipient (`voice_key_offer`).
+#[derive(Clone, Debug, Serialize)]
+pub struct VoiceKeyBundle {
+    pub recipient_pubkey: String,
+    pub ciphertext_hex: String,
+    pub nonce_hex: String,
 }
 
 #[cfg(test)]

@@ -3,7 +3,7 @@
 //! `examples/smoke.rs`.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -15,7 +15,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures::StreamExt;
 use serde_json::{json, Value};
-use wavvon_sdk::apps::AppProfile;
+use wavvon_sdk::apps::{AppNeed, AppNeedStatus, AppProfile};
 use wavvon_sdk::retry::RetryPolicy;
 use wavvon_sdk::{Client, ConnectOptions, Error, Event, EventsOptions, Identity};
 
@@ -27,6 +27,9 @@ struct Mock {
     me_app_503s: AtomicU32,
     ws_conns: AtomicU32,
     resumes: Mutex<Vec<i64>>,
+    /// A kick, ban or leave: the hub refuses every new login.
+    refuse_logins: AtomicBool,
+    profile: Mutex<Option<Value>>,
 }
 
 type Shared = Arc<Mock>;
@@ -66,6 +69,9 @@ async fn verify(State(m): State<Shared>, Json(body): Json<Value>) -> Response {
     if body["signature"].as_str().map_or(0, str::len) != 128 {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    if m.refuse_logins.load(Ordering::SeqCst) {
+        return (StatusCode::FORBIDDEN, "banned").into_response();
+    }
     let n = m.logins.fetch_add(1, Ordering::SeqCst) + 1;
     let token = format!("tok-{n}");
     *m.valid_token.lock().unwrap() = token.clone();
@@ -79,11 +85,28 @@ async fn me_app(State(m): State<Shared>, h: HeaderMap) -> Response {
     if take_one(&m.me_app_503s) {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    (StatusCode::NOT_FOUND, "No app registered for this identity").into_response()
+    if m.profile.lock().unwrap().is_none() {
+        return (StatusCode::NOT_FOUND, "No app registered for this identity").into_response();
+    }
+    Json(registration()).into_response()
 }
 
-async fn always_503() -> StatusCode {
-    StatusCode::SERVICE_UNAVAILABLE
+fn registration() -> Value {
+    json!({
+        "pubkey": "me", "name": "Echo", "commands": [],
+        "needs": [
+            { "permission": "messages.send", "held": true },
+            { "permission": "messages.manage", "channel_id": "c1", "channel_name": "general", "held": false }
+        ]
+    })
+}
+
+async fn put_profile(State(m): State<Shared>, h: HeaderMap, Json(b): Json<Value>) -> Response {
+    if !authed(&m, &h) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    *m.profile.lock().unwrap() = Some(b);
+    Json(registration()).into_response()
 }
 
 async fn me_events(Query(q): Query<HashMap<String, String>>) -> Response {
@@ -190,13 +213,15 @@ async fn spawn(caps: &[&'static str], challenge_429s: u32, me_app_503s: u32) -> 
         me_app_503s: AtomicU32::new(me_app_503s),
         ws_conns: AtomicU32::new(0),
         resumes: Mutex::new(Vec::new()),
+        refuse_logins: AtomicBool::new(false),
+        profile: Mutex::new(None),
     });
     let app = Router::new()
         .route("/info", get(info))
         .route("/auth/challenge", post(challenge))
         .route("/auth/verify", post(verify))
         .route("/me/app", get(me_app))
-        .route("/me/app/profile", axum::routing::put(always_503))
+        .route("/me/app/profile", axum::routing::put(put_profile))
         .route("/me/events", get(me_events))
         .route("/channels/{id}/messages", post(post_message))
         .route("/users", get(users))
@@ -211,11 +236,13 @@ async fn spawn(caps: &[&'static str], challenge_429s: u32, me_app_503s: u32) -> 
 fn fast() -> ConnectOptions {
     ConnectOptions {
         invite_code: None,
+        certifications: Vec::new(),
         retry: RetryPolicy {
             max_attempts: 4,
             base: Duration::from_millis(5),
             cap: Duration::from_millis(20),
         },
+        store: None,
     }
 }
 
@@ -281,6 +308,52 @@ async fn missing_capability_is_a_typed_error_before_any_request() {
 }
 
 #[tokio::test]
+async fn needs_are_declared_only_to_a_hub_that_advertises_apps_needs() {
+    let needs = vec![
+        AppNeed::hub("messages.send"),
+        AppNeed::channel("messages.manage", "c1"),
+    ];
+    let profile = AppProfile {
+        name: "Echo".into(),
+        needs: Some(needs),
+        ..Default::default()
+    };
+
+    let (url, mock) = spawn(&["apps.register", "apps.needs"], 0, 0).await;
+    let client = connect(&url).await;
+    assert!(client.app_registration().await.unwrap().is_none());
+    client.put_app_profile(&profile).await.unwrap();
+    assert_eq!(
+        mock.profile.lock().unwrap().clone().unwrap(),
+        json!({
+            "name": "Echo",
+            "needs": [
+                { "permission": "messages.send" },
+                { "permission": "messages.manage", "channel_id": "c1" }
+            ]
+        })
+    );
+    let read = client.app_registration().await.unwrap().unwrap();
+    assert_eq!(
+        read.needs.unwrap()[1],
+        AppNeedStatus {
+            permission: "messages.manage".into(),
+            channel_id: Some("c1".into()),
+            channel_name: Some("general".into()),
+            held: false,
+        }
+    );
+
+    let (url, old) = spawn(&["apps.register"], 0, 0).await;
+    let client = connect(&url).await;
+    client.put_app_profile(&profile).await.unwrap();
+    assert_eq!(
+        old.profile.lock().unwrap().clone().unwrap(),
+        json!({ "name": "Echo" })
+    );
+}
+
+#[tokio::test]
 async fn a_dead_session_reauthenticates_by_itself() {
     let (url, mock) = spawn(&["apps.register"], 0, 0).await;
     let client = connect(&url).await;
@@ -336,4 +409,39 @@ async fn websocket_reconnects_and_resumes_from_the_last_seq() {
     );
     assert_eq!(*mock.resumes.lock().unwrap(), vec![2]);
     assert_eq!(events.last_seq(), Some(3));
+}
+
+#[tokio::test]
+async fn websocket_stops_for_good_when_the_hub_refuses_a_fresh_login() {
+    let (url, mock) = spawn(&["apps.register"], 0, 0).await;
+    let client = connect(&url).await;
+    let mut events = client.events(EventsOptions::default());
+    let first = tokio::time::timeout(Duration::from_secs(10), events.next()).await;
+    assert!(matches!(first, Ok(Some(Ok(Event::Hello { .. })))));
+    // The first connection closes on its own; the hub has dropped the session.
+    *mock.valid_token.lock().unwrap() = "revoked".into();
+    mock.refuse_logins.store(true, Ordering::SeqCst);
+
+    let ended = loop {
+        match tokio::time::timeout(Duration::from_secs(10), events.next())
+            .await
+            .expect("stream ends in time")
+        {
+            Some(Ok(_)) => continue,
+            other => break other,
+        }
+    };
+    assert!(matches!(
+        ended,
+        Some(Err(Error::Status { status: 403, .. }))
+    ));
+    assert!(
+        events.next().await.is_none(),
+        "no reconnect after the refusal"
+    );
+    assert_eq!(
+        *client.state().borrow(),
+        wavvon_sdk::ConnectionState::Closed
+    );
+    assert_eq!(mock.ws_conns.load(Ordering::SeqCst), 1);
 }

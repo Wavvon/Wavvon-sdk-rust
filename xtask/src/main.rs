@@ -77,8 +77,9 @@ fn main() {
 
 use serde_yaml::{Mapping, Value};
 
-/// Drops the multipart operations progenitor cannot generate
-/// (`POST /channels/{id}/upload`, `POST /stickers/packs/{id}/stickers`, `POST /soundboard`) and reports them.
+/// Drops the operations with a non-JSON body progenitor cannot generate (`POST /channels/{id}/upload`,
+/// `POST /stickers/packs/{id}/stickers`, `POST /soundboard`, `POST /hub/themes`, `PUT /hub/themes/{id}`,
+/// `PUT /hub/languages`) and reports them.
 fn preprocess(spec: &mut Value) -> Vec<String> {
     let Some(Value::Mapping(paths)) = spec.get_mut("paths") else {
         return Vec::new();

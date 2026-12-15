@@ -1,5 +1,11 @@
 # wavvon-sdk (Rust)
 
+[![crates.io](https://img.shields.io/crates/v/wavvon-sdk)](https://crates.io/crates/wavvon-sdk)
+[![docs.rs](https://img.shields.io/docsrs/wavvon-sdk)](https://docs.rs/wavvon-sdk)
+[![CI](https://github.com/Wavvon/Wavvon-sdk-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/Wavvon/Wavvon-sdk-rust/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+[![MSRV](https://img.shields.io/badge/rust-1.88%2B-orange?logo=rust)](Cargo.toml)
+
 Tier 1 of the Wavvon SDK: write a **bot or app** that talks to a [Wavvon](https://github.com/Wavvon) hub.
 A program is a client like any other: a keypair, the same challenge, the same session. There is no bot account.
 
@@ -16,12 +22,15 @@ Not published yet. Use a path or git dependency:
 wavvon-sdk = { git = "https://github.com/Wavvon/Wavvon-sdk-rust", features = ["axum"] }
 ```
 
-Feature `axum` adds a ready webhook endpoint (`wavvon_sdk::axum_handler`).
+Feature `axum` adds a ready webhook endpoint (`wavvon_sdk::axum_handler`). Feature `voice` adds voice (a WebRTC
+data channel through `str0m`, on hubs with `voice.webrtc`; Opus passthrough; DTLS comes from `aws-lc-rs`, which
+builds C code); `voice-pcm` adds `send_pcm` and decoded PCM on receive (links libopus through `audiopus`, which needs
+a C compiler and cmake).
 
 ## Quick start
 
 ```rust
-use wavvon_sdk::apps::AppProfile;
+use wavvon_sdk::apps::{AppNeed, AppProfile};
 use wavvon_sdk::{Client, ConnectOptions, Event, EventsOptions, Identity};
 
 #[tokio::main]
@@ -32,7 +41,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Register before opening the socket: hub_event is pushed only to a socket
     // whose identity already had a profile when it connected.
-    client.put_app_profile(&AppProfile { name: "echo".into(), ..Default::default() }).await?;
+    client
+        .put_app_profile(&AppProfile {
+            name: "echo".into(),
+            // What the program needs to run, so an admin sees what is missing. Grants nothing.
+            needs: Some(vec![AppNeed::hub("messages.send")]),
+            ..Default::default()
+        })
+        .await?;
 
     let me = client.public_key();
     let mut events = client.events(EventsOptions::default());
@@ -61,21 +77,87 @@ A fuller bot with a slash command is `examples/echo_bot.rs`.
 | Keyset pager as a `Stream` (`Client::users`) | `pager` |
 | WebSocket loop: seq tracking, `resume`, `replay_unavailable` surfaced, `Event::Unknown { raw }` | `Client::events` |
 | HTTP polling `GET /me/events` | `Client::poll_events` (cursor = last `seq`) |
-| App registration | `Client::put_app_profile`, `put_app_commands`, `put_app_subscriptions` |
+| App registration | `Client::put_app_profile`, `put_app_commands`, `put_app_subscriptions`, `app_registration` |
+| Declared permission needs, read back with `held` per entry | `AppProfile::needs`, `AppRegistration::needs` |
 | Slash/component dispatch verifier, invocation decoding, reply shapes | `webhooks::verify_dispatch`, `apps` |
 | Outgoing-webhook verifier (HKDF + HMAC) | `webhooks::verify_outgoing_webhook` |
+| Invite-directory listing: publish and remove this program's signed `wavvon.identity` listing | `publish_listing`, `unpublish_listing`, `directory` |
 | Mini-app host side | `EventSender::announce_mini_app`, `send_to_player`, `Event::MiniAppMessage` |
+| Voice: join, 20 ms-paced `send_opus` / `send_pcm`, mute, deafen, proximity, key rotation, rejoin on a dropped socket (features `voice`, `voice-pcm`) | `Client::join_voice`, `voice::Voice` |
+| E2E DMs: publish the DH key, send double-ratchet v2, read v2 and v1 (1:1 only), signature checks incl. `signer_cert`; never a silent plaintext fallback | `Client::publish_dh_key`, `Client::dms()` |
+| DH pins and ratchet sessions behind a store trait (in-memory default) | `StateStore`, `ConnectOptions::store` |
 
 ### Capabilities each feature needs
 
 | Feature | Capability |
 |---|---|
 | `put_app_profile`, `put_app_commands`, `put_app_subscriptions`, `app_registration` | `apps.register` (and a role holding it) |
+| `needs` in `put_app_profile` (left out, not refused, on a hub without it) | `apps.needs` |
 | `Client::users` paging | `list.cursor` |
 | Other `limit` + `cursor` lists (via the generated client) | `list.cursor.lists` |
+| `join_voice` | `channels.voice` (and a `voice_wt_url` in `voice_joined`) |
+| v2 signed plaintext in `Dms::send_plaintext` | `dms.plaintext.v2` |
 | A hub that sends `X-Wavvon-Signature-V1` (the verifiers require it) | `webhooks.signedtimestamp` |
 
 The SDK never compares hub versions. A missing string is `Error::UnsupportedByHub`.
+
+## Listing a program in the directory
+
+A Wavvon directory keeps an invite directory: signed `wavvon.identity`
+listings of people and programs that want to be found and invited
+([invite-directory.md](https://github.com/Wavvon/Wavvon-docs/blob/main/docs/invite-directory.md)).
+`publish_listing` builds the document with `pubkey` from the identity (the
+same bytes the Wavvon clients build), signs it and posts it;
+`unpublish_listing` sends the signed delete. The seed never leaves the process.
+
+```rust
+use wavvon_sdk::{publish_listing, unpublish_listing, Contact, Identity, Listing};
+
+let listing = Listing {
+    tagline: "Repeats what you say".into(),
+    tags: vec!["utility".into()],
+    ..Listing::new("Echo", Contact::HomeHub("https://hub.example".into()))
+};
+let url = publish_listing(&identity, &listing, "https://directory.example").await?;
+unpublish_listing(&identity, "https://directory.example").await?;
+```
+
+`Contact` is one route by construction (`HomeHub` or `Endpoint`). `kind`
+defaults to `Program` and `listed_at` to now: the directory keeps only the
+newest listing per key. A refusal is `Error::Directory { status, reason }`;
+429 and 5xx retry and end as `Error::Transient`. See
+[examples/publish_listing.rs](examples/publish_listing.rs).
+
+## Voice
+
+```rust
+let voice = client.join_voice(&channel_id).await?;   // publishes the DH key, joins, opens the audio session
+voice.send_opus(&packet).await?;                      // one 20 ms Opus packet, held to its slot
+while let Some(ev) = voice.next().await {
+    if let VoiceEvent::Audio(frame) = ev? { /* frame.from, frame.opus, frame.pcm (voice-pcm) */ }
+}
+voice.leave().await?;
+```
+
+The SDK carries audio and judges none of it. Refusals are interop facts: a packet that is not exactly 20 ms (desktop
+cannot decode it), `MayNotSpeak` while talk power is missing. Mute and deafen are local; `VoiceEvent::MoveRequested` is
+a request the program may ignore. The room lives on a WebSocket of its own, so `client.events()` does not repeat voice
+messages. Examples: `examples/voice_ogg.rs` (play an Ogg Opus file), `examples/smoke_voice.rs` (real hub).
+
+## Encrypted DMs
+
+```rust
+client.publish_dh_key().await?;            // once per hub; nobody can encrypt to you without it
+let dms = client.dms();
+let conv = dms.create_conversation(&[peer]).await?;
+dms.send_text(&conv.id, "hello").await?;   // RecipientHasNoKey / DhKeyChanged, never plaintext
+for m in dms.poll(&conv.id).await? { /* m.content is per message */ }
+```
+
+`Event::Dm` says a message arrived; `poll` fetches and decrypts it. A ratchet cannot read what it sent itself, and a
+key is spent once: the SDK keeps decrypted text in a bounded in-memory cache so history can be read again. State
+lives in a `StateStore` (memory by default): lose it and the conversations it belongs to stop being readable.
+Examples: `examples/dm_echo.rs`, `examples/smoke_dm.rs`.
 
 ## Webhook verification (any framework)
 
@@ -101,7 +183,7 @@ the sender names proves nothing. Verify the raw bytes before parsing. The 300 s 
 `../../server/crates/identity/wire-vectors.json`. A missing file fails when `CI` is set and prints a loud skip otherwise.
 
 Pin: the CI workflow fetches the vectors at `WIRE_VECTORS_REF` (`.github/workflows/ci.yml`), currently Wavvon-server
-`78ff4aab3ba905ef4480d02d47f24d63762cc697`; bump it in the PR that takes new vectors. The generated REST code is pinned to the Wavvon-docs commit in `src/generated/SPEC_COMMIT`.
+`0af4f86a7a5b8087064f8b00f2b65bbb579e3797`; bump it in the PR that takes new vectors. The generated REST code is pinned to the Wavvon-docs commit in `src/generated/SPEC_COMMIT`.
 
 ## Regenerating the REST client
 
@@ -123,5 +205,5 @@ invocation.
 
 ## Not here
 
-Tier 2 (E2E DMs, multi-device, home hubs, voice) is a later layer. `/auth/*` always goes to the hub itself, not to a
+Tier 2 (multi-device, home hubs) is a later layer. `/auth/*` always goes to the hub itself, not to a
 farm in front of it.

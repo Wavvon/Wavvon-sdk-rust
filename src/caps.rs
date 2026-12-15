@@ -4,6 +4,7 @@ use crate::error::{Error, Result};
 
 /// Capability strings this SDK branches on (crates/hub/src/capabilities.rs).
 pub const APPS_REGISTER: &str = "apps.register";
+pub const APPS_NEEDS: &str = "apps.needs";
 pub const LIST_CURSOR: &str = "list.cursor";
 pub const LIST_CURSOR_LISTS: &str = "list.cursor.lists";
 pub const WEBHOOKS_SIGNEDTIMESTAMP: &str = "webhooks.signedtimestamp";

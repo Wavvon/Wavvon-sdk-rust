@@ -9,6 +9,9 @@ pub mod auth;
 pub mod axum_handler;
 pub mod caps;
 mod client;
+mod dh;
+pub mod directory;
+pub mod dm;
 pub mod error;
 pub mod events;
 #[rustfmt::skip]
@@ -17,6 +20,9 @@ pub mod generated;
 pub mod pager;
 pub mod retry;
 pub mod session;
+pub mod store;
+#[cfg(feature = "voice")]
+pub mod voice;
 pub mod webhooks;
 mod ws;
 
@@ -25,5 +31,8 @@ pub use caps::Capabilities;
 pub use client::{
     Client, ConnectOptions, ConnectionState, EventSender, EventStream, EventsOptions,
 };
-pub use error::{Error, Result};
+pub use directory::{publish_listing, unpublish_listing, Contact, Listing};
+pub use dm::{DmMessage, DmPlaintext, Dms};
+pub use error::{DmError, Error, Result};
 pub use events::{ClientMessage, Event, HubEvent};
+pub use store::{MemoryStore, StateStore};
