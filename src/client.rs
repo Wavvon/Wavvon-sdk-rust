@@ -17,8 +17,8 @@ use crate::error::{Error, Result};
 use crate::events::{ChatMessage, ClientMessage, Event, HubEvent};
 use crate::generated;
 use crate::pager::pager;
-use crate::retry::{classify, RetryPolicy, Verdict};
-use crate::session::Session;
+use crate::retry::{classify, may_repeat, RetryPolicy, Verdict};
+use crate::session::{Session, SENT_METHOD};
 use crate::store::{MemoryStore, StateStore};
 
 #[derive(Clone, Debug, Default)]
@@ -199,7 +199,9 @@ impl Client {
         self.inner.api.clone()
     }
 
-    /// Runs a generated call with the SDK's retry and re-auth rules:
+    /// Runs a generated call with the SDK's retry and re-auth rules. A POST or
+    /// PATCH is repeated only after a 429; after a 408, a 5xx or a connection
+    /// error it returns `Error::Transient` at once, since the hub may have acted:
     ///
     /// ```ignore
     /// client.call(|api| async move { api.list_channels().send().await }).await?;
@@ -213,9 +215,14 @@ impl Client {
         let policy = self.retry_policy();
         let mut reauthed = false;
         let mut last = String::new();
+        let sent = Arc::new(std::sync::Mutex::new(None));
         for attempt in 0..policy.max_attempts {
             let used = self.token();
-            let (status, detail) = match f(self.rest()).await {
+            let outcome = SENT_METHOD.scope(sent.clone(), f(self.rest())).await;
+            let method = sent.lock().unwrap_or_else(|e| e.into_inner()).take();
+            let repeat =
+                |status: Option<u16>| method.as_ref().is_none_or(|m| may_repeat(m, "", status));
+            let (status, detail) = match outcome {
                 Ok(v) => return Ok(v),
                 Err(generated::Error::ErrorResponse(rv)) => {
                     (rv.status().as_u16(), format!("{:?}", rv.into_inner()))
@@ -242,6 +249,12 @@ impl Client {
                         return Err(Error::Request(e.to_string()));
                     }
                     last = e.to_string();
+                    if !repeat(None) {
+                        return Err(Error::Transient {
+                            attempts: attempt + 1,
+                            last,
+                        });
+                    }
                     self.backoff(attempt).await;
                     continue;
                 }
@@ -265,6 +278,12 @@ impl Client {
                 }
                 Verdict::Retry => {
                     last = format!("HTTP {status}");
+                    if !repeat(Some(status)) {
+                        return Err(Error::Transient {
+                            attempts: attempt + 1,
+                            last,
+                        });
+                    }
                     self.backoff(attempt).await;
                 }
             }
@@ -308,6 +327,12 @@ impl Client {
                 Err(e) if e.is_builder() => return Err(Error::Request(e.to_string())),
                 Err(e) => {
                     last = e.to_string();
+                    if !may_repeat(&method, path, None) {
+                        return Err(Error::Transient {
+                            attempts: attempt + 1,
+                            last,
+                        });
+                    }
                     self.backoff(attempt).await;
                 }
                 Ok(resp) => match classify(resp.status().as_u16()) {
@@ -319,6 +344,12 @@ impl Client {
                     }
                     Verdict::Retry => {
                         last = format!("HTTP {}", resp.status().as_u16());
+                        if !may_repeat(&method, path, Some(resp.status().as_u16())) {
+                            return Err(Error::Transient {
+                                attempts: attempt + 1,
+                                last,
+                            });
+                        }
                         self.backoff(attempt).await;
                     }
                 },

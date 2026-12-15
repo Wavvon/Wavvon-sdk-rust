@@ -50,9 +50,47 @@ pub fn classify(status: u16) -> Verdict {
     }
 }
 
+/// Whether a request that may have reached the hub can be sent again.
+///
+/// POST and PATCH are not idempotent: after a 408, a 5xx or a lost connection
+/// the hub may have acted, so only a 429 (refused before doing anything) is
+/// repeated. `status` is `None` for a send or connection error. The login
+/// exchange is the exception: a challenge or verify sent twice is harmless.
+pub fn may_repeat(method: &reqwest::Method, path: &str, status: Option<u16>) -> bool {
+    let write = matches!(*method, reqwest::Method::POST | reqwest::Method::PATCH);
+    if !write || matches!(path, "/auth/challenge" | "/auth/verify") {
+        return true;
+    }
+    status == Some(429)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writes_repeat_only_after_429() {
+        use reqwest::Method;
+        for m in [Method::POST, Method::PATCH] {
+            assert!(may_repeat(&m, "/x", Some(429)));
+            for s in [Some(408), Some(500), Some(502), Some(503), None] {
+                assert!(!may_repeat(&m, "/x", s), "{m} {s:?}");
+            }
+        }
+        for m in [
+            Method::GET,
+            Method::HEAD,
+            Method::PUT,
+            Method::DELETE,
+            Method::OPTIONS,
+        ] {
+            for s in [Some(408), Some(429), Some(502), None] {
+                assert!(may_repeat(&m, "/x", s));
+            }
+        }
+        assert!(may_repeat(&Method::POST, "/auth/challenge", Some(502)));
+        assert!(may_repeat(&Method::POST, "/auth/verify", None));
+    }
 
     #[test]
     fn transient_statuses_retry_and_401_reauths() {
