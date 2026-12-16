@@ -139,6 +139,14 @@ fn not_now(status: u16, body: &str) -> String {
     }
 }
 
+/// A 408, 429 or 5xx as `Error::Transient` reports it.
+pub(crate) async fn refusal(resp: reqwest::Response) -> (String, Option<HubResponse>) {
+    let status = resp.status().as_u16();
+    let body = resp.bytes().await.map(|b| b.to_vec()).unwrap_or_default();
+    let last = not_now(status, &String::from_utf8_lossy(&body));
+    (last, Some(HubResponse { status, body }))
+}
+
 /// Which token a request carries.
 #[derive(Clone, Copy)]
 enum Auth<'a> {
@@ -444,6 +452,7 @@ impl Client {
         let policy = self.retry_policy();
         let mut reauthed = false;
         let mut last = String::new();
+        let mut answer = None;
         let sent = Arc::new(std::sync::Mutex::new(None));
         for attempt in 0..policy.max_attempts {
             let used = self.token();
@@ -478,10 +487,12 @@ impl Client {
                         return Err(Error::Request(e.to_string()));
                     }
                     last = e.to_string();
+                    answer = None;
                     if !repeat(None) {
                         return Err(Error::Transient {
                             attempts: attempt + 1,
                             last,
+                            answer,
                         });
                     }
                     self.backoff(attempt).await;
@@ -507,10 +518,15 @@ impl Client {
                 }
                 Verdict::Retry => {
                     last = not_now(status, &detail);
+                    answer = Some(HubResponse {
+                        status,
+                        body: detail.into_bytes(),
+                    });
                     if !repeat(Some(status)) {
                         return Err(Error::Transient {
                             attempts: attempt + 1,
                             last,
+                            answer,
                         });
                     }
                     self.backoff(attempt).await;
@@ -520,6 +536,7 @@ impl Client {
         Err(Error::Transient {
             attempts: policy.max_attempts,
             last,
+            answer,
         })
     }
 
@@ -558,6 +575,7 @@ impl Client {
         let url = format!("{base}{path}");
         let mut reauthed = false;
         let mut last = String::new();
+        let mut answer = None;
         for attempt in 0..policy.max_attempts {
             let used = self.token();
             let mut req = self.inner.http.request(method.clone(), &url).query(query);
@@ -577,10 +595,12 @@ impl Client {
                 Err(e) if e.is_builder() => return Err(Error::Request(e.to_string())),
                 Err(e) => {
                     last = e.to_string();
+                    answer = None;
                     if !may_repeat(&method, path, None) {
                         return Err(Error::Transient {
                             attempts: attempt + 1,
                             last,
+                            answer,
                         });
                     }
                     self.backoff(attempt).await;
@@ -594,11 +614,12 @@ impl Client {
                     }
                     Verdict::Retry => {
                         let status = resp.status().as_u16();
-                        last = not_now(status, &resp.text().await.unwrap_or_default());
+                        (last, answer) = refusal(resp).await;
                         if !may_repeat(&method, path, Some(status)) {
                             return Err(Error::Transient {
                                 attempts: attempt + 1,
                                 last,
+                                answer,
                             });
                         }
                         self.backoff(attempt).await;
@@ -609,6 +630,7 @@ impl Client {
         Err(Error::Transient {
             attempts: policy.max_attempts,
             last,
+            answer,
         })
     }
 
@@ -660,6 +682,7 @@ impl Client {
                 return Err(Error::Transient {
                     attempts: 1,
                     last: e.to_string(),
+                    answer: None,
                 })
             }
             Ok(r) => r,
@@ -669,10 +692,12 @@ impl Client {
             Verdict::Answer => {}
             Verdict::Reauth => self.reauth(used).await?,
             Verdict::Retry => {
+                let (last, answer) = refusal(resp).await;
                 return Err(Error::Transient {
                     attempts: 1,
-                    last: not_now(status, &resp.text().await.unwrap_or_default()),
-                })
+                    last,
+                    answer,
+                });
             }
         }
         HubResponse::read(resp).await
@@ -1166,6 +1191,7 @@ impl EventStream {
                 Err(Error::Transient {
                     attempts: 1,
                     last: "socket did not open in time".into(),
+                    answer: None,
                 })
             })
     }
@@ -1320,6 +1346,7 @@ impl HubResponse {
             .map_err(|e| Error::Transient {
                 attempts: 1,
                 last: e.to_string(),
+                answer: None,
             })?
             .to_vec();
         Ok(Self { status, body })

@@ -300,10 +300,12 @@ impl PrefsBlobSync {
                 Some(e) => Error::Transient {
                     attempts: 1,
                     last: e.to_string(),
+                    answer: None,
                 },
                 None => Error::Transient {
                     attempts: 0,
                     last: "no prefs blob target".into(),
+                    answer: None,
                 },
             });
         }

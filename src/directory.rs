@@ -194,6 +194,7 @@ async fn send(
     Err(Error::Transient {
         attempts: policy.max_attempts,
         last,
+        answer: None,
     })
 }
 

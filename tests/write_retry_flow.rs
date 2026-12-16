@@ -324,7 +324,8 @@ async fn a_transient_error_keeps_what_the_hub_said() {
         .await
         .unwrap_err();
     assert!(
-        matches!(&err, Error::Transient { last, .. } if last == "HTTP 502: {}"),
+        matches!(&err, Error::Transient { last, answer: Some(a), .. }
+            if last == "HTTP 502: {}" && a.status == 502 && a.text() == "{}"),
         "{err:?}"
     );
     let (client, _) = setup(&[Reply::Status(502)]).await;
@@ -333,7 +334,8 @@ async fn a_transient_error_keeps_what_the_hub_said() {
         .await
         .unwrap_err();
     assert!(
-        matches!(&err, Error::Transient { last, .. } if last == "HTTP 502: {}"),
+        matches!(&err, Error::Transient { last, answer: Some(a), .. }
+            if last == "HTTP 502: {}" && a.status == 502 && a.text() == "{}"),
         "{err:?}"
     );
 }

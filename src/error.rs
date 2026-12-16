@@ -10,8 +10,14 @@ pub enum Error {
     /// A definitive refusal from a directory, with the reason it gave.
     #[error("directory answered {status}: {reason}")]
     Directory { status: u16, reason: String },
+    /// `answer` is the last 408, 429 or 5xx in full when there was one (a
+    /// slowmode refusal says how long to wait), `None` when nothing answered.
     #[error("no answer from the hub after {attempts} attempts (last: {last})")]
-    Transient { attempts: u32, last: String },
+    Transient {
+        attempts: u32,
+        last: String,
+        answer: Option<crate::client::HubResponse>,
+    },
     #[error("this hub does not advertise the `{0}` capability")]
     UnsupportedByHub(String),
     #[error(transparent)]
