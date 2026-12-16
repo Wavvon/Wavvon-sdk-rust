@@ -418,3 +418,72 @@ fn prefs_blob_key_matches_the_typescript_sdk() {
         "1b9b7050c27e40bccaef1efec2981dfc4b676093619782655a5427c1d08eaedd"
     );
 }
+
+#[test]
+fn home_hub_list() {
+    use wavvon_sdk::home_hub::{build_home_hub_list, verify_home_hub_list};
+    let Some(vectors) = load() else { return };
+    let v = vectors.vector("home_hub_list");
+    let i = &v["inputs"];
+    let hubs = i["hubs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| s(h).to_string())
+        .collect();
+    let list = build_home_hub_list(
+        &seed32(&i["signer_seed"]),
+        hubs,
+        i["issued_at"].as_u64().unwrap(),
+        i["sequence"].as_u64().unwrap(),
+    );
+    assert_eq!(list.master_pubkey, s(&i["master_pubkey"]));
+    assert_eq!(hex::encode(list.to_signing_bytes()), s(&v["signing_bytes"]));
+    assert_eq!(list.signature, s(&v["signature"]));
+    assert!(verify_home_hub_list(&list));
+    let mut bumped = list;
+    bumped.sequence = 2;
+    assert!(!verify_home_hub_list(&bumped));
+}
+
+#[test]
+fn prefs_blob() {
+    use wavvon_sdk::prefs_blob::{build_prefs_blob, verify_prefs_blob};
+    let Some(vectors) = load() else { return };
+    let v = vectors.vector("prefs_blob");
+    let i = &v["inputs"];
+    let blob = build_prefs_blob(
+        &seed32(&i["signer_seed"]),
+        i["blob_version"].as_u64().unwrap(),
+        s(&i["ciphertext"]),
+    )
+    .unwrap();
+    assert_eq!(blob.master_pubkey, s(&i["master_pubkey"]));
+    assert_eq!(
+        hex::encode(blob.to_signing_bytes().unwrap()),
+        s(&v["signing_bytes"])
+    );
+    assert_eq!(blob.signature, s(&v["signature"]));
+    assert!(verify_prefs_blob(&blob));
+    let mut other = blob;
+    other.ciphertext_hex = hex::encode(b"other");
+    assert!(!verify_prefs_blob(&other));
+}
+
+#[test]
+fn a_blob_the_typescript_sdk_encrypted_opens() {
+    use wavvon_sdk::master::{derive_prefs_blob_key, master_seed_from_entropy};
+    use wavvon_sdk::prefs_blob::decrypt_prefs_blob;
+    let master = master_seed_from_entropy(&[
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+        26, 27, 28, 29, 30, 31, 32,
+    ])
+    .unwrap();
+    let ts = "8ad31bc3b1f53df61319997355c5e6f25c4a4bf3c940b4111fcdd19b61b6223a8f4f06d65283c31578b0e7341eb670f7f6d993429b7b5eb5aa05b2cc05052b420347cea9db66fd35e6b8d5dd017d87a3ecf179dc9bf6ff4bb7ac2bad768651c09955f2176234643a1fea10ba3c6a8d4a6ef27698ef43fb7a9eea03de449ec5b2abdf44ad9384a031100d9d2ab43124ab3d2bc347ff2530064d741e3311590e569a9935c123abb9989856130ddb22ca3e2677118986a67f5eb485317df502a43209176fc834b3c25462bfa8142f31c7a18b6334874f2c47e0380169";
+    let opened = decrypt_prefs_blob(ts, &derive_prefs_blob_key(&master)).unwrap();
+    assert_eq!(opened.blocked_users, vec!["aa".to_string()]);
+    assert_eq!(opened.voice_settings, serde_json::json!({ "gain": 2 }));
+    assert_eq!(opened.settings.unwrap()["a"], "b");
+    assert_eq!(opened.stickers.unwrap()[0].saved_at, 5);
+    assert_eq!(opened.extra["future_field"], serde_json::json!({ "x": 1 }));
+}

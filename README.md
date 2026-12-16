@@ -192,6 +192,8 @@ On top of `wavvon-identity`, mirroring the TypeScript SDK. Calls that carry no s
 - `pairing`: both sides of a pairing. The new device ends in a `PairedDevice` whose `identity()` is
   `Identity::device(seed, cert, Some(dh_scalar))`.
 - `recovery`: contacts (session), rotation requests and attestations (no session).
+- `home_hub`: build, sign, read and publish the home hub designation; `ensure_home_hub_designation` makes the first hub home and never overrides a choice.
+- `prefs_blob`: derive, encrypt, sign, push and pull the prefs blob. `PrefsBlobSync` pulls the highest verified version from any home hub, pushes to all of them and recovers from a lost version race; a paired device reads with the handed-over key (`PrefsBlobSync::read_only`) and cannot write. Fields the SDK does not know are carried forward.
 - `backup`, `archive`, `phrase`, `ecies`: the `.wavvon-backup` and archive envelopes (Argon2id is heavy: call from
   `spawn_blocking`), the 24-word phrase, the key wrap.
 
@@ -225,5 +227,5 @@ invocation.
 
 ## Not here
 
-Tier 2 is in: devices, pairing, recovery and backup above; the home hub list and prefs blob are the next layer. `/auth/*` always goes to the hub itself, not to a
+Tier 2 is in (above). `/auth/*` always goes to the hub itself, not to a
 farm in front of it.
