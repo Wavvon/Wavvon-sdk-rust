@@ -60,6 +60,7 @@ pub(crate) async fn hub_call(
     let http = opts.client()?;
     let policy = &opts.retry;
     let mut last = String::new();
+    let mut answer = None;
     for attempt in 0..policy.max_attempts {
         let mut req = http.request(method.clone(), &url);
         if let Some(b) = body {
@@ -69,10 +70,12 @@ pub(crate) async fn hub_call(
             Err(e) if e.is_builder() => return Err(Error::Request(e.to_string())),
             Err(e) => {
                 last = e.to_string();
+                answer = None;
                 if !may_repeat(&method, path, None) {
                     return Err(Error::Transient {
                         attempts: attempt + 1,
                         last,
+                        answer,
                     });
                 }
             }
@@ -85,11 +88,12 @@ pub(crate) async fn hub_call(
                         ok_or_status(resp).await
                     };
                 }
-                last = format!("HTTP {status}");
+                (last, answer) = crate::client::refusal(resp).await;
                 if !may_repeat(&method, path, Some(status)) {
                     return Err(Error::Transient {
                         attempts: attempt + 1,
                         last,
+                        answer,
                     });
                 }
             }
@@ -99,6 +103,7 @@ pub(crate) async fn hub_call(
     Err(Error::Transient {
         attempts: policy.max_attempts,
         last,
+        answer,
     })
 }
 

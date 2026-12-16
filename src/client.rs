@@ -15,7 +15,7 @@ use crate::apps::{AppCommand, AppProfile, AppRegistration, Subscription};
 use crate::auth::Identity;
 use crate::caps::{self, Capabilities};
 use crate::connection_stats::RttStats;
-use crate::error::{Error, Result};
+use crate::error::{AuthError, Error, Result};
 use crate::events::{ChatMessage, ClientMessage, Event, HubEvent};
 use crate::generated;
 use crate::pager::pager;
@@ -128,6 +128,25 @@ macro_rules! opaque_debug {
 }
 opaque_debug!(CertificationProvider, SessionHook, RotationHook);
 
+/// What `Error::Transient` says about a 408, 429 or 5xx: the status and, when
+/// the hub gave one, its reason. Cut short, since a proxy may answer with a page.
+fn not_now(status: u16, body: &str) -> String {
+    let reason: String = body.trim().chars().take(300).collect();
+    if reason.is_empty() {
+        format!("HTTP {status}")
+    } else {
+        format!("HTTP {status}: {reason}")
+    }
+}
+
+/// A 408, 429 or 5xx as `Error::Transient` reports it.
+pub(crate) async fn refusal(resp: reqwest::Response) -> (String, Option<HubResponse>) {
+    let status = resp.status().as_u16();
+    let body = resp.bytes().await.map(|b| b.to_vec()).unwrap_or_default();
+    let last = not_now(status, &String::from_utf8_lossy(&body));
+    (last, Some(HubResponse { status, body }))
+}
+
 /// Which token a request carries.
 #[derive(Clone, Copy)]
 enum Auth<'a> {
@@ -195,9 +214,49 @@ struct Inner {
     session: Session,
     api: generated::Client,
     info: RwLock<(String, Capabilities)>,
-    reauth: Mutex<()>,
+    reauth: Mutex<Option<Refusal>>,
     state: watch::Sender<ConnectionState>,
     pub(crate) store: Arc<dyn StateStore>,
+}
+
+/// How long a refused login stands for the requests that come after it.
+const REFUSAL_STANDS: Duration = Duration::from_secs(60);
+
+/// The hub's last definitive no to a fresh login (a ban, a kick). A program
+/// that polls would otherwise log in again on every call and use up the hub's
+/// login limit for everyone behind its address.
+struct Refusal {
+    at: std::time::Instant,
+    why: RefusedWith,
+}
+
+enum RefusedWith {
+    Status(u16, String),
+    Auth(AuthError),
+}
+
+impl Refusal {
+    fn of(error: &Error) -> Option<Self> {
+        let why = match error {
+            Error::Status { status, body } => RefusedWith::Status(*status, body.clone()),
+            Error::Auth(e) => RefusedWith::Auth(e.clone()),
+            _ => return None,
+        };
+        Some(Self {
+            at: std::time::Instant::now(),
+            why,
+        })
+    }
+
+    fn error(&self) -> Error {
+        match &self.why {
+            RefusedWith::Status(status, body) => Error::Status {
+                status: *status,
+                body: body.clone(),
+            },
+            RefusedWith::Auth(e) => Error::Auth(e.clone()),
+        }
+    }
 }
 
 /// A session with one hub. Cheap to clone; clones share the session.
@@ -265,7 +324,7 @@ impl Client {
                 session,
                 api,
                 info: RwLock::new((String::new(), Capabilities::default())),
-                reauth: Mutex::new(()),
+                reauth: Mutex::new(None),
                 state,
                 store: opts
                     .store
@@ -433,6 +492,7 @@ impl Client {
         let policy = self.retry_policy();
         let mut reauthed = false;
         let mut last = String::new();
+        let mut answer = None;
         let sent = Arc::new(std::sync::Mutex::new(None));
         for attempt in 0..policy.max_attempts {
             let used = self.token();
@@ -467,10 +527,12 @@ impl Client {
                         return Err(Error::Request(e.to_string()));
                     }
                     last = e.to_string();
+                    answer = None;
                     if !repeat(None) {
                         return Err(Error::Transient {
                             attempts: attempt + 1,
                             last,
+                            answer,
                         });
                     }
                     self.backoff(attempt).await;
@@ -495,11 +557,16 @@ impl Client {
                     })
                 }
                 Verdict::Retry => {
-                    last = format!("HTTP {status}");
+                    last = not_now(status, &detail);
+                    answer = Some(HubResponse {
+                        status,
+                        body: detail.into_bytes(),
+                    });
                     if !repeat(Some(status)) {
                         return Err(Error::Transient {
                             attempts: attempt + 1,
                             last,
+                            answer,
                         });
                     }
                     self.backoff(attempt).await;
@@ -509,6 +576,7 @@ impl Client {
         Err(Error::Transient {
             attempts: policy.max_attempts,
             last,
+            answer,
         })
     }
 
@@ -547,6 +615,7 @@ impl Client {
         let url = format!("{base}{path}");
         let mut reauthed = false;
         let mut last = String::new();
+        let mut answer = None;
         for attempt in 0..policy.max_attempts {
             let used = self.token();
             let mut req = self.inner.http.request(method.clone(), &url).query(query);
@@ -566,10 +635,12 @@ impl Client {
                 Err(e) if e.is_builder() => return Err(Error::Request(e.to_string())),
                 Err(e) => {
                     last = e.to_string();
+                    answer = None;
                     if !may_repeat(&method, path, None) {
                         return Err(Error::Transient {
                             attempts: attempt + 1,
                             last,
+                            answer,
                         });
                     }
                     self.backoff(attempt).await;
@@ -582,11 +653,13 @@ impl Client {
                         self.reauth(used).await?;
                     }
                     Verdict::Retry => {
-                        last = format!("HTTP {}", resp.status().as_u16());
-                        if !may_repeat(&method, path, Some(resp.status().as_u16())) {
+                        let status = resp.status().as_u16();
+                        (last, answer) = refusal(resp).await;
+                        if !may_repeat(&method, path, Some(status)) {
                             return Err(Error::Transient {
                                 attempts: attempt + 1,
                                 last,
+                                answer,
                             });
                         }
                         self.backoff(attempt).await;
@@ -597,6 +670,7 @@ impl Client {
         Err(Error::Transient {
             attempts: policy.max_attempts,
             last,
+            answer,
         })
     }
 
@@ -648,6 +722,7 @@ impl Client {
                 return Err(Error::Transient {
                     attempts: 1,
                     last: e.to_string(),
+                    answer: None,
                 })
             }
             Ok(r) => r,
@@ -657,10 +732,12 @@ impl Client {
             Verdict::Answer => {}
             Verdict::Reauth => self.reauth(used).await?,
             Verdict::Retry => {
+                let (last, answer) = refusal(resp).await;
                 return Err(Error::Transient {
                     attempts: 1,
-                    last: format!("HTTP {status}"),
-                })
+                    last,
+                    answer,
+                });
             }
         }
         HubResponse::read(resp).await
@@ -680,20 +757,27 @@ impl Client {
     }
 
     /// Re-authenticates unless another caller already did since `stale` was
-    /// read.
+    /// read. A definitive refusal stands for a minute: callers get it back
+    /// without another login.
     pub(crate) async fn reauth(&self, stale: Option<String>) -> Result<()> {
-        let _guard = self.inner.reauth.lock().await;
+        let mut refused = self.inner.reauth.lock().await;
         if self.token() != stale {
             return Ok(());
         }
+        if let Some(r) = refused.as_ref().filter(|r| r.at.elapsed() < REFUSAL_STANDS) {
+            return Err(r.error());
+        }
+        *refused = None;
         self.set_state(ConnectionState::Reconnecting { attempt: 1 });
         match Box::pin(self.login()).await {
             Ok(()) => Ok(()),
-            Err(e @ Error::Status { .. } | e @ Error::Auth(_)) => {
-                self.set_state(ConnectionState::Closed);
+            Err(e) => {
+                *refused = Refusal::of(&e);
+                if refused.is_some() {
+                    self.set_state(ConnectionState::Closed);
+                }
                 Err(e)
             }
-            Err(e) => Err(e),
         }
     }
 
@@ -1125,6 +1209,13 @@ impl EventStream {
         *self.shared.socket.subscribe().borrow()
     }
 
+    /// Follows the socket itself, also while a voice room holds the stream.
+    /// Unlike [`Client::state`] it does not move when a REST call logs in
+    /// again over a socket that stayed open.
+    pub fn socket_states(&self) -> watch::Receiver<SocketState> {
+        self.shared.socket.subscribe()
+    }
+
     /// Resolves once the socket has greeted (`hello`); `Err(Closed)` if the
     /// stream ends first, `Err(Transient)` after `timeout`.
     pub async fn when_open(&self, timeout: Duration) -> Result<()> {
@@ -1147,6 +1238,7 @@ impl EventStream {
                 Err(Error::Transient {
                     attempts: 1,
                     last: "socket did not open in time".into(),
+                    answer: None,
                 })
             })
     }
@@ -1301,6 +1393,7 @@ impl HubResponse {
             .map_err(|e| Error::Transient {
                 attempts: 1,
                 last: e.to_string(),
+                answer: None,
             })?
             .to_vec();
         Ok(Self { status, body })

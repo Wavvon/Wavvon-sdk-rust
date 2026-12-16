@@ -315,3 +315,27 @@ async fn request_raw_401_logs_in_again_and_returns_the_401() {
         .unwrap();
     assert_eq!(again.status, 200);
 }
+
+#[tokio::test]
+async fn a_transient_error_keeps_what_the_hub_said() {
+    let (client, _) = setup(&[Reply::Status(502)]).await;
+    let err = client
+        .request(Method::POST, "/x", &[], Some(&json!({})))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Transient { last, answer: Some(a), .. }
+            if last == "HTTP 502: {}" && a.status == 502 && a.text() == "{}"),
+        "{err:?}"
+    );
+    let (client, _) = setup(&[Reply::Status(502)]).await;
+    let err = client
+        .request_raw(Method::POST, "/x", &[], "text/plain", "x")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Transient { last, answer: Some(a), .. }
+            if last == "HTTP 502: {}" && a.status == 502 && a.text() == "{}"),
+        "{err:?}"
+    );
+}

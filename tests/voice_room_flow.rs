@@ -144,7 +144,9 @@ async fn serve_ws(h: S, mut socket: WebSocket) {
             json!({ "type": "hello", "live_seq": 0 }).to_string(),
         ))
         .await;
-    while let Some(Ok(Message::Text(t))) = socket.recv().await {
+    while let Some(Ok(msg)) = socket.recv().await {
+        // The SDK's keepalive pings arrive here too.
+        let Message::Text(t) = msg else { continue };
         let v: Value = serde_json::from_str(t.as_str()).unwrap();
         let join = v["type"] == "voice_join";
         h.ws_frames.lock().unwrap().push(v);

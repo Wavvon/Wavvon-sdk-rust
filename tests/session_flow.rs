@@ -17,7 +17,7 @@ use futures::StreamExt;
 use serde_json::{json, Value};
 use wavvon_sdk::apps::{AppNeed, AppNeedStatus, AppProfile};
 use wavvon_sdk::retry::RetryPolicy;
-use wavvon_sdk::{Client, ConnectOptions, Error, Event, EventsOptions, Identity};
+use wavvon_sdk::{Client, ConnectOptions, Error, Event, EventsOptions, Identity, SocketState};
 
 struct Mock {
     caps: Vec<&'static str>,
@@ -29,6 +29,7 @@ struct Mock {
     resumes: Mutex<Vec<i64>>,
     /// A kick, ban or leave: the hub refuses every new login.
     refuse_logins: AtomicBool,
+    refused_logins: AtomicU32,
     profile: Mutex<Option<Value>>,
 }
 
@@ -70,6 +71,7 @@ async fn verify(State(m): State<Shared>, Json(body): Json<Value>) -> Response {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     if m.refuse_logins.load(Ordering::SeqCst) {
+        m.refused_logins.fetch_add(1, Ordering::SeqCst);
         return (StatusCode::FORBIDDEN, "banned").into_response();
     }
     let n = m.logins.fetch_add(1, Ordering::SeqCst) + 1;
@@ -225,6 +227,7 @@ async fn spawn(caps: &[&'static str], challenge_429s: u32, me_app_503s: u32) -> 
         ws_conns: AtomicU32::new(0),
         resumes: Mutex::new(Vec::new()),
         refuse_logins: AtomicBool::new(false),
+        refused_logins: AtomicU32::new(0),
         profile: Mutex::new(None),
     });
     let app = Router::new()
@@ -376,6 +379,22 @@ async fn a_dead_session_reauthenticates_by_itself() {
 }
 
 #[tokio::test]
+async fn a_refused_login_is_not_repeated_by_every_request() {
+    let (url, mock) = spawn(&["apps.register"], 0, 0).await;
+    let client = connect(&url).await;
+    *mock.valid_token.lock().unwrap() = "revoked".into();
+    mock.refuse_logins.store(true, Ordering::SeqCst);
+    for _ in 0..5 {
+        let refused = client.send_message("chan", "hi", None).await;
+        assert!(
+            matches!(&refused, Err(Error::Status { status: 403, body }) if body == "banned"),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(mock.refused_logins.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn users_pager_walks_every_page_through_the_generated_client() {
     let (url, _) = spawn(&["list.cursor"], 0, 0).await;
     let client = connect(&url).await;
@@ -523,4 +542,34 @@ async fn send_raw_reaches_the_hub_untouched() {
         }
     }
     assert!(got, "the raw ping was answered");
+}
+
+#[tokio::test]
+async fn a_rest_relogin_does_not_move_the_socket_state() {
+    let (url, mock) = spawn(&["apps.register"], 0, 0).await;
+    let client = connect(&url).await;
+    let mut events = client.events(EventsOptions::default());
+    let mut hellos = 0;
+    // The fake hub drops its first socket; the second one stays.
+    while hellos < 2 {
+        let ev = tokio::time::timeout(Duration::from_secs(10), events.next())
+            .await
+            .expect("event in time")
+            .expect("stream open")
+            .expect("no fatal error");
+        hellos += u32::from(matches!(ev, Event::Hello { .. }));
+    }
+    let mut socket = events.socket_states();
+    assert_eq!(*socket.borrow_and_update(), SocketState::Open);
+    let mut session = client.state();
+    session.borrow_and_update();
+
+    *mock.valid_token.lock().unwrap() = "revoked-elsewhere".into();
+    client.send_message("chan", "hi", None).await.unwrap();
+
+    assert!(
+        session.has_changed().unwrap(),
+        "the session logged in again"
+    );
+    assert!(!socket.has_changed().unwrap(), "the socket never closed");
 }

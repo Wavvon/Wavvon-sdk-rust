@@ -177,6 +177,7 @@ mod tests {
                     Err(Error::Transient {
                         attempts: 6,
                         last: "503".into(),
+                        answer: None,
                     })
                 })
             },
