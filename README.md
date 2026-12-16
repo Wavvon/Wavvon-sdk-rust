@@ -89,6 +89,7 @@ A fuller bot with a slash command is `examples/echo_bot.rs`.
 | Invite-directory listing: publish and remove this program's signed `wavvon.identity` listing | `publish_listing`, `unpublish_listing`, `directory` |
 | Mini-app host side | `EventSender::announce_mini_app`, `send_to_player`, `Event::MiniAppMessage` |
 | Voice: join, 20 ms-paced `send_opus` / `send_pcm`, mute, deafen, proximity, key rotation, rejoin on a dropped socket (features `voice`, `voice-pcm`) | `Client::join_voice`, `voice::Voice` |
+| Voice room: whisper, self state, floor (raise/lower hand, grant talk), stage pins, kick, move request; also from a program that only moderates; alliance voice; voice on the program's own stream | `Voice::start_whisper` .. `request_move`, `Client::raise_hand` .. `kick_voice`, `Client::join_alliance_voice`, `Client::join_voice_on` |
 | E2E DMs: publish the DH key, send double-ratchet v2, read v2 and v1 (1:1 only), signature checks incl. `signer_cert`; never a silent plaintext fallback | `Client::publish_dh_key`, `Client::dms()` |
 | DH pins and ratchet sessions behind a store trait (in-memory default) | `StateStore`, `ConnectOptions::store` |
 
@@ -100,7 +101,8 @@ A fuller bot with a slash command is `examples/echo_bot.rs`.
 | `needs` in `put_app_profile` (left out, not refused, on a hub without it) | `apps.needs` |
 | `Client::users` paging | `list.cursor` |
 | Other `limit` + `cursor` lists (via the generated client) | `list.cursor.lists` |
-| `join_voice` | `channels.voice` (and a `voice_wt_url` in `voice_joined`) |
+| `join_voice` | `channels.voice`, `voice.webrtc` |
+| `join_alliance_voice` | `voice.alliance` on both hubs |
 | v2 signed plaintext in `Dms::send_plaintext` | `dms.plaintext.v2` |
 | A hub that sends `X-Wavvon-Signature-V1` (the verifiers require it) | `webhooks.signedtimestamp` |
 
@@ -147,7 +149,11 @@ voice.leave().await?;
 The SDK carries audio and judges none of it. Refusals are interop facts: a packet that is not exactly 20 ms (desktop
 cannot decode it), `MayNotSpeak` while talk power is missing. Mute and deafen are local; `VoiceEvent::MoveRequested` is
 a request the program may ignore. The room lives on a WebSocket of its own, so `client.events()` does not repeat voice
-messages. Examples: `examples/voice_ogg.rs` (play an Ogg Opus file), `examples/smoke_voice.rs` (real hub).
+messages. Pass your own stream with `join_voice_on(channel, events, opts)` to ride it instead: events that are not about
+the room come back as `VoiceEvent::Other`, and `voice.reclaim_stream()` returns the stream after `leave` or a kick.
+`join_alliance_voice(alliance_id, channel_id)` mints a grant on this hub and joins the owning hub as a voice-only visitor;
+the returned `Voice`'s floor, pin and DH calls go to the owning hub. An identity with a DH override is refused
+(`AuthError::VoiceNeedsSeedDhKey`) until `wavvon-identity` can wrap a voice key to a DH scalar. Examples: `examples/voice_ogg.rs` (play an Ogg Opus file), `examples/smoke_voice.rs` (real hub).
 
 ## Encrypted DMs
 

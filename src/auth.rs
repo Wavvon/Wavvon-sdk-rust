@@ -19,6 +19,17 @@ pub struct Identity {
 }
 
 impl Identity {
+    /// Another handle on the same keys, for a second session of the same
+    /// program (an alliance visitor session). The seed stays in this process.
+    #[cfg(feature = "voice")]
+    pub(crate) fn duplicate(&self) -> Self {
+        Self {
+            key: self.key.clone(),
+            cert: self.cert.clone(),
+            dh_scalar: self.dh_scalar,
+        }
+    }
+
     pub fn from_seed(seed: [u8; 32]) -> Self {
         Self {
             key: SigningKey::from_bytes(&seed),
