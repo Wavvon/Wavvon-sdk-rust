@@ -243,6 +243,7 @@ fn fast() -> ConnectOptions {
             cap: Duration::from_millis(20),
         },
         store: None,
+        ..Default::default()
     }
 }
 

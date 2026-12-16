@@ -198,6 +198,9 @@ impl Client {
 
     pub async fn join_voice_with(&self, channel_id: &str, opts: VoiceOptions) -> Result<Voice> {
         self.require("channels.voice")?;
+        if self.identity().has_dh_override() {
+            return Err(crate::error::AuthError::VoiceNeedsSeedDhKey.into());
+        }
         // Voice transport v3: a hub without it speaks only WebTransport, which
         // this SDK no longer carries.
         self.require("voice.webrtc")?;

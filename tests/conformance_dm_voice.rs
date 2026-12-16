@@ -291,3 +291,68 @@ fn dr_session() {
     assert_eq!(hex::encode(step_rk), want("reply_step_rk"));
     assert_eq!(hex::encode(step_ckr), want("reply_step_ckr"));
 }
+
+#[test]
+fn device_identity_over_the_subkey_cert_vector() {
+    use wavvon_sdk::auth::{SubkeyCert, AUTH_CHALLENGE_SCHEME};
+    use wavvon_sdk::error::AuthError;
+    let Some(vectors) = load() else { return };
+    let v = vectors.vector("subkey_cert");
+    let i = &v["inputs"];
+    let cert = SubkeyCert {
+        master_pubkey: s(&i["master_pubkey"]).into(),
+        subkey_pubkey: s(&i["subkey_pubkey"]).into(),
+        device_label: s(&i["device_label"]).into(),
+        issued_at: i["issued_at"].as_u64().unwrap(),
+        not_after: None,
+        fallback_hubs: vec![],
+        signature: s(&v["signature"]).into(),
+    };
+    let fixtures = &vectors.root["fixtures"];
+    let seed32 = |name: &str| -> [u8; 32] { unhex(&fixtures[name]).try_into().unwrap() };
+    let master_scalar = {
+        let hash = Sha512::digest(seed32("master_seed"));
+        let mut scalar = [0u8; 32];
+        scalar.copy_from_slice(&hash[..32]);
+        scalar[0] &= 248;
+        scalar[31] &= 127;
+        scalar[31] |= 64;
+        scalar
+    };
+
+    let device =
+        Identity::device(seed32("subkey_seed"), cert.clone(), Some(master_scalar)).unwrap();
+    assert_eq!(device.public_key_hex(), s(&fixtures["subkey_pub"]));
+    assert_eq!(device.master_public_key_hex(), s(&fixtures["master_pub"]));
+    assert_eq!(
+        device.subkey_cert().unwrap().to_signing_bytes(),
+        unhex(&v["signing_bytes"])
+    );
+    assert_eq!(
+        device.dh_public_key_hex(),
+        s(&fixtures["master_dh_pub"]),
+        "a paired device's DH key is the master's"
+    );
+    let plain = Identity::from_seed(seed32("subkey_seed"));
+    assert_ne!(plain.dh_public_key_hex(), device.dh_public_key_hex());
+    let challenge = "00".repeat(32);
+    assert_eq!(
+        device
+            .sign_challenge(&challenge, Some(AUTH_CHALLENGE_SCHEME), "")
+            .unwrap(),
+        plain
+            .sign_challenge(&challenge, Some(AUTH_CHALLENGE_SCHEME), "")
+            .unwrap()
+    );
+
+    assert_eq!(
+        Identity::device(seed32("master_seed"), cert.clone(), None).err(),
+        Some(AuthError::CertNotForThisKey)
+    );
+    let mut forged = cert;
+    forged.device_label = "tablet".into();
+    assert_eq!(
+        Identity::device(seed32("subkey_seed"), forged, None).err(),
+        Some(AuthError::CertSignatureInvalid)
+    );
+}

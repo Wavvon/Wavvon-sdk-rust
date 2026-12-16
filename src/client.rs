@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use reqwest::Method;
 use serde::de::DeserializeOwned;
@@ -17,8 +18,10 @@ use crate::error::{Error, Result};
 use crate::events::{ChatMessage, ClientMessage, Event, HubEvent};
 use crate::generated;
 use crate::pager::pager;
+use crate::pow::SecurityProof;
 use crate::retry::{classify, may_repeat, RetryPolicy, Verdict};
-use crate::session::{Session, SENT_METHOD};
+use crate::rotation::HubKeyRotation;
+use crate::session::{AuthSession, Session, SENT_METHOD};
 use crate::store::{MemoryStore, StateStore};
 
 #[derive(Clone, Debug, Default)]
@@ -29,10 +32,107 @@ pub struct ConnectOptions {
     /// its fast lane past the lobby and approval. The hub confirms each one
     /// with its issuer.
     pub certifications: Vec<serde_json::Value>,
+    /// Called once per login, before the challenge is requested (its clock is
+    /// short), for fresh certifications; added to `certifications`.
+    pub certification_provider: Option<CertificationProvider>,
+    /// Proof of work for a hub with a minimum security level; see
+    /// [`solve_security_level`](crate::pow::solve_security_level).
+    pub security: Option<SecurityProof>,
+    /// The anti-spam token from the hub's admission challenge, presented at login.
+    pub challenge_token: Option<String>,
+    /// A grant signed by the identity's own hub, redeemed on another hub for an
+    /// alliance voice-only session. Ignored by a hub that has the identity as a member.
+    pub alliance_voice_grant: Option<serde_json::Value>,
+    /// Never log in at the origin `/info.farm_url` names. By default it is
+    /// used when it shares the hub's origin (a paired device always logs in at
+    /// the hub: the farm cannot resolve a subkey).
+    pub no_farm_auth: bool,
+    /// A session the program already holds. The client adopts it without
+    /// logging in and re-authenticates only if the hub answers 401.
+    pub session: Option<AuthSession>,
+    /// Called with every session obtained by logging in (not an adopted one),
+    /// so the program can persist the new token.
+    pub on_session: Option<SessionHook>,
+    /// The key this hub is stored under. When `/info` presents another key it
+    /// is followed only if the old key endorsed it, else
+    /// [`Error::HubIdentityChanged`].
+    pub hub_public_key: Option<String>,
+    /// Called with (old, new) when the hub rotated its key and the endorsement checked out.
+    pub on_hub_key_rotation: Option<RotationHook>,
+    /// The HTTP client to use, so a program keeps its own proxy, roots or timeouts.
+    pub http: Option<reqwest::Client>,
     pub retry: RetryPolicy,
     /// Where DH pins and DM ratchet sessions live. In memory
     /// when unset, so a restart forgets them (see [`StateStore`]).
     pub store: Option<Arc<dyn StateStore>>,
+}
+
+/// What a certification provider is told about the login it gathers for.
+#[derive(Clone, Debug)]
+pub struct CertificationContext {
+    /// The key `/auth/verify` presents: the device key for a paired device.
+    pub public_key: String,
+    /// The master a paired device belongs to, else the key itself. Certificates are issued to it.
+    pub master_public_key: String,
+    /// The origin the login goes to (the hub, or its farm).
+    pub auth_url: String,
+}
+
+/// Gathers certifications at each login; see [`ConnectOptions::certification_provider`].
+#[derive(Clone)]
+pub struct CertificationProvider(
+    Arc<dyn Fn(CertificationContext) -> BoxFuture<'static, Vec<serde_json::Value>> + Send + Sync>,
+);
+
+impl CertificationProvider {
+    pub fn new<F, Fut>(f: F) -> Self
+    where
+        F: Fn(CertificationContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Vec<serde_json::Value>> + Send + 'static,
+    {
+        Self(Arc::new(move |ctx| Box::pin(f(ctx))))
+    }
+}
+
+/// See [`ConnectOptions::on_session`].
+#[derive(Clone)]
+pub struct SessionHook(Arc<dyn Fn(&AuthSession) + Send + Sync>);
+
+impl SessionHook {
+    pub fn new(f: impl Fn(&AuthSession) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
+}
+
+/// See [`ConnectOptions::on_hub_key_rotation`].
+#[derive(Clone)]
+pub struct RotationHook(Arc<RotationFn>);
+
+type RotationFn = dyn Fn(&str, &str) + Send + Sync;
+
+impl RotationHook {
+    pub fn new(f: impl Fn(&str, &str) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
+}
+
+macro_rules! opaque_debug {
+    ($($t:ty),*) => {$(
+        impl std::fmt::Debug for $t {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(concat!(stringify!($t), "(..)"))
+            }
+        }
+    )*};
+}
+opaque_debug!(CertificationProvider, SessionHook, RotationHook);
+
+/// Which token a request carries.
+#[derive(Clone, Copy)]
+enum Auth<'a> {
+    None,
+    Session,
+    Bearer(&'a str),
 }
 
 /// What a program can observe about its session.
@@ -52,6 +152,19 @@ struct HubInfo {
     public_key: String,
     #[serde(default)]
     capabilities: Vec<String>,
+    #[serde(default)]
+    farm_url: Option<String>,
+    #[serde(default)]
+    rotation: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct Verified {
+    token: String,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    canonical_pubkey: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -67,6 +180,16 @@ struct Inner {
     identity: Identity,
     invite_code: Option<String>,
     certifications: Vec<serde_json::Value>,
+    certification_provider: Option<CertificationProvider>,
+    security: Option<SecurityProof>,
+    challenge_token: Option<String>,
+    alliance_voice_grant: Option<serde_json::Value>,
+    no_farm_auth: bool,
+    on_session: Option<SessionHook>,
+    on_hub_key_rotation: Option<RotationHook>,
+    known_hub_key: RwLock<Option<String>>,
+    farm_url: RwLock<Option<String>>,
+    auth_session: RwLock<Option<AuthSession>>,
     retry: RetryPolicy,
     session: Session,
     api: generated::Client,
@@ -94,12 +217,19 @@ impl Client {
         if !(base.starts_with("http://") || base.starts_with("https://")) {
             return Err(Error::Url(format!("{hub_url} is not an http(s) url")));
         }
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .user_agent(concat!("wavvon-sdk-rust/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|e| Error::Request(e.to_string()))?;
+        let http = match opts.http {
+            Some(http) => http,
+            None => reqwest::Client::builder()
+                .timeout(Duration::from_secs(30))
+                .user_agent(concat!("wavvon-sdk-rust/", env!("CARGO_PKG_VERSION")))
+                .build()
+                .map_err(|e| Error::Request(e.to_string()))?,
+        };
         let session = Session::default();
+        let adopted = opts.session;
+        if let Some(a) = &adopted {
+            session.set(Some(a.token.clone()));
+        }
         let api = generated::Client::new_with_client(&base, http.clone(), session.clone());
         let (state, _) = watch::channel(ConnectionState::Connected);
         let client = Client {
@@ -109,6 +239,16 @@ impl Client {
                 identity,
                 invite_code: opts.invite_code,
                 certifications: opts.certifications,
+                certification_provider: opts.certification_provider,
+                security: opts.security,
+                challenge_token: opts.challenge_token,
+                alliance_voice_grant: opts.alliance_voice_grant,
+                no_farm_auth: opts.no_farm_auth,
+                on_session: opts.on_session,
+                on_hub_key_rotation: opts.on_hub_key_rotation,
+                known_hub_key: RwLock::new(opts.hub_public_key),
+                farm_url: RwLock::new(None),
+                auth_session: RwLock::new(adopted.clone()),
                 retry: opts.retry,
                 session,
                 api,
@@ -122,7 +262,9 @@ impl Client {
             }),
         };
         client.refresh_info().await?;
-        client.login().await?;
+        if adopted.is_none() {
+            client.login().await?;
+        }
         Ok(client)
     }
 
@@ -140,6 +282,21 @@ impl Client {
 
     pub fn public_key(&self) -> String {
         self.inner.identity.public_key_hex()
+    }
+
+    /// The identity the hub attributes this session to: for a paired device the
+    /// master's key, not `public_key()`. `None` only if no session exists.
+    pub fn canonical_pubkey(&self) -> Option<String> {
+        self.session().map(|s| s.canonical_pubkey)
+    }
+
+    /// The current session (token, scope, canonical key), to persist and adopt later.
+    pub fn session(&self) -> Option<AuthSession> {
+        self.inner
+            .auth_session
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// The hub's own Ed25519 key, from `/info`: what a webhook verifier trusts.
@@ -168,8 +325,45 @@ impl Client {
 
     pub async fn refresh_info(&self) -> Result<()> {
         let info: HubInfo = self.json(Method::GET, "/info", &[], None, false).await?;
+        self.follow_key_rotation(&info)?;
+        *self
+            .inner
+            .farm_url
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = info.farm_url.clone();
         *self.inner.info.write().unwrap_or_else(|e| e.into_inner()) =
             (info.public_key, Capabilities::new(info.capabilities));
+        Ok(())
+    }
+
+    fn follow_key_rotation(&self, info: &HubInfo) -> Result<()> {
+        let mut known = self
+            .inner
+            .known_hub_key
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(old) = known.clone() else {
+            return Ok(());
+        };
+        if info.public_key.is_empty() || info.public_key == old {
+            return Ok(());
+        }
+        let endorsed = info
+            .rotation
+            .clone()
+            .and_then(|v| serde_json::from_value::<HubKeyRotation>(v).ok())
+            .is_some_and(|r| r.new_pubkey == info.public_key && r.applies_to(&old));
+        if !endorsed {
+            return Err(Error::HubIdentityChanged {
+                known: old,
+                presented: info.public_key.clone(),
+            });
+        }
+        *known = Some(info.public_key.clone());
+        drop(known);
+        if let Some(hook) = &self.inner.on_hub_key_rotation {
+            (hook.0)(&old, &info.public_key);
+        }
         Ok(())
     }
 
@@ -308,16 +502,37 @@ impl Client {
         body: Option<&Value>,
         authed: bool,
     ) -> Result<reqwest::Response> {
+        let auth = if authed { Auth::Session } else { Auth::None };
+        self.execute_at(&self.inner.base, method, path, query, body, auth)
+            .await
+    }
+
+    /// [`Client::execute`] against another origin, optionally with an explicit
+    /// bearer (a token not yet adopted as the session).
+    async fn execute_at(
+        &self,
+        base: &str,
+        method: Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Option<&Value>,
+        auth: Auth<'_>,
+    ) -> Result<reqwest::Response> {
+        let authed = matches!(auth, Auth::Session);
         let policy = &self.inner.retry;
-        let url = format!("{}{}", self.inner.base, path);
+        let url = format!("{base}{path}");
         let mut reauthed = false;
         let mut last = String::new();
         for attempt in 0..policy.max_attempts {
             let used = self.token();
             let mut req = self.inner.http.request(method.clone(), &url).query(query);
-            if authed {
-                if let Some(t) = &used {
-                    req = req.bearer_auth(t);
+            match auth {
+                Auth::None => {}
+                Auth::Bearer(t) => req = req.bearer_auth(t),
+                Auth::Session => {
+                    if let Some(t) = &used {
+                        req = req.bearer_auth(t);
+                    }
                 }
             }
             if let Some(b) = body {
@@ -392,29 +607,126 @@ impl Client {
         }
     }
 
+    /// Where `/auth/*` lives: the farm origin `/info.farm_url` names when it
+    /// shares the hub's, else the hub. A paired device never goes to the farm: it
+    /// cannot resolve a subkey.
+    fn auth_base(&self) -> String {
+        if self.inner.no_farm_auth || self.inner.identity.subkey_cert().is_some() {
+            return self.inner.base.clone();
+        }
+        let farm = self
+            .inner
+            .farm_url
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        crate::farm::farm_auth_url(farm.as_deref(), &self.inner.base)
+    }
+
+    /// The key of the server at `auth_base`: the hub's `/info`, or a farm's
+    /// `/farm/info`. Never a key from the challenge response.
+    async fn server_key_at(&self, auth_base: &str) -> Result<String> {
+        if auth_base == self.inner.base {
+            return Ok(self.hub_public_key());
+        }
+        let mut last = Error::Request(format!("cannot learn the public key of {auth_base}"));
+        for path in ["/info", "/farm/info"] {
+            let resp = self
+                .execute_at(auth_base, Method::GET, path, &[], None, Auth::None)
+                .await?;
+            if !resp.status().is_success() {
+                last = Error::Status {
+                    status: resp.status().as_u16(),
+                    body: resp.text().await.unwrap_or_default(),
+                };
+                continue;
+            }
+            #[derive(Deserialize)]
+            struct Key {
+                public_key: String,
+            }
+            let key: Key = resp
+                .json()
+                .await
+                .map_err(|e| Error::Decode(e.to_string()))?;
+            return Ok(key.public_key);
+        }
+        Err(last)
+    }
+
+    /// A farm token carries no invite, and an invite-only hub refuses a
+    /// non-member holding one. Probes `/me` first: `/join/{code}` spends an
+    /// invite use even for a member. Without a code the refusal is returned.
+    async fn admit_farm_token(&self, token: &str) -> Result<()> {
+        let base = &self.inner.base;
+        let probe = self
+            .execute_at(base, Method::GET, "/me", &[], None, Auth::Bearer(token))
+            .await?;
+        if probe.status().is_success() {
+            return Ok(());
+        }
+        let status = probe.status().as_u16();
+        let body = probe.text().await.unwrap_or_default();
+        if !(status == 403 && body.to_lowercase().contains("requires an invite code")) {
+            return Ok(());
+        }
+        let Some(code) = &self.inner.invite_code else {
+            return Err(Error::Status { status, body });
+        };
+        let resp = self
+            .execute_at(
+                base,
+                Method::POST,
+                &format!("/join/{}", encode(code)),
+                &[],
+                None,
+                Auth::Bearer(token),
+            )
+            .await?;
+        ok_or_status(resp).await.map(|_| ())
+    }
+
     /// challenge, sign, verify. A 401 on verify (a challenge that expired or
     /// was spent by a request whose answer was lost) gets one fresh round.
     async fn login(&self) -> Result<()> {
-        #[derive(Deserialize)]
-        struct Verified {
-            token: String,
-        }
+        let identity = &self.inner.identity;
         let pubkey = self.public_key();
+        let auth_base = self.auth_base();
+        let mut certifications = self.inner.certifications.clone();
+        if let Some(provider) = &self.inner.certification_provider {
+            certifications.extend(
+                (provider.0)(CertificationContext {
+                    public_key: pubkey.clone(),
+                    master_public_key: identity.master_public_key_hex(),
+                    auth_url: auth_base.clone(),
+                })
+                .await,
+            );
+        }
         for round in 0..2 {
-            let ch: ChallengeResponse = self
-                .json(
+            let resp = self
+                .execute_at(
+                    &auth_base,
                     Method::POST,
                     "/auth/challenge",
                     &[],
                     Some(&json!({ "public_key": pubkey })),
-                    false,
+                    Auth::None,
                 )
                 .await?;
-            let signature = self.inner.identity.sign_challenge(
-                &ch.challenge,
-                ch.scheme.as_deref(),
-                &self.hub_public_key(),
-            )?;
+            let ch: ChallengeResponse = ok_or_status(resp)
+                .await?
+                .json()
+                .await
+                .map_err(|e| Error::Decode(e.to_string()))?;
+            let server_key =
+                if ch.scheme.as_deref() == Some(crate::auth::BOUND_AUTH_CHALLENGE_SCHEME) {
+                    self.server_key_at(&auth_base).await?
+                } else {
+                    String::new()
+                };
+            let signature =
+                identity.sign_challenge(&ch.challenge, ch.scheme.as_deref(), &server_key)?;
             let mut body = json!({
                 "public_key": pubkey,
                 "challenge": ch.challenge,
@@ -423,11 +735,31 @@ impl Client {
             if let Some(code) = &self.inner.invite_code {
                 body["invite_code"] = json!(code);
             }
-            if !self.inner.certifications.is_empty() {
-                body["certifications"] = json!(self.inner.certifications);
+            if !certifications.is_empty() {
+                body["certifications"] = json!(certifications);
+            }
+            if let Some(p) = self.inner.security {
+                body["security_nonce"] = json!(p.nonce);
+                body["security_level"] = json!(p.level);
+            }
+            if let Some(cert) = identity.subkey_cert() {
+                body["subkey_cert"] = to_value(cert)?;
+            }
+            if let Some(t) = &self.inner.challenge_token {
+                body["challenge_token"] = json!(t);
+            }
+            if let Some(g) = &self.inner.alliance_voice_grant {
+                body["alliance_voice_grant"] = g.clone();
             }
             let resp = self
-                .execute(Method::POST, "/auth/verify", &[], Some(&body), false)
+                .execute_at(
+                    &auth_base,
+                    Method::POST,
+                    "/auth/verify",
+                    &[],
+                    Some(&body),
+                    Auth::None,
+                )
                 .await?;
             if resp.status().as_u16() == 401 && round == 0 {
                 continue;
@@ -437,8 +769,27 @@ impl Client {
                 .json()
                 .await
                 .map_err(|e| Error::Decode(e.to_string()))?;
-            self.inner.session.set(Some(verified.token));
+            if auth_base != self.inner.base {
+                self.admit_farm_token(&verified.token).await?;
+            }
+            let session = AuthSession {
+                token: verified.token,
+                scope: verified.scope.unwrap_or_else(|| "member".into()),
+                canonical_pubkey: verified
+                    .canonical_pubkey
+                    .filter(|k| !k.is_empty())
+                    .unwrap_or_else(|| pubkey.clone()),
+            };
+            self.inner.session.set(Some(session.token.clone()));
+            *self
+                .inner
+                .auth_session
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = Some(session.clone());
             self.set_state(ConnectionState::Connected);
+            if let Some(hook) = &self.inner.on_session {
+                (hook.0)(&session);
+            }
             return Ok(());
         }
         unreachable!("second round always returns")
