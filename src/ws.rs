@@ -261,7 +261,14 @@ async fn deliver(
             nonce,
             outbound_loss_pct,
         } => shared.record_pong(*nonce, *outbound_loss_pct),
-        Event::Hub(h) => last_seq.store(h.seq, Ordering::Relaxed),
+        Event::Hub(h) => {
+            // Live events that arrived during a replay are flushed after it
+            // and can repeat what the replay already carried.
+            if h.seq <= last_seq.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            last_seq.store(h.seq, Ordering::Relaxed);
+        }
         _ => {}
     }
     out.send(Ok(event)).await.map_err(|_| ())
@@ -274,4 +281,66 @@ where
 {
     let text = serde_json::to_string(msg).map_err(|_| ())?;
     tx.send(Message::text(text)).await.map_err(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hub_event(seq: i64) -> Event {
+        Event::from_text(
+            &serde_json::json!({
+                "type": "hub_event", "seq": seq, "event": "member.joined",
+                "hub_url": "h", "at": 1, "payload": {},
+            })
+            .to_string(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_hub_event_already_handled_is_dropped_after_a_replay() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let last = AtomicI64::new(-1);
+        let shared = Shared::new();
+        // A replay up to 5, then the live frames that raced it: 4 and 5 repeat, 6 is new.
+        for seq in [3, 4, 5, 4, 5, 6, 6] {
+            deliver(hub_event(seq), &tx, &last, &shared).await.unwrap();
+        }
+        deliver(
+            Event::ReplayComplete {
+                replayed: 3,
+                live_from_seq: 6,
+            },
+            &tx,
+            &last,
+            &shared,
+        )
+        .await
+        .unwrap();
+        drop(tx);
+        let mut seqs = Vec::new();
+        while let Some(Ok(e)) = rx.recv().await {
+            match e {
+                Event::Hub(h) => seqs.push(h.seq),
+                other => assert!(matches!(other, Event::ReplayComplete { .. })),
+            }
+        }
+        assert_eq!(seqs, [3, 4, 5, 6]);
+        assert_eq!(last.load(Ordering::Relaxed), 6);
+    }
+
+    #[tokio::test]
+    async fn a_resume_cursor_drops_what_the_program_already_handled() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let last = AtomicI64::new(10);
+        let shared = Shared::new();
+        deliver(hub_event(10), &tx, &last, &shared).await.unwrap();
+        deliver(hub_event(11), &tx, &last, &shared).await.unwrap();
+        drop(tx);
+        let Some(Ok(Event::Hub(h))) = rx.recv().await else {
+            panic!("expected seq 11");
+        };
+        assert_eq!(h.seq, 11);
+        assert!(rx.recv().await.is_none());
+    }
 }
