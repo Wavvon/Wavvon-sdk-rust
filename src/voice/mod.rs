@@ -9,7 +9,11 @@
 //! events and calls.
 
 mod opus;
+mod room;
 mod transport;
+
+pub use crate::events::WhisperTarget;
+pub use room::VoicePins;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -21,7 +25,7 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 use wavvon_identity::{voice_key_unwrap, voice_key_wrap, voice_packet_open, voice_packet_seal};
 
-use crate::client::{Client, EventSender, EventStream, EventsOptions};
+use crate::client::{Client, EventSender, EventStream, EventsOptions, SocketState};
 use crate::dm::per_message;
 use crate::error::{Error, Result, VoiceError};
 use crate::events::{
@@ -124,9 +128,29 @@ pub enum VoiceEvent {
         public_key: String,
         reason: String,
     },
-    /// A `voice_*` frame this module does not act on (hands, pins, self
-    /// state, whispers, or a type newer than the SDK; the latter is
-    /// [`Event::Unknown`]).
+    /// The raised hands of the room (the floor in a room with a talk-power
+    /// threshold), after any change.
+    Hands {
+        public_keys: Vec<String>,
+    },
+    /// The room's stage pins, after any change.
+    Pins {
+        public_keys: Vec<String>,
+    },
+    /// A participant reported its own mute and deafen.
+    SelfState {
+        public_key: String,
+        muted: bool,
+        deafened: bool,
+    },
+    /// Someone started or stopped whispering to this program.
+    Whisper {
+        public_key: String,
+        active: bool,
+    },
+    /// A `voice_*` frame this module does not act on (a type newer than the
+    /// SDK is [`Event::Unknown`]); with a lent stream, also every event that
+    /// is not about the room, so the program's own loop keeps seeing them.
     Other(Box<Event>),
 }
 
@@ -171,9 +195,14 @@ enum Cmd {
     Leave,
 }
 
+type Reclaim = tokio::sync::oneshot::Sender<EventStream>;
+
 struct Core {
     client: Client,
     sender: EventSender,
+    /// Voice rides a stream the program lent: its other events are forwarded
+    /// and `leave` leaves the socket open.
+    lent: bool,
     state: Mutex<State>,
     out: mpsc::UnboundedSender<Result<VoiceEvent>>,
     cmd: mpsc::UnboundedSender<Cmd>,
@@ -188,6 +217,7 @@ struct Core {
 pub struct Voice {
     core: Arc<Core>,
     events: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<Result<VoiceEvent>>>>,
+    reclaim: Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<EventStream>>>>,
 }
 
 impl Client {
@@ -199,6 +229,33 @@ impl Client {
     }
 
     pub async fn join_voice_with(&self, channel_id: &str, opts: VoiceOptions) -> Result<Voice> {
+        self.join_voice_inner(channel_id, opts, None).await
+    }
+
+    /// [`Client::join_voice_with`] riding `events`, the program's main
+    /// stream, instead of opening a socket of its own. The room takes the
+    /// stream: events that are not about the room come back as
+    /// [`VoiceEvent::Other`], and [`Voice::reclaim_stream`] hands the stream
+    /// back after `leave` or a kick. A socket that drops ends the room on the
+    /// hub, and the room joins again on the next `hello`. Pass a stream whose
+    /// `hello` you already read, or one that has not opened yet. A failed join
+    /// drops the stream with the error: open another with
+    /// [`Client::events`].
+    pub async fn join_voice_on(
+        &self,
+        channel_id: &str,
+        events: EventStream,
+        opts: VoiceOptions,
+    ) -> Result<Voice> {
+        self.join_voice_inner(channel_id, opts, Some(events)).await
+    }
+
+    async fn join_voice_inner(
+        &self,
+        channel_id: &str,
+        opts: VoiceOptions,
+        lent: Option<EventStream>,
+    ) -> Result<Voice> {
         self.require("channels.voice")?;
         if self.identity().has_dh_override() {
             return Err(crate::error::AuthError::VoiceNeedsSeedDhKey.into());
@@ -211,15 +268,20 @@ impl Client {
         self.publish_dh_key().await?;
         // A socket of its own: the hub ties the room to the connection, so
         // this one carries voice and nothing else the program reads.
-        let mut events = self.events(EventsOptions::default());
+        let was_lent = lent.is_some();
+        let mut events = lent.unwrap_or_else(|| self.events(EventsOptions::default()));
         let sender = events.sender();
-        step(wait_hello(&mut events)).await??;
+        // A lent socket that is already open said hello before this room listened.
+        if !was_lent || events.socket_state() != SocketState::Open {
+            step(wait_hello(&mut events)).await??;
+        }
 
         let (out, out_rx) = mpsc::unbounded_channel();
         let (cmd, cmd_rx) = mpsc::unbounded_channel();
         let core = Arc::new(Core {
             client: self.clone(),
             sender,
+            lent: was_lent,
             state: Mutex::new(State::new(channel_id)),
             out,
             cmd,
@@ -229,10 +291,12 @@ impl Client {
         });
         let _ = &opts;
         establish(&core, &mut events, channel_id).await?;
-        tokio::spawn(run(core.clone(), events, cmd_rx));
+        let (give_back, reclaim) = tokio::sync::oneshot::channel();
+        tokio::spawn(run(core.clone(), events, cmd_rx, give_back));
         Ok(Voice {
             core,
             events: Arc::new(tokio::sync::Mutex::new(out_rx)),
+            reclaim: Arc::new(tokio::sync::Mutex::new(Some(reclaim))),
         })
     }
 }
@@ -369,7 +433,7 @@ async fn establish(core: &Arc<Core>, events: &mut EventStream, channel_id: &str)
 
     let participants: Vec<Participant> =
         joined.participants.iter().filter_map(participant).collect();
-    let me = core.client.public_key();
+    let me = core.me();
     let mut key = [0u8; 32];
     let mut salt = [0u8; 4];
     rand::rng().fill(&mut key);
@@ -455,6 +519,14 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 impl Core {
     fn emit(&self, ev: VoiceEvent) {
         let _ = self.out.send(Ok(ev));
+    }
+
+    /// The room identity: the canonical key the hub attributes the session
+    /// to (a paired device's master), which is what the roster names.
+    fn me(&self) -> String {
+        self.client
+            .canonical_pubkey()
+            .unwrap_or_else(|| self.client.public_key())
     }
 
     fn fail(&self, e: Error) {
@@ -574,7 +646,12 @@ fn spawn_unwrap(core: &Arc<Core>, from: String, ciphertext_hex: String, nonce_he
     });
 }
 
-async fn run(core: Arc<Core>, mut events: EventStream, mut cmds: mpsc::UnboundedReceiver<Cmd>) {
+async fn run(
+    core: Arc<Core>,
+    mut events: EventStream,
+    mut cmds: mpsc::UnboundedReceiver<Cmd>,
+    give_back: Reclaim,
+) {
     let mut tick = tokio::time::interval(Duration::from_millis(25));
     #[cfg_attr(not(feature = "voice-pcm"), allow(clippy::let_unit_value))]
     let mut decoders = Decoders::default();
@@ -605,6 +682,10 @@ async fn run(core: Arc<Core>, mut events: EventStream, mut cmds: mpsc::Unbounded
             _ = tick.tick() => housekeeping(&core),
         }
     }
+    // A lent stream goes back to its owner; an own one closes with the room.
+    if core.lent {
+        let _ = give_back.send(events);
+    }
 }
 
 async fn receive(conn: &Option<Arc<transport::Link>>) -> std::result::Result<Vec<u8>, String> {
@@ -631,7 +712,7 @@ async fn rejoin(core: &Arc<Core>, events: &mut EventStream) {
 }
 
 fn handle_event(core: &Arc<Core>, ev: Event) {
-    let me = core.client.public_key();
+    let me = core.me();
     // Messages about another room are not this session's.
     let ours = |channel_id: &str| lock(&core.state).channel_id == channel_id;
     match ev {
@@ -845,15 +926,35 @@ fn handle_event(core: &Arc<Core>, ev: Event) {
         }
         // Answered during establish; a stray copy is not news.
         Event::VoiceJoined { .. } => {}
+        Event::VoiceHands {
+            channel_id,
+            public_keys,
+        } if ours(&channel_id) => core.emit(VoiceEvent::Hands { public_keys }),
+        Event::VoicePins {
+            channel_id,
+            public_keys,
+        } if ours(&channel_id) => core.emit(VoiceEvent::Pins { public_keys }),
+        Event::VoiceParticipantSelfState {
+            channel_id,
+            public_key,
+            muted,
+            deafened,
+        } if ours(&channel_id) => core.emit(VoiceEvent::SelfState {
+            public_key,
+            muted,
+            deafened,
+        }),
+        Event::VoiceWhisperStarted { sender_pubkey } => core.emit(VoiceEvent::Whisper {
+            public_key: sender_pubkey,
+            active: true,
+        }),
+        Event::VoiceWhisperStopped { sender_pubkey } => core.emit(VoiceEvent::Whisper {
+            public_key: sender_pubkey,
+            active: false,
+        }),
         ev => {
-            let surfaced = match &ev {
-                Event::Unknown { kind, .. } => kind.starts_with("voice_"),
-                Event::VoiceParticipantSelfState { channel_id, .. }
-                | Event::VoiceHands { channel_id, .. }
-                | Event::VoicePins { channel_id, .. } => ours(channel_id),
-                Event::VoiceWhisperStarted { .. } | Event::VoiceWhisperStopped { .. } => true,
-                _ => false,
-            };
+            let surfaced = core.lent
+                || matches!(&ev, Event::Unknown { kind, .. } if kind.starts_with("voice_"));
             if surfaced {
                 core.emit(VoiceEvent::Other(Box::new(ev)));
             }
@@ -1157,6 +1258,124 @@ impl Voice {
         Ok(())
     }
 
+    /// Reports this program's own mute and deafen to the room
+    /// (`voice_self_state`) and applies them locally as [`Voice::set_muted`]
+    /// and [`Voice::set_deafened`] do.
+    pub async fn set_self_state(&self, muted: bool, deafened: bool) -> Result<()> {
+        self.set_muted(muted);
+        self.set_deafened(deafened);
+        let channel_id = self.channel_id();
+        self.core
+            .sender
+            .send(ClientMessage::VoiceSelfState {
+                channel_id,
+                muted,
+                deafened,
+            })
+            .await
+    }
+
+    /// Whispers to `targets` until [`Voice::stop_whisper`]; frames sent
+    /// meanwhile reach only them. The hub resolves users, channels and roles.
+    pub async fn start_whisper(&self, targets: &[WhisperTarget]) -> Result<()> {
+        self.core
+            .sender
+            .send(ClientMessage::VoiceWhisperStart {
+                targets: targets.to_vec(),
+            })
+            .await
+    }
+
+    pub async fn stop_whisper(&self) -> Result<()> {
+        self.core.sender.send(ClientMessage::VoiceWhisperStop).await
+    }
+
+    /// Refuses incoming whispers. Held by the hub per connection, so it
+    /// outlives the room.
+    pub async fn set_whisper_optout(&self, enabled: bool) -> Result<()> {
+        self.core
+            .sender
+            .send(ClientMessage::VoiceWhisperOptout { enabled })
+            .await
+    }
+
+    /// Asks the floor in a room with a talk-power threshold.
+    pub async fn raise_hand(&self) -> Result<()> {
+        self.core.client.raise_hand(&self.channel_id()).await
+    }
+
+    pub async fn lower_hand(&self, public_key: &str) -> Result<()> {
+        self.core
+            .client
+            .lower_hand(&self.channel_id(), public_key)
+            .await
+    }
+
+    pub async fn raised_hands(&self) -> Result<Vec<String>> {
+        self.core.client.raised_hands(&self.channel_id()).await
+    }
+
+    /// Needs the moderator's talk-grant permission; see [`Client::grant_talk`].
+    pub async fn grant_talk(&self, public_key: &str) -> Result<()> {
+        self.core
+            .client
+            .grant_talk(&self.channel_id(), public_key)
+            .await
+    }
+
+    pub async fn list_pins(&self) -> Result<VoicePins> {
+        self.core.client.list_voice_pins(&self.channel_id()).await
+    }
+
+    pub async fn pin(&self, public_key: &str) -> Result<()> {
+        self.core
+            .client
+            .pin_voice(&self.channel_id(), public_key)
+            .await
+    }
+
+    pub async fn unpin(&self, public_key: &str) -> Result<()> {
+        self.core
+            .client
+            .unpin_voice(&self.channel_id(), public_key)
+            .await
+    }
+
+    /// Removes `public_key` from the room only (`voice.kick`).
+    pub async fn kick(&self, public_key: &str) -> Result<()> {
+        self.core
+            .client
+            .kick_voice(&self.channel_id(), public_key)
+            .await
+    }
+
+    /// Asks `public_key` to move to another channel (they get
+    /// [`VoiceEvent::MoveRequested`]); the hub moves no one.
+    pub async fn request_move(
+        &self,
+        public_key: &str,
+        target_channel_id: &str,
+        event_id: Option<&str>,
+    ) -> Result<()> {
+        self.core
+            .sender
+            .send(ClientMessage::VoiceMove {
+                target_pubkey: public_key.into(),
+                target_channel_id: target_channel_id.into(),
+                event_id: event_id.map(str::to_string),
+            })
+            .await
+    }
+
+    /// The stream lent to [`Client::join_voice_on`], once the room has ended
+    /// (after `leave` or a kick). `None` for a room on its own socket, when
+    /// already taken, or if the stream ended with the room. Waits for the
+    /// room to end.
+    pub async fn reclaim_stream(&self) -> Option<EventStream> {
+        let rx = self.reclaim.lock().await.take()?;
+        rx.await.ok()
+    }
+
     /// Needs `channels.manage` on the channel. `attenuation` is the hub's
     /// `{model, max_radius, ref_dist, rolloff}` object; `{}` takes the
     /// defaults. `auth_mode` is `creator_only` or `any_channel_member`.
@@ -1217,7 +1436,9 @@ impl Voice {
             .await?;
         drop(conn);
         // Lets the hub read voice_leave before the socket closes.
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        if !self.core.lent {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         let _ = self.core.cmd.send(Cmd::Leave);
         Ok(())
     }

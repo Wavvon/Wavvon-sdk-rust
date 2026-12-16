@@ -213,6 +213,18 @@ impl Client {
         identity: Identity,
         opts: ConnectOptions,
     ) -> Result<Client> {
+        Self::connect_requiring(hub_url, identity, opts, None).await
+    }
+
+    /// `connect`, refusing before any login when `/info` lacks `capability`:
+    /// a hub that cannot serve what the caller is about to sign in for gets
+    /// no signature.
+    pub(crate) async fn connect_requiring(
+        hub_url: &str,
+        identity: Identity,
+        opts: ConnectOptions,
+        capability: Option<&str>,
+    ) -> Result<Client> {
         let base = hub_url.trim_end_matches('/').to_string();
         if !(base.starts_with("http://") || base.starts_with("https://")) {
             return Err(Error::Url(format!("{hub_url} is not an http(s) url")));
@@ -261,6 +273,9 @@ impl Client {
             }),
         };
         client.refresh_info().await?;
+        if let Some(cap) = capability {
+            client.require(cap)?;
+        }
         if adopted.is_none() {
             client.login().await?;
         }
@@ -273,6 +288,16 @@ impl Client {
 
     pub(crate) fn store(&self) -> &dyn StateStore {
         self.inner.store.as_ref()
+    }
+
+    #[cfg(feature = "voice")]
+    pub(crate) fn http_client(&self) -> reqwest::Client {
+        self.inner.http.clone()
+    }
+
+    #[cfg(feature = "voice")]
+    pub(crate) fn no_farm_auth(&self) -> bool {
+        self.inner.no_farm_auth
     }
 
     pub(crate) fn store_arc(&self) -> Arc<dyn StateStore> {
