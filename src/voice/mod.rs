@@ -123,8 +123,14 @@ pub enum VoiceEvent {
     /// not rejoined; joining again is allowed at once.
     Kicked,
     /// The socket dropped, which ended the room on the hub; the SDK is
-    /// joining again with a fresh key.
+    /// joining again with a fresh key. If that fails, the error is reported
+    /// and the room closes.
     Rejoining,
+    /// The room is joined again. Its roster, sender ids and `may_speak` are
+    /// new, and the hub forgot what it held with the old session: an open
+    /// camera, the mute and deafen state. Comes ahead of what the hub sends
+    /// right after the join.
+    Rejoined,
     /// A participant could not be given this program's key (no DH key
     /// published, or a changed one), so it cannot hear the program.
     KeySkipped {
@@ -328,7 +334,7 @@ impl Client {
             encoder: Mutex::new(new_encoder(&opts)?),
         });
         let _ = &opts;
-        establish(&core, &mut events, channel_id).await?;
+        establish(&core, &mut events, channel_id, false).await?;
         let (give_back, reclaim) = tokio::sync::oneshot::channel();
         tokio::spawn(run(core.clone(), events, cmd_rx, give_back));
         Ok(Voice {
@@ -430,7 +436,14 @@ struct Joined {
 
 /// `voice_join` to an open session: joined, audio connected, key offered.
 /// Used for the first join and again after every dropped socket.
-async fn establish(core: &Arc<Core>, events: &mut EventStream, channel_id: &str) -> Result<()> {
+/// `voice_join` to an open session. False when, on a rejoin, the socket
+/// dropped once more: what was asked went with it, so ask again.
+async fn establish(
+    core: &Arc<Core>,
+    events: &mut EventStream,
+    channel_id: &str,
+    again: bool,
+) -> Result<bool> {
     core.sender
         .send(ClientMessage::VoiceJoin {
             channel_id: channel_id.to_string(),
@@ -446,17 +459,18 @@ async fn establish(core: &Arc<Core>, events: &mut EventStream, channel_id: &str)
                     voice_token,
                     may_speak,
                 })) => {
-                    return Ok(Joined {
+                    return Ok(Some(Joined {
                         channel_id,
                         sender_id,
                         participants,
                         voice_token,
                         may_speak,
-                    })
+                    }))
                 }
                 Some(Ok(Event::Error { context, message })) if context == "voice_join" => {
                     return Err(VoiceError::Refused(message).into())
                 }
+                Some(Ok(Event::Hello { .. })) if again => return Ok(None),
                 Some(Err(e)) => return Err(e),
                 None => return Err(Error::Closed),
                 Some(Ok(_)) => {}
@@ -464,9 +478,14 @@ async fn establish(core: &Arc<Core>, events: &mut EventStream, channel_id: &str)
         }
     })
     .await??;
+    let Some(joined) = joined else {
+        return Ok(false);
+    };
 
     let token = joined.voice_token.clone();
-    let (link, deferred) = connect_transport(core, events, &token).await?;
+    let Some((link, deferred)) = connect_transport(core, events, &token, again).await? else {
+        return Ok(false);
+    };
     let conn = Arc::new(link);
 
     let participants: Vec<Participant> =
@@ -504,13 +523,16 @@ async fn establish(core: &Arc<Core>, events: &mut EventStream, channel_id: &str)
         st.conn = Some(conn);
         st.in_room = true;
     }
+    if again {
+        core.emit(VoiceEvent::Rejoined);
+    }
     spawn_offer(core, others);
     // What arrived while the answer was awaited, a key bundle above all:
     // dropping it would leave this room unable to open that speaker.
     for ev in deferred {
         handle_event(core, ev);
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Offers a WebRTC session bound by the voice token and waits for the hub's
@@ -519,7 +541,8 @@ async fn connect_transport(
     core: &Arc<Core>,
     events: &mut EventStream,
     token: &str,
-) -> Result<(transport::Link, Vec<Event>)> {
+    again: bool,
+) -> Result<Option<(transport::Link, Vec<Event>)>> {
     let bad = |e: String| -> Error { VoiceError::Transport(e).into() };
     let host = url::Url::parse(core.client.base())
         .ok()
@@ -536,10 +559,11 @@ async fn connect_transport(
     let answer = step(async {
         loop {
             match events.next().await {
-                Some(Ok(Event::VoiceRtcAnswer { sdp })) => return Ok(sdp),
+                Some(Ok(Event::VoiceRtcAnswer { sdp })) => return Ok(Some(sdp)),
                 Some(Ok(Event::Error { context, message })) if context == "voice_rtc_offer" => {
                     return Err(VoiceError::Refused(message).into())
                 }
+                Some(Ok(Event::Hello { .. })) if again => return Ok(None),
                 Some(Err(e)) => return Err(e),
                 None => return Err(Error::Closed),
                 Some(Ok(ev)) => deferred.push(ev),
@@ -547,7 +571,10 @@ async fn connect_transport(
         }
     })
     .await??;
-    Ok((offer.accept(&answer).map_err(bad)?, deferred))
+    let Some(answer) = answer else {
+        return Ok(None);
+    };
+    Ok(Some((offer.accept(&answer).map_err(bad)?, deferred)))
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -706,7 +733,11 @@ async fn run(
             ev = events.next() => match ev {
                 None => break,
                 Some(Err(e)) => core.fail(e),
-                Some(Ok(Event::Hello { .. })) => rejoin(&core, &mut events).await,
+                Some(Ok(Event::Hello { .. })) => {
+                    if !rejoin(&core, &mut events).await {
+                        break;
+                    }
+                }
                 Some(Ok(ev)) => handle_event(&core, ev),
             },
             dg = receive(&conn) => match dg {
@@ -738,8 +769,9 @@ async fn receive(conn: &Option<Arc<transport::Link>>) -> std::result::Result<Vec
 }
 
 /// A second `hello` means the socket dropped and came back: the hub already
-/// ran `leave_voice`, so the old session is dead. Join again.
-async fn rejoin(core: &Arc<Core>, events: &mut EventStream) {
+/// ran `leave_voice`, so the old session is dead. Join again. False when that
+/// failed: there is no room any more.
+async fn rejoin(core: &Arc<Core>, events: &mut EventStream) -> bool {
     let channel = {
         let mut st = lock(&core.state);
         st.in_room = false;
@@ -748,8 +780,15 @@ async fn rejoin(core: &Arc<Core>, events: &mut EventStream) {
         st.channel_id.clone()
     };
     core.emit(VoiceEvent::Rejoining);
-    if let Err(e) = establish(core, events, &channel).await {
-        core.fail(e);
+    loop {
+        match establish(core, events, &channel, true).await {
+            Ok(true) => return true,
+            Ok(false) => {}
+            Err(e) => {
+                core.fail(e);
+                return false;
+            }
+        }
     }
 }
 
