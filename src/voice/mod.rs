@@ -125,6 +125,11 @@ pub enum VoiceEvent {
     /// The socket dropped, which ended the room on the hub; the SDK is
     /// joining again with a fresh key.
     Rejoining,
+    /// The room is joined again. Its roster, sender ids and `may_speak` are
+    /// new, and the hub forgot what it held with the old session: an open
+    /// camera, the mute and deafen state. Comes ahead of what the hub sends
+    /// right after the join.
+    Rejoined,
     /// A participant could not be given this program's key (no DH key
     /// published, or a changed one), so it cannot hear the program.
     KeySkipped {
@@ -328,7 +333,7 @@ impl Client {
             encoder: Mutex::new(new_encoder(&opts)?),
         });
         let _ = &opts;
-        establish(&core, &mut events, channel_id).await?;
+        establish(&core, &mut events, channel_id, false).await?;
         let (give_back, reclaim) = tokio::sync::oneshot::channel();
         tokio::spawn(run(core.clone(), events, cmd_rx, give_back));
         Ok(Voice {
@@ -430,7 +435,12 @@ struct Joined {
 
 /// `voice_join` to an open session: joined, audio connected, key offered.
 /// Used for the first join and again after every dropped socket.
-async fn establish(core: &Arc<Core>, events: &mut EventStream, channel_id: &str) -> Result<()> {
+async fn establish(
+    core: &Arc<Core>,
+    events: &mut EventStream,
+    channel_id: &str,
+    again: bool,
+) -> Result<()> {
     core.sender
         .send(ClientMessage::VoiceJoin {
             channel_id: channel_id.to_string(),
@@ -503,6 +513,9 @@ async fn establish(core: &Arc<Core>, events: &mut EventStream, channel_id: &str)
         st.speaking = false;
         st.conn = Some(conn);
         st.in_room = true;
+    }
+    if again {
+        core.emit(VoiceEvent::Rejoined);
     }
     spawn_offer(core, others);
     // What arrived while the answer was awaited, a key bundle above all:
@@ -748,7 +761,7 @@ async fn rejoin(core: &Arc<Core>, events: &mut EventStream) {
         st.channel_id.clone()
     };
     core.emit(VoiceEvent::Rejoining);
-    if let Err(e) = establish(core, events, &channel).await {
+    if let Err(e) = establish(core, events, &channel, true).await {
         core.fail(e);
     }
 }
