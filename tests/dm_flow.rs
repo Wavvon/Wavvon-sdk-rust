@@ -502,3 +502,14 @@ async fn a_conversation_with_a_person_on_another_hub_names_where() {
         .is_err());
     let _ = DmPlaintext::text("");
 }
+
+#[test]
+fn a_dh_signer_crosses_threads_and_awaits() {
+    fn send_sync<T: Send + Sync + ?Sized>() {}
+    send_sync::<dyn wavvon_sdk::DhSigner>();
+    fn spawnable<F: std::future::Future + Send>(_: F) {}
+    fn publish_on_any_thread(client: Client, signer: Box<dyn wavvon_sdk::DhSigner>) {
+        spawnable(async move { client.publish_dh_key_as(signer.as_ref()).await });
+    }
+    let _ = publish_on_any_thread;
+}

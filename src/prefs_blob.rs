@@ -258,12 +258,24 @@ impl PrefsBlobSync {
 
     /// The highest-versioned blob any target holds, decrypted. A blob whose
     /// signature does not verify, or that does not open, is skipped: the hub is
-    /// not trusted to hold it faithfully. An unreachable hub is skipped too, so a
-    /// `None` means "nothing readable anywhere", not "nothing exists".
-    pub async fn pull(&mut self) -> Option<PrefsSnapshot> {
+    /// not trusted to hold it faithfully. A hub that cannot be read (unreachable,
+    /// or refusing) is skipped, but `Ok(None)` needs at least one target to have
+    /// answered: when none did, this is `Error::Transient`, so "no blob
+    /// anywhere" is never concluded from an outage.
+    pub async fn pull(&mut self) -> Result<Option<PrefsSnapshot>> {
         let mut best: Option<PrefsSnapshot> = None;
+        let mut answered = false;
+        let mut last: Option<Error> = None;
         for hub in &self.targets {
-            let Ok(Some(blob)) = get_prefs_blob(hub, &self.master_pubkey, &self.call).await else {
+            let blob = match get_prefs_blob(hub, &self.master_pubkey, &self.call).await {
+                Ok(blob) => blob,
+                Err(e) => {
+                    last = Some(e);
+                    continue;
+                }
+            };
+            answered = true;
+            let Some(blob) = blob else {
                 continue;
             };
             if blob.master_pubkey != self.master_pubkey || !verify_prefs_blob(&blob) {
@@ -282,13 +294,26 @@ impl PrefsBlobSync {
                 });
             }
         }
+        if !answered {
+            return Err(match last {
+                Some(e @ Error::Transient { .. }) => e,
+                Some(e) => Error::Transient {
+                    attempts: 1,
+                    last: e.to_string(),
+                },
+                None => Error::Transient {
+                    attempts: 0,
+                    last: "no prefs blob target".into(),
+                },
+            });
+        }
         if let Some(b) = &best {
             if b.version >= self.version {
                 self.version = b.version;
                 self.base = b.contents.clone();
             }
         }
-        best
+        Ok(best)
     }
 
     /// Writes the current contents, edited by `edit`, as the next version to
@@ -317,7 +342,9 @@ impl PrefsBlobSync {
             self.base = contents;
             return Ok(true);
         }
-        self.pull().await;
-        Ok(false)
+        match self.pull().await {
+            Ok(_) | Err(Error::Transient { .. }) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 }

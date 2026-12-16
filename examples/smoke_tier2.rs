@@ -389,7 +389,7 @@ async fn main() -> Result<(), E> {
         let new_sync = || PrefsBlobSync::from_entropy(&seed_a, targets.clone(), call.clone());
         let mut stale = new_sync()?;
         let mut p1 = new_sync()?;
-        p1.pull().await;
+        p1.pull().await?;
         must!(
             p1.push(|c| {
                 c.settings
@@ -400,7 +400,7 @@ async fn main() -> Result<(), E> {
             "first push refused"
         );
         let mut p2 = new_sync()?;
-        let snap = p2.pull().await.ok_or("second client pulled nothing")?;
+        let snap = p2.pull().await?.ok_or("second client pulled nothing")?;
         must!(
             snap.contents.settings.as_ref().and_then(|s| s.get("smoke")) == Some(&"v1".into()),
             "second client pulled {snap:?}"
@@ -420,7 +420,7 @@ async fn main() -> Result<(), E> {
             stale.push(put("v2")).await?,
             "the retry after a stale push was refused"
         );
-        let again = p2.pull().await.ok_or("pull after retry empty")?;
+        let again = p2.pull().await?.ok_or("pull after retry empty")?;
         must!(
             again.version == snap.version + 1
                 && again
@@ -438,7 +438,7 @@ async fn main() -> Result<(), E> {
             targets.clone(),
             call.clone(),
         );
-        let got = ro.pull().await.ok_or("paired device pulled nothing")?;
+        let got = ro.pull().await?.ok_or("paired device pulled nothing")?;
         must!(
             got.contents.settings.as_ref().and_then(|s| s.get("smoke")) == Some(&"v2".into()),
             "paired device pulled {got:?}"
