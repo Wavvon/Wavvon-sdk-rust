@@ -28,7 +28,9 @@ pub(crate) fn key32(hex_str: &str) -> Option<[u8; 32]> {
 
 /// A key that can sign a DH key record: an [`Identity`](crate::Identity), or
 /// the master of a paired device (`Identity::from_seed(master_seed)`).
-pub trait DhSigner {
+/// `Send + Sync` so a `&dyn DhSigner` can be held across an await on a
+/// multi-threaded runtime.
+pub trait DhSigner: Send + Sync {
     fn public_key_hex(&self) -> String;
     fn sign(&self, message: &[u8]) -> [u8; 64];
 }

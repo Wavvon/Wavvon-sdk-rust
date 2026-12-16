@@ -1154,6 +1154,27 @@ async fn prefs_targets_are_the_designation_else_the_fallback() {
 }
 
 #[tokio::test]
+async fn pull_with_no_target_answering_is_transient_not_none() {
+    let mut sync =
+        PrefsBlobSync::from_entropy(&ENTROPY, vec!["http://127.0.0.1:1".into()], one_try())
+            .unwrap();
+    assert!(matches!(sync.pull().await, Err(Error::Transient { .. })));
+    assert!(
+        !sync.push(|_| {}).await.unwrap(),
+        "push still reports false"
+    );
+}
+
+#[tokio::test]
+async fn pull_is_none_when_one_target_answered_404_and_the_rest_were_unreachable() {
+    let (a, _hub) = spawn(&[]).await;
+    member(&a).await;
+    let targets = vec!["http://127.0.0.1:1".to_string(), a];
+    let mut sync = PrefsBlobSync::from_entropy(&ENTROPY, targets, one_try()).unwrap();
+    assert!(sync.pull().await.unwrap().is_none());
+}
+
+#[tokio::test]
 async fn a_blob_is_pushed_to_every_home_hub_and_pulled_at_its_highest_version() {
     let (a, hub_a) = spawn(&[]).await;
     let (b, hub_b) = spawn(&[]).await;
@@ -1162,7 +1183,7 @@ async fn a_blob_is_pushed_to_every_home_hub_and_pulled_at_its_highest_version() 
     let targets = vec![a.clone(), "http://127.0.0.1:1".to_string(), b.clone()];
 
     let mut writer = PrefsBlobSync::from_entropy(&ENTROPY, targets.clone(), one_try()).unwrap();
-    assert!(writer.pull().await.is_none(), "nothing yet");
+    assert!(writer.pull().await.unwrap().is_none(), "nothing yet");
     assert!(writer
         .push(|c| c.blocked_users.push("one".into()))
         .await
@@ -1191,7 +1212,7 @@ async fn a_blob_is_pushed_to_every_home_hub_and_pulled_at_its_highest_version() 
     );
 
     let mut other = PrefsBlobSync::from_entropy(&ENTROPY, targets, one_try()).unwrap();
-    let snapshot = other.pull().await.unwrap();
+    let snapshot = other.pull().await.unwrap().unwrap();
     assert_eq!(snapshot.version, 2);
     assert_eq!(snapshot.contents.blocked_users, vec!["one".to_string()]);
     assert_eq!(snapshot.contents.hide_birthdays, Some(true));
@@ -1252,7 +1273,10 @@ async fn a_blob_the_hub_forged_or_that_does_not_open_is_skipped() {
     let mut forged = good.clone();
     forged.blob_version = 9;
     hub.lock().unwrap().prefs.insert(master.clone(), forged);
-    assert!(reader.pull().await.is_none(), "signature does not verify");
+    assert!(
+        reader.pull().await.unwrap().is_none(),
+        "signature does not verify"
+    );
 
     let wrong_key = build_prefs_blob(
         &master_seed,
@@ -1262,7 +1286,7 @@ async fn a_blob_the_hub_forged_or_that_does_not_open_is_skipped() {
     .unwrap();
     hub.lock().unwrap().prefs.insert(master.clone(), wrong_key);
     assert!(
-        reader.pull().await.is_none(),
+        reader.pull().await.unwrap().is_none(),
         "does not open under the blob key"
     );
 
@@ -1273,7 +1297,10 @@ async fn a_blob_the_hub_forged_or_that_does_not_open_is_skipped() {
     )
     .unwrap();
     hub.lock().unwrap().prefs.insert(master, someone_else);
-    assert!(reader.pull().await.is_none(), "signed by another master");
+    assert!(
+        reader.pull().await.unwrap().is_none(),
+        "signed by another master"
+    );
 
     let stored = put_prefs_blob(&url, &good, &call()).await;
     assert!(
@@ -1300,7 +1327,7 @@ async fn a_paired_device_reads_with_the_handed_over_key_but_cannot_write() {
         call(),
     );
     assert_eq!(
-        reader.pull().await.unwrap().contents.blocked_users,
+        reader.pull().await.unwrap().unwrap().contents.blocked_users,
         vec!["shared".to_string()]
     );
     let err = reader.push(|_| {}).await.unwrap_err();
@@ -1334,7 +1361,7 @@ async fn an_unmanaged_field_in_the_blob_survives_an_edit() {
     put_prefs_blob(&url, &blob, &call()).await.unwrap();
 
     let mut sync = PrefsBlobSync::from_entropy(&ENTROPY, vec![url.clone()], call()).unwrap();
-    sync.pull().await.unwrap();
+    sync.pull().await.unwrap().unwrap();
     assert!(sync
         .push(|c| c.blocked_users.push("new".into()))
         .await

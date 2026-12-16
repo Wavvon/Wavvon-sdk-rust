@@ -200,7 +200,7 @@ On top of `wavvon-identity`, mirroring the TypeScript SDK. Calls that carry no s
   `Identity::device(seed, cert, Some(dh_scalar))`.
 - `recovery`: contacts (session), rotation requests and attestations (no session).
 - `home_hub`: build, sign, read and publish the home hub designation; `ensure_home_hub_designation` makes the first hub home and never overrides a choice.
-- `prefs_blob`: derive, encrypt, sign, push and pull the prefs blob. `PrefsBlobSync` pulls the highest verified version from any home hub, pushes to all of them and recovers from a lost version race; a paired device reads with the handed-over key (`PrefsBlobSync::read_only`) and cannot write. Fields the SDK does not know are carried forward.
+- `prefs_blob`: derive, encrypt, sign, push and pull the prefs blob. `PrefsBlobSync` pulls the highest verified version from any home hub, pushes to all of them and recovers from a lost version race; a paired device reads with the handed-over key (`PrefsBlobSync::read_only`) and cannot write. `pull` returns `Ok(None)` only when at least one target answered without a readable blob; when none answered it is `Error::Transient`. Fields the SDK does not know are carried forward.
 - `backup`, `archive`, `phrase`, `ecies`: the `.wavvon-backup` and archive envelopes (Argon2id is heavy: call from
   `spawn_blocking`), the 24-word phrase, the key wrap.
 
