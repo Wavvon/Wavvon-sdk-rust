@@ -186,7 +186,10 @@ async fn serve_ws(m: Shared, mut socket: WebSocket) {
         tokio::time::sleep(Duration::from_millis(150)).await;
         return;
     }
-    while let Some(Ok(Message::Text(t))) = socket.recv().await {
+    // The client sends a WebSocket ping frame right after connecting; only a close or an
+    // error ends the loop, not a frame that is not text.
+    while let Some(Ok(frame)) = socket.recv().await {
+        let Message::Text(t) = frame else { continue };
         let v: Value = serde_json::from_str(t.as_str()).unwrap();
         if v["type"] == "ping" {
             let _ = socket
