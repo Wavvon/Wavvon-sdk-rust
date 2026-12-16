@@ -78,6 +78,7 @@ A fuller bot with a slash command is `examples/echo_bot.rs`.
 | Auth: `tagged-v2` signing bound to the hub key from `/info` (`tagged-v1` for older hubs); a missing or unknown scheme is refused | `auth` |
 | Retry: capped exponential backoff with jitter on 429/5xx/408/network; transient is `Error::Transient`, never an answer | `retry`, `Client` |
 | Re-auth on 401, observable `ConnectionState` | `Client::state` |
+| Any hub route the generated client lacks, under the same session, retry and re-auth rules: `request(method, path, query, json)`; `request_raw(.., content_type, body)` for uploads and multipart (one attempt, no per-attempt timeout, since the body cannot be repeated) | `Client::request`, `Client::request_raw`, `HubResponse` |
 | Capabilities from `GET /info`, typed `Error::UnsupportedByHub` | `caps`, `Client::require` |
 | Keyset pager as a `Stream` (`Client::users`) | `pager` |
 | WebSocket loop: seq tracking, `resume`, `replay_unavailable` surfaced, `Event::Unknown { kind, raw }`, every hub frame typed | `Client::events` |
