@@ -34,6 +34,7 @@ same. Run `rustup update stable` first; toolchain skew breaks clippy.
 - `tests/conformance.rs`: byte equality against `wire-vectors.json` (Wavvon-server owns it). Never copy the file in.
 - `tests/session_flow.rs`: retry, re-auth and resume against an in-process fake hub.
   `examples/smoke.rs` is the real-hub check.
+- `examples/smoke_tier2.rs` is the tier-2 real-hub check, a mirror of the TypeScript SDK's `test/smoke-tier2.mjs`: session adoption, proof of work, self device cert and revocation, pairing and a paired device's login, home hub, prefs blob sync (stale retry, read-only), ratchet DMs between three identities with a paired device reading and sending as the master, and the typed `message`/`dm`/`dm_typing` frames. Run it with `WAVVON_SMOKE_HUB=<url> cargo run --example smoke_tier2` against a hub that is not invite-only (or give `WAVVON_SMOKE_INVITE`); fresh random identities, a pause after each step to stay under the hub's per-IP limiter. With `WAVVON_SMOKE_TS_SDK=<path to the TS SDK dist/index.js>` it also spawns `examples/smoke_tier2_ts_peer.mjs` (node) and trades DMs with the TypeScript SDK in both directions. Step 7f is informational (a paired device cannot read the other device's own messages).
 
 ## Rules
 
