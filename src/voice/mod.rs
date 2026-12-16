@@ -26,6 +26,7 @@ use tokio::time::Instant;
 use wavvon_identity::{voice_key_unwrap, voice_key_wrap, voice_packet_open, voice_packet_seal};
 
 use crate::client::{Client, EventSender, EventStream, EventsOptions, SocketState};
+use crate::dh::DhSigner;
 use crate::dm::per_message;
 use crate::error::{Error, Result, VoiceError};
 use crate::events::{
@@ -229,7 +230,29 @@ impl Client {
     }
 
     pub async fn join_voice_with(&self, channel_id: &str, opts: VoiceOptions) -> Result<Voice> {
-        self.join_voice_inner(channel_id, opts, None).await
+        self.join_voice_inner(channel_id, opts, None, None).await
+    }
+
+    /// [`Client::join_voice_with`] for an identity the hub seats under another
+    /// key than the one the client signs with: a program that signs in with a
+    /// self-signed device cert is seated as its master, and the hub accepts a
+    /// DH record only for the seated key. The DH key is published under
+    /// `signer`'s name, signed by it ([`Client::publish_dh_key_as`]); voice
+    /// keys are wrapped and unwrapped with the client identity's own DH key, so
+    /// that is the key peers find under `signer`.
+    ///
+    /// A paired device, whose DH key is a scalar handed over by pairing and not
+    /// derived from its seed, is still refused
+    /// ([`AuthError::VoiceNeedsSeedDhKey`](crate::error::AuthError::VoiceNeedsSeedDhKey)):
+    /// the key wrap needs a variant that takes the scalar (Wavvon-server#604).
+    pub async fn join_voice_as(
+        &self,
+        channel_id: &str,
+        signer: &dyn DhSigner,
+        opts: VoiceOptions,
+    ) -> Result<Voice> {
+        self.join_voice_inner(channel_id, opts, None, Some(signer))
+            .await
     }
 
     /// [`Client::join_voice_with`] riding `events`, the program's main
@@ -247,7 +270,21 @@ impl Client {
         events: EventStream,
         opts: VoiceOptions,
     ) -> Result<Voice> {
-        self.join_voice_inner(channel_id, opts, Some(events)).await
+        self.join_voice_inner(channel_id, opts, Some(events), None)
+            .await
+    }
+
+    /// [`Client::join_voice_on`] with the DH key published as `signer`; see
+    /// [`Client::join_voice_as`].
+    pub async fn join_voice_on_as(
+        &self,
+        channel_id: &str,
+        events: EventStream,
+        signer: &dyn DhSigner,
+        opts: VoiceOptions,
+    ) -> Result<Voice> {
+        self.join_voice_inner(channel_id, opts, Some(events), Some(signer))
+            .await
     }
 
     async fn join_voice_inner(
@@ -255,6 +292,7 @@ impl Client {
         channel_id: &str,
         opts: VoiceOptions,
         lent: Option<EventStream>,
+        signer: Option<&dyn DhSigner>,
     ) -> Result<Voice> {
         self.require("channels.voice")?;
         if self.identity().has_dh_override() {
@@ -265,7 +303,10 @@ impl Client {
         self.require("voice.webrtc")?;
         // Without a published key nobody wraps a voice key to this program and
         // it cannot unwrap theirs: it would be deaf and mute.
-        self.publish_dh_key().await?;
+        match signer {
+            Some(signer) => self.publish_dh_key_as(signer).await?,
+            None => self.publish_dh_key().await?,
+        };
         // A socket of its own: the hub ties the room to the connection, so
         // this one carries voice and nothing else the program reads.
         let was_lent = lent.is_some();
