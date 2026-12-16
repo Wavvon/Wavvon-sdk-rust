@@ -4,24 +4,34 @@
 //! same session. See `docs/docs/sdk.md` in Wavvon-docs for the contract.
 
 pub mod apps;
+pub mod archive;
 pub mod auth;
 #[cfg(feature = "axum")]
 pub mod axum_handler;
+pub mod backup;
 pub mod caps;
 mod client;
 pub mod connection_stats;
+pub mod devices;
 mod dh;
 pub mod directory;
 pub mod dm;
 mod dm_import;
+pub mod ecies;
 pub mod error;
 pub mod events;
 pub mod farm;
 #[rustfmt::skip]
 #[allow(unused_variables, rustdoc::invalid_html_tags, clippy::all)]
 pub mod generated;
+pub mod hub_http;
+pub mod identity_wire;
+pub mod master;
 pub mod pager;
+pub mod pairing;
+pub mod phrase;
 pub mod pow;
+pub mod recovery;
 pub mod retry;
 pub mod rotation;
 pub mod session;
@@ -42,8 +52,9 @@ pub use dh::DhSigner;
 pub use directory::{publish_listing, unpublish_listing, Contact, Listing};
 pub use dm::{DmMessage, DmPlaintext, Dms, DmsOptions, Via};
 pub use dm_import::{import_desktop_state, DesktopDmState, ImportReport};
-pub use error::{DmError, Error, Result};
+pub use error::{BackupError, DmError, Error, PairingError, Result};
 pub use events::{ClientMessage, Event, HubEvent};
+pub use hub_http::HubCallOptions;
 pub use pow::SecurityProof;
 pub use rotation::HubKeyRotation;
 pub use session::AuthSession;

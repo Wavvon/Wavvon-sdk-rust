@@ -50,6 +50,13 @@ pub enum Error {
     Store(#[from] crate::store::StoreError),
     #[error(transparent)]
     Voice(#[from] VoiceError),
+    #[error(transparent)]
+    Pairing(#[from] PairingError),
+    #[error(transparent)]
+    Backup(#[from] BackupError),
+    /// A key, phrase or wrapped secret that does not decode or open.
+    #[error("identity crypto: {0}")]
+    Crypto(String),
     /// A paged list ran past the page cap the caller set. The rows already
     /// yielded are real but the list is not complete.
     #[error(
@@ -156,4 +163,36 @@ pub enum VerifyError {
     Stale { skew: u64 },
     #[error("webhook secret must be base64url (no padding) of 32 bytes")]
     BadSecret,
+}
+
+/// Why a device pairing stopped. Mirrors the TypeScript SDK's `PairingError` kinds.
+#[derive(Debug, thiserror::Error, PartialEq, Eq, Clone, Copy)]
+pub enum PairingError {
+    /// The code is not JSON, lacks a field, or its master signature does not verify.
+    #[error("invalid code")]
+    InvalidCode,
+    #[error("expired")]
+    Expired,
+    /// No home hub in the offer took the claim.
+    #[error("unreachable")]
+    Unreachable,
+    /// The hub answered with a cert for a different master or device, or a bad signature.
+    #[error("wrong identity")]
+    WrongIdentity,
+    #[error("timeout")]
+    Timeout,
+}
+
+/// Why a `.wavvon-backup` file or an archive did not open.
+#[derive(Debug, thiserror::Error, PartialEq, Eq, Clone, Copy)]
+pub enum BackupError {
+    #[error("unsupported backup format")]
+    UnsupportedBackupFormat,
+    #[error("unsupported archive format")]
+    UnsupportedArchiveFormat,
+    #[error("archive too new")]
+    ArchiveTooNew,
+    /// A wrong passphrase or damaged ciphertext.
+    #[error("decrypt failed")]
+    DecryptFailed,
 }

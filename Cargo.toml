@@ -27,6 +27,9 @@ tokio-tungstenite = { version = "0.30.0", default-features = false, features = [
 ed25519-dalek = "3.0.0"
 wavvon-identity = { version = "0.8.0", git = "https://github.com/Wavvon/Wavvon-server", rev = "42b4741840760d98080c461b6fadfd80b67047ca" }
 hex = "0.4.3"
+aes-gcm = "0.10"
+argon2 = "0.5"
+bip39 = "2"
 x25519-dalek = "3"
 hmac = "0.13.0"
 sha2 = "0.11.1"
@@ -55,6 +58,12 @@ tokio = { version = "1.53.3", features = ["rt-multi-thread", "macros", "time", "
 
 [lib]
 doctest = false
+
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.test.package.argon2]
+opt-level = 3
 
 [[example]]
 name = "echo_bot"
