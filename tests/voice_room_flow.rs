@@ -415,3 +415,65 @@ async fn voice_rides_a_lent_stream_and_the_hub_sees_the_join_on_it() {
         [json!({ "type": "voice_join", "channel_id": "ch1" })]
     );
 }
+
+fn cert_of(master_seed: [u8; 32], sub_seed: [u8; 32]) -> SubkeyCert {
+    let master = SigningKey::from_bytes(&master_seed);
+    let sub = SigningKey::from_bytes(&sub_seed);
+    let (m, s) = (
+        hex::encode(master.verifying_key().to_bytes()),
+        hex::encode(sub.verifying_key().to_bytes()),
+    );
+    let bytes = SubkeyCert::signing_bytes(&m, &s, "", 1, None, &[]);
+    SubkeyCert {
+        master_pubkey: m,
+        subkey_pubkey: s,
+        device_label: String::new(),
+        issued_at: 1,
+        not_after: None,
+        fallback_hubs: vec![],
+        signature: hex::encode(master.sign(&bytes).to_bytes()),
+    }
+}
+
+#[tokio::test]
+async fn join_voice_as_publishes_the_dh_key_under_the_signer_and_reaches_the_room() {
+    let caps = ["channels.voice", "voice.webrtc"];
+    let (url, h) = spawn(hub(&caps, &"ab".repeat(32))).await;
+    let id = Identity::device([2; 32], cert_of([1; 32], [2; 32]), None).unwrap();
+    let own_dh = id.dh_public_key_hex();
+    let master = Identity::from_seed([1; 32]);
+    let client = Client::connect(&url, id, fast()).await.unwrap();
+    let e = client
+        .join_voice_as("ch1", &master, VoiceOptions::default())
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(&e, Error::Voice(VoiceError::Refused(_))), "{e:?}");
+    let seated = master.public_key_hex();
+    assert_eq!(calls(&h), [format!("PUT dh-key {seated}")]);
+    let record = h.dh.lock().unwrap().get(&seated).cloned().unwrap();
+    assert_eq!(record["dh_pubkey_hex"], own_dh);
+    assert_eq!(
+        h.ws_frames.lock().unwrap().clone(),
+        [json!({ "type": "voice_join", "channel_id": "ch1" })]
+    );
+}
+
+#[tokio::test]
+async fn join_voice_as_still_refuses_a_paired_device_scalar() {
+    let caps = ["channels.voice", "voice.webrtc"];
+    let (url, h) = spawn(hub(&caps, &"ab".repeat(32))).await;
+    let id = Identity::device([2; 32], cert_of([1; 32], [2; 32]), Some([9; 32])).unwrap();
+    let master = Identity::from_seed([1; 32]);
+    let client = Client::connect(&url, id, fast()).await.unwrap();
+    let e = client
+        .join_voice_as("ch1", &master, VoiceOptions::default())
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(e, Error::Auth(AuthError::VoiceNeedsSeedDhKey)),
+        "{e:?}"
+    );
+    assert!(calls(&h).is_empty());
+}
