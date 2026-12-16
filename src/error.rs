@@ -133,7 +133,7 @@ pub enum VoiceError {
     Codec(String),
 }
 
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 pub enum AuthError {
     /// The hub named no scheme, or one this SDK does not sign. Never answered raw.
     #[error("hub named no supported challenge scheme (got {0:?})")]

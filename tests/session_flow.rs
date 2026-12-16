@@ -29,6 +29,7 @@ struct Mock {
     resumes: Mutex<Vec<i64>>,
     /// A kick, ban or leave: the hub refuses every new login.
     refuse_logins: AtomicBool,
+    refused_logins: AtomicU32,
     profile: Mutex<Option<Value>>,
 }
 
@@ -70,6 +71,7 @@ async fn verify(State(m): State<Shared>, Json(body): Json<Value>) -> Response {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     if m.refuse_logins.load(Ordering::SeqCst) {
+        m.refused_logins.fetch_add(1, Ordering::SeqCst);
         return (StatusCode::FORBIDDEN, "banned").into_response();
     }
     let n = m.logins.fetch_add(1, Ordering::SeqCst) + 1;
@@ -225,6 +227,7 @@ async fn spawn(caps: &[&'static str], challenge_429s: u32, me_app_503s: u32) -> 
         ws_conns: AtomicU32::new(0),
         resumes: Mutex::new(Vec::new()),
         refuse_logins: AtomicBool::new(false),
+        refused_logins: AtomicU32::new(0),
         profile: Mutex::new(None),
     });
     let app = Router::new()
@@ -373,6 +376,22 @@ async fn a_dead_session_reauthenticates_by_itself() {
     let m = client.send_message("chan", "hi", None).await.unwrap();
     assert_eq!(m.content, "hi");
     assert_eq!(mock.logins.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn a_refused_login_is_not_repeated_by_every_request() {
+    let (url, mock) = spawn(&["apps.register"], 0, 0).await;
+    let client = connect(&url).await;
+    *mock.valid_token.lock().unwrap() = "revoked".into();
+    mock.refuse_logins.store(true, Ordering::SeqCst);
+    for _ in 0..5 {
+        let refused = client.send_message("chan", "hi", None).await;
+        assert!(
+            matches!(&refused, Err(Error::Status { status: 403, body }) if body == "banned"),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(mock.refused_logins.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

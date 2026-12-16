@@ -15,7 +15,7 @@ use crate::apps::{AppCommand, AppProfile, AppRegistration, Subscription};
 use crate::auth::Identity;
 use crate::caps::{self, Capabilities};
 use crate::connection_stats::RttStats;
-use crate::error::{Error, Result};
+use crate::error::{AuthError, Error, Result};
 use crate::events::{ChatMessage, ClientMessage, Event, HubEvent};
 use crate::generated;
 use crate::pager::pager;
@@ -214,9 +214,49 @@ struct Inner {
     session: Session,
     api: generated::Client,
     info: RwLock<(String, Capabilities)>,
-    reauth: Mutex<()>,
+    reauth: Mutex<Option<Refusal>>,
     state: watch::Sender<ConnectionState>,
     pub(crate) store: Arc<dyn StateStore>,
+}
+
+/// How long a refused login stands for the requests that come after it.
+const REFUSAL_STANDS: Duration = Duration::from_secs(60);
+
+/// The hub's last definitive no to a fresh login (a ban, a kick). A program
+/// that polls would otherwise log in again on every call and use up the hub's
+/// login limit for everyone behind its address.
+struct Refusal {
+    at: std::time::Instant,
+    why: RefusedWith,
+}
+
+enum RefusedWith {
+    Status(u16, String),
+    Auth(AuthError),
+}
+
+impl Refusal {
+    fn of(error: &Error) -> Option<Self> {
+        let why = match error {
+            Error::Status { status, body } => RefusedWith::Status(*status, body.clone()),
+            Error::Auth(e) => RefusedWith::Auth(e.clone()),
+            _ => return None,
+        };
+        Some(Self {
+            at: std::time::Instant::now(),
+            why,
+        })
+    }
+
+    fn error(&self) -> Error {
+        match &self.why {
+            RefusedWith::Status(status, body) => Error::Status {
+                status: *status,
+                body: body.clone(),
+            },
+            RefusedWith::Auth(e) => Error::Auth(e.clone()),
+        }
+    }
 }
 
 /// A session with one hub. Cheap to clone; clones share the session.
@@ -284,7 +324,7 @@ impl Client {
                 session,
                 api,
                 info: RwLock::new((String::new(), Capabilities::default())),
-                reauth: Mutex::new(()),
+                reauth: Mutex::new(None),
                 state,
                 store: opts
                     .store
@@ -717,20 +757,27 @@ impl Client {
     }
 
     /// Re-authenticates unless another caller already did since `stale` was
-    /// read.
+    /// read. A definitive refusal stands for a minute: callers get it back
+    /// without another login.
     pub(crate) async fn reauth(&self, stale: Option<String>) -> Result<()> {
-        let _guard = self.inner.reauth.lock().await;
+        let mut refused = self.inner.reauth.lock().await;
         if self.token() != stale {
             return Ok(());
         }
+        if let Some(r) = refused.as_ref().filter(|r| r.at.elapsed() < REFUSAL_STANDS) {
+            return Err(r.error());
+        }
+        *refused = None;
         self.set_state(ConnectionState::Reconnecting { attempt: 1 });
         match Box::pin(self.login()).await {
             Ok(()) => Ok(()),
-            Err(e @ Error::Status { .. } | e @ Error::Auth(_)) => {
-                self.set_state(ConnectionState::Closed);
+            Err(e) => {
+                *refused = Refusal::of(&e);
+                if refused.is_some() {
+                    self.set_state(ConnectionState::Closed);
+                }
                 Err(e)
             }
-            Err(e) => Err(e),
         }
     }
 
