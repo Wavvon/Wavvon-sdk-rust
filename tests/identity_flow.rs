@@ -13,22 +13,32 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde_json::{json, Value};
+use wavvon_identity::{HomeHubList, SignedPrefsBlob};
 use wavvon_sdk::auth::challenge_signing_bytes;
 use wavvon_sdk::devices::{
     ensure_self_device_cert, list_device_certs, list_device_revocations, post_device_revocation,
     register_device_cert, revoke_device, EnsureSelfDeviceCert,
+};
+use wavvon_sdk::home_hub::{
+    build_home_hub_list, ensure_home_hub_designation, get_home_hub_designation,
+    put_home_hub_designation,
 };
 use wavvon_sdk::identity_wire::{
     build_revocation, build_subkey_cert, PairingClaim, PairingComplete, PairingOffer,
     PairingStatus, RevocationEntry, SubkeyCert, SubkeyCertSpec,
 };
 use wavvon_sdk::master::{
-    dh_scalar_from_seed, master_public_key, master_seed_from_entropy, public_key_of,
+    derive_prefs_blob_key, dh_scalar_from_seed, master_public_key, master_seed_from_entropy,
+    public_key_of,
 };
 use wavvon_sdk::pairing::{
     approve_pairing, await_pairing_claim, await_pairing_complete, claim_pairing,
     create_pairing_offer, parse_pairing_code, post_pairing_complete, ApprovePairing,
     CreatePairingOffer, PairingPollOptions,
+};
+use wavvon_sdk::prefs_blob::{
+    build_prefs_blob, decrypt_prefs_blob, encrypt_prefs_blob, get_prefs_blob, put_prefs_blob,
+    resolve_prefs_targets, PrefsBlobContents, PrefsBlobSync, PrefsTargets, SavedSticker,
 };
 use wavvon_sdk::recovery::{
     attest_rotation_request, get_recovery_contacts, get_rotation_request_bundle,
@@ -52,6 +62,8 @@ struct Hub {
     contacts: HashMap<String, (u32, Vec<String>)>,
     requests: Vec<Value>,
     attestations: Vec<(String, String)>,
+    designations: HashMap<String, HomeHubList>,
+    prefs: HashMap<String, SignedPrefsBlob>,
 }
 
 type Shared = Arc<Mutex<Hub>>;
@@ -172,6 +184,91 @@ async fn list_revocations(
             .cloned()
             .collect(),
     )
+}
+
+async fn get_designation(
+    State(h): State<Shared>,
+    Path(master): Path<String>,
+) -> Reply<Json<HomeHubList>> {
+    let hub = h.lock().unwrap();
+    hub.designations
+        .get(&master)
+        .cloned()
+        .map(Json)
+        .ok_or((StatusCode::NOT_FOUND, "No designation".into()))
+}
+
+async fn put_designation(
+    State(h): State<Shared>,
+    Path(master): Path<String>,
+    Json(list): Json<HomeHubList>,
+) -> Reply<StatusCode> {
+    let mut hub = h.lock().unwrap();
+    if list.master_pubkey != master {
+        return bad("master_pubkey mismatch between URL and body");
+    }
+    if list.verify().is_err() {
+        return bad("Bad signature");
+    }
+    if !hub.certs.iter().any(|c| c.master_pubkey == master) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "no member linked to that master".into(),
+        ));
+    }
+    if hub
+        .designations
+        .get(&master)
+        .is_some_and(|c| list.sequence <= c.sequence)
+    {
+        return Err((StatusCode::CONFLICT, "sequence must exceed current".into()));
+    }
+    hub.designations.insert(master, list);
+    Ok(StatusCode::OK)
+}
+
+async fn get_prefs(
+    State(h): State<Shared>,
+    Path(master): Path<String>,
+) -> Reply<Json<SignedPrefsBlob>> {
+    let hub = h.lock().unwrap();
+    hub.prefs
+        .get(&master)
+        .cloned()
+        .map(Json)
+        .ok_or((StatusCode::NOT_FOUND, "No prefs blob".into()))
+}
+
+async fn put_prefs(
+    State(h): State<Shared>,
+    Path(master): Path<String>,
+    Json(blob): Json<SignedPrefsBlob>,
+) -> Reply<StatusCode> {
+    let mut hub = h.lock().unwrap();
+    if blob.master_pubkey != master {
+        return bad("master_pubkey mismatch between URL and body");
+    }
+    if blob.verify().is_err() {
+        return bad("Bad signature");
+    }
+    if !hub.certs.iter().any(|c| c.master_pubkey == master) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "no member linked to that master".into(),
+        ));
+    }
+    if hub
+        .prefs
+        .get(&master)
+        .is_some_and(|c| blob.blob_version <= c.blob_version)
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            "blob_version must exceed current".into(),
+        ));
+    }
+    hub.prefs.insert(master, blob);
+    Ok(StatusCode::OK)
 }
 
 async fn pairing_offer(State(h): State<Shared>, Json(o): Json<PairingOffer>) -> Reply<StatusCode> {
@@ -397,6 +494,11 @@ async fn spawn(caps: &[&str]) -> (String, Shared) {
             "/identity/{master}/revocations",
             get(list_revocations).post(post_revocation),
         )
+        .route(
+            "/identity/{master}/designation",
+            get(get_designation).post(put_designation),
+        )
+        .route("/identity/{master}/prefs", get(get_prefs).put(put_prefs))
         .route("/identity/pairing/offer", post(pairing_offer))
         .route("/identity/pairing/claim", post(pairing_claim))
         .route("/identity/pairing/complete", post(pairing_complete))
@@ -426,6 +528,16 @@ fn fast_retry() -> RetryPolicy {
 fn call() -> HubCallOptions {
     HubCallOptions {
         retry: fast_retry(),
+        ..Default::default()
+    }
+}
+
+fn one_try() -> HubCallOptions {
+    HubCallOptions {
+        retry: RetryPolicy {
+            max_attempts: 1,
+            ..fast_retry()
+        },
         ..Default::default()
     }
 }
@@ -754,7 +866,7 @@ async fn a_claim_no_hub_takes_is_unreachable_and_a_silent_host_times_out() {
 
     let mut elsewhere = host.offer.clone();
     elsewhere.home_hubs = vec!["http://127.0.0.1:1".into()];
-    let err = claim_pairing(&elsewhere, "x", None, &call())
+    let err = claim_pairing(&elsewhere, "x", None, &one_try())
         .await
         .unwrap_err();
     assert!(
@@ -884,4 +996,357 @@ async fn a_rotation_request_for_an_account_without_contacts_is_refused() {
     .await
     .unwrap_err();
     assert_eq!(status_of(err), 400);
+}
+
+async fn member(url: &str) -> Client {
+    let client = login(url, ENTROPY).await;
+    ensure_self_device_cert(
+        &client,
+        &ENTROPY,
+        EnsureSelfDeviceCert {
+            existing: None,
+            device_label: String::new(),
+            now: 1,
+            persist: None,
+        },
+    )
+    .await
+    .unwrap();
+    client
+}
+
+#[tokio::test]
+async fn the_first_hub_becomes_home_and_the_choice_is_never_overridden() {
+    let (url, hub) = spawn(&[]).await;
+    let master = master_public_key(&ENTROPY).unwrap();
+
+    let err = ensure_home_hub_designation(&url, &ENTROPY, 100, &call())
+        .await
+        .unwrap_err();
+    assert_eq!(status_of(err), 403, "a master this hub has not met");
+    assert!(get_home_hub_designation(&url, &master, &call())
+        .await
+        .unwrap()
+        .is_none());
+
+    member(&url).await;
+    let list = ensure_home_hub_designation(&url, &ENTROPY, 100, &call())
+        .await
+        .unwrap()
+        .expect("published");
+    assert_eq!(list.hubs, vec![url.clone()]);
+    assert_eq!(list.sequence, 1);
+    assert_eq!(
+        get_home_hub_designation(&url, &master, &call())
+            .await
+            .unwrap()
+            .unwrap()
+            .signature,
+        list.signature
+    );
+
+    assert!(ensure_home_hub_designation(&url, &ENTROPY, 200, &call())
+        .await
+        .unwrap()
+        .is_none());
+
+    let emptied = build_home_hub_list(&master_seed_from_entropy(&ENTROPY).unwrap(), vec![], 300, 2);
+    put_home_hub_designation(&url, &emptied, &call())
+        .await
+        .unwrap();
+    assert!(ensure_home_hub_designation(&url, &ENTROPY, 400, &call())
+        .await
+        .unwrap()
+        .is_none());
+    assert!(hub.lock().unwrap().designations[&master].hubs.is_empty());
+
+    let err = put_home_hub_designation(&url, &emptied, &call())
+        .await
+        .unwrap_err();
+    assert_eq!(status_of(err), 409, "the sequence only moves forward");
+}
+
+#[tokio::test]
+async fn a_designation_the_master_did_not_sign_is_not_believed() {
+    let (url, hub) = spawn(&[]).await;
+    let master = master_public_key(&ENTROPY).unwrap();
+    let stranger = build_home_hub_list(&[0x77; 32], vec!["https://evil.example".into()], 1, 1);
+    hub.lock()
+        .unwrap()
+        .designations
+        .insert(master.clone(), stranger);
+    let err = get_home_hub_designation(&url, &master, &call())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Status { .. }), "{err:?}");
+
+    let mut tampered =
+        build_home_hub_list(&master_seed_from_entropy(&ENTROPY).unwrap(), vec![], 1, 1);
+    tampered.hubs.push("https://evil.example".into());
+    member(&url).await;
+    let err = put_home_hub_designation(&url, &tampered, &call())
+        .await
+        .unwrap_err();
+    assert_eq!(status_of(err), 400);
+}
+
+fn contents(note: &str) -> PrefsBlobContents {
+    PrefsBlobContents {
+        blocked_users: vec![note.into()],
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn prefs_targets_are_the_designation_else_the_fallback() {
+    let (url, _hub) = spawn(&[]).await;
+    let master = master_public_key(&ENTROPY).unwrap();
+    let spec = PrefsTargets {
+        fallback_hubs: Some(vec!["http://fallback.example/".into()]),
+        preferred: None,
+    };
+    assert_eq!(
+        resolve_prefs_targets(&url, &master, &spec, &call())
+            .await
+            .unwrap(),
+        vec!["http://fallback.example".to_string()]
+    );
+    assert_eq!(
+        resolve_prefs_targets(&url, &master, &PrefsTargets::default(), &call())
+            .await
+            .unwrap(),
+        vec![url.clone()]
+    );
+
+    member(&url).await;
+    let list = build_home_hub_list(
+        &master_seed_from_entropy(&ENTROPY).unwrap(),
+        vec![
+            "http://a.example/".into(),
+            "http://b.example".into(),
+            url.clone(),
+        ],
+        1,
+        1,
+    );
+    put_home_hub_designation(&url, &list, &call())
+        .await
+        .unwrap();
+    let targets = resolve_prefs_targets(
+        &url,
+        &master,
+        &PrefsTargets {
+            preferred: Some("http://b.example/".into()),
+            ..spec
+        },
+        &call(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        targets,
+        vec![
+            "http://b.example".to_string(),
+            "http://a.example".into(),
+            url
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_blob_is_pushed_to_every_home_hub_and_pulled_at_its_highest_version() {
+    let (a, hub_a) = spawn(&[]).await;
+    let (b, hub_b) = spawn(&[]).await;
+    member(&a).await;
+    member(&b).await;
+    let targets = vec![a.clone(), "http://127.0.0.1:1".to_string(), b.clone()];
+
+    let mut writer = PrefsBlobSync::from_entropy(&ENTROPY, targets.clone(), one_try()).unwrap();
+    assert!(writer.pull().await.is_none(), "nothing yet");
+    assert!(writer
+        .push(|c| c.blocked_users.push("one".into()))
+        .await
+        .unwrap());
+    assert!(writer
+        .push(|c| {
+            c.hide_birthdays = Some(true);
+            c.stickers = Some(vec![SavedSticker {
+                sha256: "s".into(),
+                name: "n".into(),
+                origin_hub_url: "u".into(),
+                origin_hub_name: "h".into(),
+                saved_at: 5,
+            }]);
+        })
+        .await
+        .unwrap());
+    let master = master_public_key(&ENTROPY).unwrap();
+    assert_eq!(hub_a.lock().unwrap().prefs[&master].blob_version, 2);
+    assert_eq!(hub_b.lock().unwrap().prefs[&master].blob_version, 2);
+    assert!(
+        !hub_a.lock().unwrap().prefs[&master]
+            .ciphertext_hex
+            .contains("one"),
+        "the hub holds ciphertext"
+    );
+
+    let mut other = PrefsBlobSync::from_entropy(&ENTROPY, targets, one_try()).unwrap();
+    let snapshot = other.pull().await.unwrap();
+    assert_eq!(snapshot.version, 2);
+    assert_eq!(snapshot.contents.blocked_users, vec!["one".to_string()]);
+    assert_eq!(snapshot.contents.hide_birthdays, Some(true));
+    assert_eq!(snapshot.contents.stickers.as_ref().unwrap().len(), 1);
+    assert_eq!(other.contents(), &snapshot.contents);
+}
+
+#[tokio::test]
+async fn losing_the_version_race_rereads_and_the_next_push_lands() {
+    let (url, hub) = spawn(&[]).await;
+    member(&url).await;
+    let master = master_public_key(&ENTROPY).unwrap();
+    let mut first = PrefsBlobSync::from_entropy(&ENTROPY, vec![url.clone()], call()).unwrap();
+    let mut second = PrefsBlobSync::from_entropy(&ENTROPY, vec![url.clone()], call()).unwrap();
+    assert!(first
+        .push(|c| c.blocked_users = vec!["from first".into()])
+        .await
+        .unwrap());
+
+    assert!(
+        !second
+            .push(|c| c.blocked_users = vec!["from second".into()])
+            .await
+            .unwrap(),
+        "version 1 is taken"
+    );
+    assert_eq!(
+        second.contents().blocked_users,
+        vec!["from first".to_string()],
+        "re-read"
+    );
+    assert!(second
+        .push(|c| c.blocked_users.push("from second".into()))
+        .await
+        .unwrap());
+    assert_eq!(hub.lock().unwrap().prefs[&master].blob_version, 2);
+    assert_eq!(
+        second.contents().blocked_users,
+        vec!["from first".to_string(), "from second".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn a_blob_the_hub_forged_or_that_does_not_open_is_skipped() {
+    let (url, hub) = spawn(&[]).await;
+    member(&url).await;
+    let master = master_public_key(&ENTROPY).unwrap();
+    let master_seed = master_seed_from_entropy(&ENTROPY).unwrap();
+    let key = derive_prefs_blob_key(&master_seed);
+    let mut reader = PrefsBlobSync::from_entropy(&ENTROPY, vec![url.clone()], call()).unwrap();
+
+    let good = build_prefs_blob(
+        &master_seed,
+        3,
+        &encrypt_prefs_blob(&contents("good"), &key).unwrap(),
+    )
+    .unwrap();
+    let mut forged = good.clone();
+    forged.blob_version = 9;
+    hub.lock().unwrap().prefs.insert(master.clone(), forged);
+    assert!(reader.pull().await.is_none(), "signature does not verify");
+
+    let wrong_key = build_prefs_blob(
+        &master_seed,
+        4,
+        &encrypt_prefs_blob(&contents("x"), &[1; 32]).unwrap(),
+    )
+    .unwrap();
+    hub.lock().unwrap().prefs.insert(master.clone(), wrong_key);
+    assert!(
+        reader.pull().await.is_none(),
+        "does not open under the blob key"
+    );
+
+    let someone_else = build_prefs_blob(
+        &[0x55; 32],
+        5,
+        &encrypt_prefs_blob(&contents("x"), &key).unwrap(),
+    )
+    .unwrap();
+    hub.lock().unwrap().prefs.insert(master, someone_else);
+    assert!(reader.pull().await.is_none(), "signed by another master");
+
+    let stored = put_prefs_blob(&url, &good, &call()).await;
+    assert!(
+        stored.is_err(),
+        "the hub refuses a blob for a master it has not linked to a different signer"
+    );
+}
+
+#[tokio::test]
+async fn a_paired_device_reads_with_the_handed_over_key_but_cannot_write() {
+    let (url, _hub) = spawn(&[]).await;
+    member(&url).await;
+    let mut writer = PrefsBlobSync::from_entropy(&ENTROPY, vec![url.clone()], call()).unwrap();
+    assert!(writer
+        .push(|c| c.blocked_users = vec!["shared".into()])
+        .await
+        .unwrap());
+
+    let blob_key = derive_prefs_blob_key(&master_seed_from_entropy(&ENTROPY).unwrap());
+    let mut reader = PrefsBlobSync::read_only(
+        blob_key,
+        master_public_key(&ENTROPY).unwrap(),
+        vec![url.clone()],
+        call(),
+    );
+    assert_eq!(
+        reader.pull().await.unwrap().contents.blocked_users,
+        vec!["shared".to_string()]
+    );
+    let err = reader.push(|_| {}).await.unwrap_err();
+    assert!(matches!(err, Error::Request(_)), "{err:?}");
+
+    let blob = get_prefs_blob(&url, reader.master_pubkey(), &call())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        decrypt_prefs_blob(&blob.ciphertext_hex, &blob_key)
+            .unwrap()
+            .blocked_users,
+        vec!["shared".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn an_unmanaged_field_in_the_blob_survives_an_edit() {
+    let (url, _hub) = spawn(&[]).await;
+    member(&url).await;
+    let master_seed = master_seed_from_entropy(&ENTROPY).unwrap();
+    let key = derive_prefs_blob_key(&master_seed);
+    let mut newer: PrefsBlobContents = serde_json::from_value(json!({
+        "blocked_users": [], "voice_settings": {}, "from_a_newer_client": { "x": 1 },
+    }))
+    .unwrap();
+    newer.blocked_users.push("old".into());
+    let blob =
+        build_prefs_blob(&master_seed, 1, &encrypt_prefs_blob(&newer, &key).unwrap()).unwrap();
+    put_prefs_blob(&url, &blob, &call()).await.unwrap();
+
+    let mut sync = PrefsBlobSync::from_entropy(&ENTROPY, vec![url.clone()], call()).unwrap();
+    sync.pull().await.unwrap();
+    assert!(sync
+        .push(|c| c.blocked_users.push("new".into()))
+        .await
+        .unwrap());
+    let stored = get_prefs_blob(&url, &master_public_key(&ENTROPY).unwrap(), &call())
+        .await
+        .unwrap()
+        .unwrap();
+    let opened = decrypt_prefs_blob(&stored.ciphertext_hex, &key).unwrap();
+    assert_eq!(opened.extra["from_a_newer_client"], json!({ "x": 1 }));
+    assert_eq!(
+        opened.blocked_users,
+        vec!["old".to_string(), "new".to_string()]
+    );
 }

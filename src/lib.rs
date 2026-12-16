@@ -24,6 +24,7 @@ pub mod farm;
 #[rustfmt::skip]
 #[allow(unused_variables, rustdoc::invalid_html_tags, clippy::all)]
 pub mod generated;
+pub mod home_hub;
 pub mod hub_http;
 pub mod identity_wire;
 pub mod master;
@@ -31,6 +32,7 @@ pub mod pager;
 pub mod pairing;
 pub mod phrase;
 pub mod pow;
+pub mod prefs_blob;
 pub mod recovery;
 pub mod retry;
 pub mod rotation;
