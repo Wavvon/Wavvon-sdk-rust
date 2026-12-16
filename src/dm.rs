@@ -36,21 +36,20 @@ struct Shared {
     seen: Mutex<Seen>,
 }
 
-static SHARED: LazyLock<Mutex<HashMap<usize, Weak<Shared>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+type Registry = HashMap<usize, (Weak<dyn StateStore>, Arc<Shared>)>;
 
-// Keyed by the store's address: a `Dms` holds its store, so the address is
-// not reused while the entry is alive.
+static SHARED: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+// Keyed by the store address and kept for as long as the store lives, so the
+// plaintext cache and the poll state survive between `client.dms()` calls.
 fn shared_for(store: &Arc<dyn StateStore>) -> Arc<Shared> {
     let key = Arc::as_ptr(store).cast::<()>() as usize;
     let mut map = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-    map.retain(|_, w| w.strong_count() > 0);
-    if let Some(shared) = map.get(&key).and_then(Weak::upgrade) {
-        return shared;
-    }
-    let shared = Arc::new(Shared::default());
-    map.insert(key, Arc::downgrade(&shared));
-    shared
+    map.retain(|_, (store, _)| store.strong_count() > 0);
+    map.entry(key)
+        .or_insert_with(|| (Arc::downgrade(store), Arc::new(Shared::default())))
+        .1
+        .clone()
 }
 
 // A ratchet message key is used once, so reading a message a second time
@@ -324,7 +323,11 @@ impl DrSession {
 /// Whether `sender` (the member the hub names) signed this envelope:
 /// directly, or through a device whose `SubkeyCert` carries a valid master signature and whose subkey signed the envelope. The hub
 /// checked too; a program does not rely on that.
-fn verify_envelope(conv: &str, env: &Value, sender: &str) -> std::result::Result<(), DmError> {
+fn verify_envelope(
+    conv: &str,
+    env: &Value,
+    sender: &str,
+) -> std::result::Result<Option<String>, DmError> {
     let bad = DmError::NotSignedBySender;
     let text = |k: &str| env[k].as_str().unwrap_or_default();
     let int = |k: &str| env[k].as_u64().and_then(|v| u32::try_from(v).ok());
@@ -351,21 +354,22 @@ fn verify_envelope(conv: &str, env: &Value, sender: &str) -> std::result::Result
         )
     };
     let sig = hex::decode(text("signature_hex")).map_err(|_| DmError::NotSignedBySender)?;
-    let signer = match env.get("signer_cert").filter(|c| !c.is_null()) {
-        None => sender.to_string(),
+    let (signer, master) = match env.get("signer_cert").filter(|c| !c.is_null()) {
+        None => (sender.to_string(), None),
         Some(cert) => {
             let cert: SubkeyCert =
                 serde_json::from_value(cert.clone()).map_err(|_| DmError::NotSignedBySender)?;
-            // Not bound to `sender`: for an account that began on another
-            // device the canonical key and the master differ. The hub binds
-            // the cert master to the posting session (`bind_cert_master`).
             if cert.verify().is_err() {
                 return Err(DmError::NotSignedBySender);
             }
-            cert.subkey_pubkey
+            // For an account that began on another device the canonical key
+            // and the master differ: the caller pins the master.
+            let master = (cert.master_pubkey != sender).then_some(cert.master_pubkey);
+            (cert.subkey_pubkey, master)
         }
     };
-    verify_signature(&signer, &signed, &sig).map_err(|_| DmError::NotSignedBySender)
+    verify_signature(&signer, &signed, &sig).map_err(|_| DmError::NotSignedBySender)?;
+    Ok(master)
 }
 
 fn is_direct(c: &Conversation) -> bool {
@@ -836,7 +840,17 @@ impl Dms {
         let env = row.encrypted_envelope.as_ref().ok_or_else(|| {
             DmError::Malformed("the hub sent an encrypted message without its envelope".into())
         })?;
-        verify_envelope(conv, env, &row.sender)?;
+        if let Some(master) = verify_envelope(conv, env, &row.sender)? {
+            // No hub endpoint exposes a sender master: the first one it
+            // chains to is pinned, like a DH key, and a different one later
+            // is not that sender.
+            let key = format!("master/{}", row.sender);
+            match self.store().get(&key)? {
+                None => self.store().put(&key, master.as_bytes())?,
+                Some(pinned) if pinned == master.as_bytes() => {}
+                Some(_) => return Err(DmError::NotSignedBySender.into()),
+            }
+        }
         let plain = {
             let _guard = self.shared.lock.lock().await;
             let bytes = if env["v"].as_u64() == Some(2) {
@@ -982,7 +996,7 @@ mod tests {
             "ciphertext_hex": ct, "dh_pubkey_hex": "bb",
             "signature_hex": hex::encode(sig.to_bytes()),
         });
-        assert!(verify_envelope("c", &env, &sender).is_ok());
+        assert_eq!(verify_envelope("c", &env, &sender).unwrap(), None);
         assert!(verify_envelope("other-conv", &env, &sender).is_err());
         assert!(verify_envelope("c", &env, "someone-else").is_err());
     }
