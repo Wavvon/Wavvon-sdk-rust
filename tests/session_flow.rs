@@ -17,7 +17,7 @@ use futures::StreamExt;
 use serde_json::{json, Value};
 use wavvon_sdk::apps::{AppNeed, AppNeedStatus, AppProfile};
 use wavvon_sdk::retry::RetryPolicy;
-use wavvon_sdk::{Client, ConnectOptions, Error, Event, EventsOptions, Identity};
+use wavvon_sdk::{Client, ConnectOptions, Error, Event, EventsOptions, Identity, SocketState};
 
 struct Mock {
     caps: Vec<&'static str>,
@@ -523,4 +523,34 @@ async fn send_raw_reaches_the_hub_untouched() {
         }
     }
     assert!(got, "the raw ping was answered");
+}
+
+#[tokio::test]
+async fn a_rest_relogin_does_not_move_the_socket_state() {
+    let (url, mock) = spawn(&["apps.register"], 0, 0).await;
+    let client = connect(&url).await;
+    let mut events = client.events(EventsOptions::default());
+    let mut hellos = 0;
+    // The fake hub drops its first socket; the second one stays.
+    while hellos < 2 {
+        let ev = tokio::time::timeout(Duration::from_secs(10), events.next())
+            .await
+            .expect("event in time")
+            .expect("stream open")
+            .expect("no fatal error");
+        hellos += u32::from(matches!(ev, Event::Hello { .. }));
+    }
+    let mut socket = events.socket_states();
+    assert_eq!(*socket.borrow_and_update(), SocketState::Open);
+    let mut session = client.state();
+    session.borrow_and_update();
+
+    *mock.valid_token.lock().unwrap() = "revoked-elsewhere".into();
+    client.send_message("chan", "hi", None).await.unwrap();
+
+    assert!(
+        session.has_changed().unwrap(),
+        "the session logged in again"
+    );
+    assert!(!socket.has_changed().unwrap(), "the socket never closed");
 }

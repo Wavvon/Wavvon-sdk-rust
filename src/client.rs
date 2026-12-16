@@ -128,6 +128,17 @@ macro_rules! opaque_debug {
 }
 opaque_debug!(CertificationProvider, SessionHook, RotationHook);
 
+/// What `Error::Transient` says about a 408, 429 or 5xx: the status and, when
+/// the hub gave one, its reason. Cut short, since a proxy may answer with a page.
+fn not_now(status: u16, body: &str) -> String {
+    let reason: String = body.trim().chars().take(300).collect();
+    if reason.is_empty() {
+        format!("HTTP {status}")
+    } else {
+        format!("HTTP {status}: {reason}")
+    }
+}
+
 /// Which token a request carries.
 #[derive(Clone, Copy)]
 enum Auth<'a> {
@@ -495,7 +506,7 @@ impl Client {
                     })
                 }
                 Verdict::Retry => {
-                    last = format!("HTTP {status}");
+                    last = not_now(status, &detail);
                     if !repeat(Some(status)) {
                         return Err(Error::Transient {
                             attempts: attempt + 1,
@@ -582,8 +593,9 @@ impl Client {
                         self.reauth(used).await?;
                     }
                     Verdict::Retry => {
-                        last = format!("HTTP {}", resp.status().as_u16());
-                        if !may_repeat(&method, path, Some(resp.status().as_u16())) {
+                        let status = resp.status().as_u16();
+                        last = not_now(status, &resp.text().await.unwrap_or_default());
+                        if !may_repeat(&method, path, Some(status)) {
                             return Err(Error::Transient {
                                 attempts: attempt + 1,
                                 last,
@@ -659,7 +671,7 @@ impl Client {
             Verdict::Retry => {
                 return Err(Error::Transient {
                     attempts: 1,
-                    last: format!("HTTP {status}"),
+                    last: not_now(status, &resp.text().await.unwrap_or_default()),
                 })
             }
         }
@@ -1123,6 +1135,13 @@ impl EventStream {
 
     pub fn socket_state(&self) -> SocketState {
         *self.shared.socket.subscribe().borrow()
+    }
+
+    /// Follows the socket itself, also while a voice room holds the stream.
+    /// Unlike [`Client::state`] it does not move when a REST call logs in
+    /// again over a socket that stayed open.
+    pub fn socket_states(&self) -> watch::Receiver<SocketState> {
+        self.shared.socket.subscribe()
     }
 
     /// Resolves once the socket has greeted (`hello`); `Err(Closed)` if the
