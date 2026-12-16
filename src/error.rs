@@ -142,10 +142,6 @@ pub enum AuthError {
     CertNotForThisKey,
     #[error("the subkey cert's master signature does not verify")]
     CertSignatureInvalid,
-    /// Voice wraps keys from the Ed25519 seed, so a DH scalar that is not
-    /// derived from it (a paired device's) cannot take part.
-    #[error("voice needs a DH key derived from the identity's own seed")]
-    VoiceNeedsSeedDhKey,
 }
 
 /// Why a webhook delivery was not accepted.

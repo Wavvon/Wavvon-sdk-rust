@@ -153,8 +153,7 @@ a request the program may ignore. The room lives on a WebSocket of its own, so `
 messages. Pass your own stream with `join_voice_on(channel, events, opts)` to ride it instead: events that are not about
 the room come back as `VoiceEvent::Other`, and `voice.reclaim_stream()` returns the stream after `leave` or a kick.
 `join_alliance_voice(alliance_id, channel_id)` mints a grant on this hub and joins the owning hub as a voice-only visitor;
-the returned `Voice`'s floor, pin and DH calls go to the owning hub. An identity with a DH override is refused
-(`AuthError::VoiceNeedsSeedDhKey`) until `wavvon-identity` can wrap a voice key to a DH scalar. Examples: `examples/voice_ogg.rs` (play an Ogg Opus file), `examples/smoke_voice.rs` (real hub).
+the returned `Voice`'s floor, pin and DH calls go to the owning hub. A paired device (an identity with a DH override) joins like any other: voice keys are wrapped with its scalar. Examples: `examples/voice_ogg.rs` (play an Ogg Opus file), `examples/smoke_voice.rs` (real hub).
 
 ## Encrypted DMs
 

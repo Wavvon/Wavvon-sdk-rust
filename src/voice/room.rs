@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 
 use super::{Voice, VoiceOptions};
 use crate::client::{encode, ok_or_status, Client, ConnectOptions};
-use crate::error::{AuthError, Error, Result};
+use crate::error::{Error, Result};
 
 /// The stage pins of a room.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -175,9 +175,6 @@ impl Client {
         opts: VoiceOptions,
     ) -> Result<Voice> {
         self.require("voice.alliance")?;
-        if self.identity().has_dh_override() {
-            return Err(AuthError::VoiceNeedsSeedDhKey.into());
-        }
         let minted: Minted = self
             .json(
                 Method::POST,
