@@ -18,7 +18,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{json, Value};
 use wavvon_identity::DhKeyRecord;
 use wavvon_sdk::auth::SubkeyCert;
-use wavvon_sdk::error::{AuthError, VoiceError};
+use wavvon_sdk::error::VoiceError;
 use wavvon_sdk::events::{ClientMessage, WhisperTarget};
 use wavvon_sdk::retry::RetryPolicy;
 use wavvon_sdk::voice::VoiceOptions;
@@ -363,40 +363,6 @@ async fn alliance_voice_needs_the_capability_on_both_hubs_before_signing() {
 }
 
 #[tokio::test]
-async fn a_dh_override_identity_is_refused_before_a_grant_is_minted() {
-    let caps = ["channels.voice", "voice.webrtc", "voice.alliance"];
-    let (home_url, home) = spawn(hub(&caps, &"ab".repeat(32))).await;
-    let master = SigningKey::from_bytes(&[1; 32]);
-    let subkey = SigningKey::from_bytes(&[2; 32]);
-    let (m, s) = (
-        hex::encode(master.verifying_key().to_bytes()),
-        hex::encode(subkey.verifying_key().to_bytes()),
-    );
-    let bytes = SubkeyCert::signing_bytes(&m, &s, "", 1, None, &[]);
-    let cert = SubkeyCert {
-        master_pubkey: m,
-        subkey_pubkey: s,
-        device_label: String::new(),
-        issued_at: 1,
-        not_after: None,
-        fallback_hubs: vec![],
-        signature: hex::encode(master.sign(&bytes).to_bytes()),
-    };
-    let id = Identity::device([2; 32], cert, Some([9; 32])).unwrap();
-    let client = Client::connect(&home_url, id, fast()).await.unwrap();
-    let e = client
-        .join_alliance_voice("al1", "ch9")
-        .await
-        .err()
-        .unwrap();
-    assert!(
-        matches!(e, Error::Auth(AuthError::VoiceNeedsSeedDhKey)),
-        "{e:?}"
-    );
-    assert!(calls(&home).is_empty());
-}
-
-#[tokio::test]
 async fn voice_rides_a_lent_stream_and_the_hub_sees_the_join_on_it() {
     let caps = ["channels.voice", "voice.webrtc"];
     let (url, h) = spawn(hub(&caps, &"ab".repeat(32))).await;
@@ -460,10 +426,11 @@ async fn join_voice_as_publishes_the_dh_key_under_the_signer_and_reaches_the_roo
 }
 
 #[tokio::test]
-async fn join_voice_as_still_refuses_a_paired_device_scalar() {
+async fn a_paired_device_with_a_dh_scalar_joins_and_publishes_the_scalar_key() {
     let caps = ["channels.voice", "voice.webrtc"];
     let (url, h) = spawn(hub(&caps, &"ab".repeat(32))).await;
     let id = Identity::device([2; 32], cert_of([1; 32], [2; 32]), Some([9; 32])).unwrap();
+    let scalar_dh = id.dh_public_key_hex();
     let master = Identity::from_seed([1; 32]);
     let client = Client::connect(&url, id, fast()).await.unwrap();
     let e = client
@@ -471,9 +438,41 @@ async fn join_voice_as_still_refuses_a_paired_device_scalar() {
         .await
         .err()
         .unwrap();
-    assert!(
-        matches!(e, Error::Auth(AuthError::VoiceNeedsSeedDhKey)),
-        "{e:?}"
-    );
-    assert!(calls(&h).is_empty());
+    assert!(matches!(&e, Error::Voice(VoiceError::Refused(_))), "{e:?}");
+    let seated = master.public_key_hex();
+    assert_eq!(calls(&h), [format!("PUT dh-key {seated}")]);
+    let record = h.dh.lock().unwrap().get(&seated).cloned().unwrap();
+    assert_eq!(record["dh_pubkey_hex"], scalar_dh);
+    assert_ne!(scalar_dh, Identity::from_seed([2; 32]).dh_public_key_hex());
+}
+
+fn pub32(id: &Identity) -> [u8; 32] {
+    hex::decode(id.dh_public_key_hex())
+        .unwrap()
+        .try_into()
+        .unwrap()
+}
+
+#[test]
+fn a_paired_device_scalar_wrap_opens_on_a_seed_peer_and_back() {
+    let scalar = [9u8; 32];
+    let paired = Identity::device([2; 32], cert_of([1; 32], [2; 32]), Some(scalar)).unwrap();
+    let peer_seed = [7u8; 32];
+    let peer = Identity::from_seed(peer_seed);
+    let (key, salt) = ([3u8; 32], [4u8; 4]);
+
+    let (ct, nonce) =
+        wavvon_identity::voice_key_wrap_with_scalar(&scalar, &pub32(&peer), "ch1", &key, &salt, 5)
+            .unwrap();
+    let opened =
+        wavvon_identity::voice_key_unwrap(&peer_seed, &pub32(&paired), "ch1", &ct, &nonce).unwrap();
+    assert_eq!(opened, (key, salt, 5));
+
+    let (ct, nonce) =
+        wavvon_identity::voice_key_wrap(&peer_seed, &pub32(&paired), "ch1", &key, &salt, 6)
+            .unwrap();
+    let opened =
+        wavvon_identity::voice_key_unwrap_with_scalar(&scalar, &pub32(&peer), "ch1", &ct, &nonce)
+            .unwrap();
+    assert_eq!(opened, (key, salt, 6));
 }

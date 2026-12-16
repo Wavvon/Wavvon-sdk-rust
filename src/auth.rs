@@ -48,9 +48,8 @@ impl Identity {
     /// `dh_scalar` is the X25519 secret a paired device holds in place of one
     /// derived from its own seed: the master's, which pairing hands over.
     /// `None` falls back to the scalar derived from `seed`, which is a valid
-    /// key for the device but not the canonical identity's. Voice refuses an
-    /// override ([`AuthError::VoiceNeedsSeedDhKey`]): its key wrapping takes
-    /// the Ed25519 seed.
+    /// key for the device but not the canonical identity's. Voice wraps and
+    /// unwraps with the override.
     pub fn device(
         seed: [u8; 32],
         cert: SubkeyCert,
@@ -77,11 +76,6 @@ impl Identity {
         self.cert
             .as_ref()
             .map_or_else(|| self.public_key_hex(), |c| c.master_pubkey.clone())
-    }
-
-    #[cfg(feature = "voice")]
-    pub(crate) fn has_dh_override(&self) -> bool {
-        self.dh_scalar.is_some()
     }
 
     pub fn from_seed_hex(seed_hex: &str) -> Result<Self, AuthError> {

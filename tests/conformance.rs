@@ -487,3 +487,30 @@ fn a_blob_the_typescript_sdk_encrypted_opens() {
     assert_eq!(opened.stickers.unwrap()[0].saved_at, 5);
     assert_eq!(opened.extra["future_field"], serde_json::json!({ "x": 1 }));
 }
+
+#[test]
+fn hub_rotation() {
+    let Some(vectors) = load() else { return };
+    let v = vectors.vector("hub_rotation");
+    let i = &v["inputs"];
+    let key = SigningKey::from_bytes(
+        &hex::decode(s(&i["signer_seed"]))
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    );
+    let bytes = wavvon_sdk::rotation::rotation_signing_bytes(
+        s(&i["old_pubkey"]),
+        s(&i["new_pubkey"]),
+        i["effective_at"].as_u64().unwrap(),
+    );
+    assert_eq!(hex::encode(&bytes), s(&v["signing_bytes"]));
+    assert_eq!(hex::encode(key.sign(&bytes).to_bytes()), s(&v["signature"]));
+    let endorsement = wavvon_sdk::HubKeyRotation {
+        old_pubkey: s(&i["old_pubkey"]).to_string(),
+        new_pubkey: s(&i["new_pubkey"]).to_string(),
+        effective_at: i["effective_at"].as_u64().unwrap(),
+        signature: s(&v["signature"]).to_string(),
+    };
+    assert!(endorsement.verify());
+}

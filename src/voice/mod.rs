@@ -23,7 +23,9 @@ use rand::RngExt;
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
-use wavvon_identity::{voice_key_unwrap, voice_key_wrap, voice_packet_open, voice_packet_seal};
+use wavvon_identity::{
+    voice_key_unwrap_with_scalar, voice_key_wrap_with_scalar, voice_packet_open, voice_packet_seal,
+};
 
 use crate::client::{Client, EventSender, EventStream, EventsOptions, SocketState};
 use crate::dh::DhSigner;
@@ -239,12 +241,10 @@ impl Client {
     /// DH record only for the seated key. The DH key is published under
     /// `signer`'s name, signed by it ([`Client::publish_dh_key_as`]); voice
     /// keys are wrapped and unwrapped with the client identity's own DH key, so
-    /// that is the key peers find under `signer`.
-    ///
-    /// A paired device, whose DH key is a scalar handed over by pairing and not
-    /// derived from its seed, is still refused
-    /// ([`AuthError::VoiceNeedsSeedDhKey`](crate::error::AuthError::VoiceNeedsSeedDhKey)):
-    /// the key wrap needs a variant that takes the scalar (Wavvon-server#604).
+    /// that is the key peers find under `signer`. A paired device
+    /// ([`Identity::device`](crate::Identity::device)) holds the master's DH
+    /// scalar and wraps and unwraps with it; the client's identity is the
+    /// override.
     pub async fn join_voice_as(
         &self,
         channel_id: &str,
@@ -295,9 +295,6 @@ impl Client {
         signer: Option<&dyn DhSigner>,
     ) -> Result<Voice> {
         self.require("channels.voice")?;
-        if self.identity().has_dh_override() {
-            return Err(crate::error::AuthError::VoiceNeedsSeedDhKey.into());
-        }
         // Voice transport v3: a hub without it speaks only WebTransport, which
         // this SDK no longer carries.
         self.require("voice.webrtc")?;
@@ -603,7 +600,7 @@ fn spawn_offer(core: &Arc<Core>, to: Vec<String>) {
                 st.own.key_id,
             )
         };
-        let seed = core.client.identity().seed();
+        let dh_secret = core.client.identity().dh_secret();
         let mut bundles = Vec::new();
         for pubkey in to {
             let dh = match core.dh_for(&pubkey).await {
@@ -620,7 +617,7 @@ fn spawn_offer(core: &Arc<Core>, to: Vec<String>) {
                     return;
                 }
             };
-            match voice_key_wrap(&seed, &dh, &channel, &key, &salt, key_id) {
+            match voice_key_wrap_with_scalar(&dh_secret, &dh, &channel, &key, &salt, key_id) {
                 Ok((ct, nonce)) => bundles.push(VoiceKeyBundle {
                     recipient_pubkey: pubkey,
                     ciphertext_hex: hex::encode(ct),
@@ -667,9 +664,13 @@ fn spawn_unwrap(core: &Arc<Core>, from: String, ciphertext_hex: String, nonce_he
             }
         };
         // A bundle that does not open is dropped: there is no key to use.
-        let Ok((key, salt, key_id)) =
-            voice_key_unwrap(&core.client.identity().seed(), &dh, &channel, &ct, &nonce)
-        else {
+        let Ok((key, salt, key_id)) = voice_key_unwrap_with_scalar(
+            &core.client.identity().dh_secret(),
+            &dh,
+            &channel,
+            &ct,
+            &nonce,
+        ) else {
             return;
         };
         let mut st = lock(&core.state);

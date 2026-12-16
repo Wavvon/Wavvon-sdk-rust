@@ -14,10 +14,9 @@ pub struct HubKeyRotation {
 }
 
 /// `"<old>:<new>:<effective_at>"`, UTF-8, no tag and no length prefixes. The
-/// hub builds it inline (`rotate_hub_key`); no `wavvon-identity` helper or
-/// shared vector exists for it yet.
+/// bytes come from `wavvon-identity` (vector `hub_rotation`).
 pub fn rotation_signing_bytes(old_pubkey: &str, new_pubkey: &str, effective_at: u64) -> Vec<u8> {
-    format!("{old_pubkey}:{new_pubkey}:{effective_at}").into_bytes()
+    wavvon_identity::hub_rotation_signing_bytes(old_pubkey, new_pubkey, effective_at)
 }
 
 impl HubKeyRotation {
