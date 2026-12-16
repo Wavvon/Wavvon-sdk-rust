@@ -9,6 +9,7 @@ pub mod auth;
 pub mod axum_handler;
 pub mod caps;
 mod client;
+pub mod connection_stats;
 mod dh;
 pub mod directory;
 pub mod dm;
@@ -33,8 +34,9 @@ pub use auth::Identity;
 pub use caps::Capabilities;
 pub use client::{
     CertificationContext, CertificationProvider, Client, ConnectOptions, ConnectionState,
-    EventSender, EventStream, EventsOptions, RotationHook, SessionHook,
+    EventSender, EventStream, EventsOptions, RotationHook, SessionHook, SocketState,
 };
+pub use connection_stats::RttStats;
 pub use directory::{publish_listing, unpublish_listing, Contact, Listing};
 pub use dm::{DmMessage, DmPlaintext, Dms};
 pub use error::{DmError, Error, Result};

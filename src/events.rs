@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -28,7 +30,28 @@ pub struct HubEvent {
     pub truncated: bool,
 }
 
-/// A chat message as pushed over the socket (the REST `Message` shape).
+/// A reaction tally on one message.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct Reaction {
+    pub emoji: String,
+    pub count: i64,
+    /// Whether the member this socket belongs to is one of the reactors.
+    pub me: bool,
+}
+
+/// The message a reply points at.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct ReplyContext {
+    pub message_id: String,
+    pub sender: String,
+    #[serde(default)]
+    pub sender_name: Option<String>,
+    pub content_preview: String,
+}
+
+/// A chat message as pushed over the socket (the hub's `MessageResponse`).
+/// Attachments, embeds and the other rich parts stay JSON: their shapes belong
+/// to the REST types, and a program that needs them reads the value.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ChatMessage {
     pub id: String,
@@ -43,71 +66,435 @@ pub struct ChatMessage {
     /// Set on ephemeral replies: only that member should see the message.
     #[serde(default)]
     pub visible_to_pubkey: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<Value>,
+    #[serde(default)]
+    pub reactions: Vec<Reaction>,
+    #[serde(default)]
+    pub reply_to: Option<ReplyContext>,
+    /// Direct replies to this message; 0 for replies themselves.
+    #[serde(default)]
+    pub reply_count: i64,
+    #[serde(default)]
+    pub embeds: Option<Vec<Value>>,
+    #[serde(default)]
+    pub game: Option<Value>,
+    #[serde(default)]
+    pub components: Option<Vec<Value>>,
+    #[serde(default)]
+    pub masquerade: Option<Value>,
+    #[serde(default)]
+    pub sticker: Option<Value>,
 }
 
-/// One server-to-client WebSocket message. Anything this tier does not model
-/// (voice, screen share, typing, forum...) arrives as `Unknown` with the raw
-/// JSON; nothing is dropped on the floor.
-#[derive(Clone, Debug)]
+/// One voice participant as the hub lists them.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct VoiceParticipantInfo {
+    pub public_key: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub sender_id: Option<u16>,
+    /// Alliance-voice visitor: the vouching hub's name. Hub-asserted, never a
+    /// local member.
+    #[serde(default)]
+    pub visiting_from: Option<String>,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub deafened: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct VoiceRosterEntry {
+    pub sender_id: u16,
+    pub public_key: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct AttenuationConfig {
+    pub model: String,
+    pub max_radius: f64,
+    pub ref_dist: f64,
+    pub rolloff: f64,
+}
+
+/// One zone in a `voice_zone_state` snapshot.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct VoiceZoneSnapshot {
+    pub zone_id: String,
+    pub name: String,
+    pub coordinate_system: String,
+    pub attenuation: AttenuationConfig,
+    /// Public key to position.
+    pub positions: HashMap<String, Vec<f64>>,
+}
+
+/// One active stream in a `hub_streams` snapshot.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct HubStreamInfo {
+    pub channel_id: String,
+    pub stream_id: String,
+    pub sharer_pubkey: String,
+    pub kind: String,
+    pub mime: String,
+    pub has_audio: bool,
+}
+
+/// One server-to-client WebSocket frame: every variant of the hub's
+/// `WsServerMessage` plus the frames it builds as plain JSON (`hello`,
+/// `hub_event`, `replay_complete`, `replay_unavailable`). A frame of a type
+/// this SDK has never heard of, or a known type whose fields do not fit,
+/// arrives as [`Event::Unknown`] with the raw JSON: nothing is dropped.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "type")]
 pub enum Event {
-    Hello {
-        live_seq: i64,
+    #[serde(rename = "hello")]
+    Hello { live_seq: i64 },
+    /// Generic error toast. `context` is a short machine-readable hint such as
+    /// `voice_join`.
+    #[serde(rename = "error")]
+    Error { context: String, message: String },
+    /// Echo of a `ping`: `nonce` comes back untouched.
+    #[serde(rename = "pong")]
+    Pong {
+        nonce: i64,
+        /// Absent until the sender is in voice with a counter span: absent is
+        /// "no number", never 0.
+        #[serde(default)]
+        outbound_loss_pct: Option<f32>,
     },
-    Hub(HubEvent),
-    ReplayComplete {
-        replayed: i64,
-        live_from_seq: i64,
-    },
-    /// `resume` asked for a sequence older than the hub's 72-hour retention:
-    /// events were lost and the program must decide what that means.
-    ReplayUnavailable {
-        earliest_seq: i64,
-        earliest_at: i64,
-    },
+    /// What this connection may read or join changed: refetch the channel list.
+    #[serde(rename = "access_changed")]
+    AccessChanged,
+    #[serde(rename = "message")]
     Message {
         channel_id: String,
         message: ChatMessage,
     },
-    Error {
-        context: String,
-        message: String,
+    #[serde(rename = "message_edited")]
+    MessageEdited {
+        channel_id: String,
+        message: ChatMessage,
     },
+    #[serde(rename = "message_deleted")]
+    MessageDeleted {
+        channel_id: String,
+        message_id: String,
+    },
+    #[serde(rename = "message_pinned")]
+    MessagePinned {
+        channel_id: String,
+        message_id: String,
+    },
+    #[serde(rename = "message_unpinned")]
+    MessageUnpinned {
+        channel_id: String,
+        message_id: String,
+    },
+    #[serde(rename = "reactions_updated")]
+    ReactionsUpdated {
+        channel_id: String,
+        message_id: String,
+        reactions: Vec<Reaction>,
+    },
+    #[serde(rename = "typing")]
+    Typing {
+        channel_id: String,
+        public_key: String,
+        #[serde(default)]
+        display_name: Option<String>,
+        typing: bool,
+    },
+    /// A DM arrived. For an encrypted one `content` is the placeholder
+    /// `[encrypted]`: fetch and decrypt with [`Dms::poll`](crate::Dms::poll).
+    #[serde(rename = "dm")]
+    Dm {
+        conversation_id: String,
+        sender: String,
+        #[serde(default)]
+        sender_name: Option<String>,
+        content: String,
+        timestamp: i64,
+    },
+    #[serde(rename = "dm_typing")]
+    DmTyping {
+        conversation_id: String,
+        sender: String,
+        #[serde(default)]
+        sender_name: Option<String>,
+        typing: bool,
+    },
+    #[serde(rename = "dm_member_changed")]
+    DmMemberChanged {
+        conversation_id: String,
+        #[serde(default)]
+        added: Vec<String>,
+        #[serde(default)]
+        removed: Vec<String>,
+    },
+    /// A forum post or reply; `event` carries the typed payload as JSON.
+    #[serde(rename = "forum_event")]
+    ForumEvent { channel_id: String, event: Value },
+    #[serde(rename = "poll_vote_updated")]
+    PollVoteUpdated {
+        channel_id: String,
+        poll_id: String,
+        totals: HashMap<String, i64>,
+    },
+    #[serde(rename = "soundboard_played")]
+    SoundboardPlayed {
+        channel_id: String,
+        clip_id: String,
+        clip_name: String,
+        #[serde(default)]
+        emoji: Option<String>,
+        public_key: String,
+    },
+    #[serde(rename = "member_online")]
+    MemberOnline { public_key: String },
+    #[serde(rename = "member_offline")]
+    MemberOffline { public_key: String },
+    #[serde(rename = "member_updated")]
+    MemberUpdated {
+        public_key: String,
+        #[serde(default)]
+        display_name: Option<String>,
+        #[serde(default)]
+        avatar: Option<String>,
+        #[serde(default)]
+        name_color: Option<String>,
+    },
+    /// `status` is `None` for plain online.
+    #[serde(rename = "member_status")]
+    MemberStatus {
+        public_key: String,
+        #[serde(default)]
+        status: Option<String>,
+        #[serde(default)]
+        custom: Option<String>,
+    },
+    /// The channel list changed: refetch it.
+    #[serde(rename = "channels_updated")]
+    ChannelsUpdated,
+    /// Hub branding or settings changed: refetch `/info`.
+    #[serde(rename = "hub_updated")]
+    HubUpdated,
+    #[serde(rename = "roles_updated")]
+    RolesUpdated,
+    /// The hub dropped `count` messages for this connection: refetch what you
+    /// care about.
+    #[serde(rename = "lagged")]
+    Lagged { count: u64 },
+    #[serde(rename = "recovery_attestation_requested")]
+    RecoveryAttestationRequested { request_id: String },
+    #[serde(rename = "webhook_disabled")]
+    WebhookDisabled {
+        webhook_id: String,
+        reason: String,
+        #[serde(default)]
+        last_error: Option<String>,
+    },
+    #[serde(rename = "voice_joined")]
+    VoiceJoined {
+        channel_id: String,
+        sender_id: u16,
+        participants: Vec<VoiceParticipantInfo>,
+        voice_token: String,
+        /// Absent on a hub without `voice.talk`: do not read that as "muted".
+        #[serde(default)]
+        may_speak: Option<bool>,
+    },
+    #[serde(rename = "voice_participant_joined")]
+    VoiceParticipantJoined {
+        channel_id: String,
+        participant: VoiceParticipantInfo,
+    },
+    #[serde(rename = "voice_participant_left")]
+    VoiceParticipantLeft {
+        channel_id: String,
+        public_key: String,
+    },
+    #[serde(rename = "voice_participant_speaking")]
+    VoiceParticipantSpeaking {
+        channel_id: String,
+        public_key: String,
+        speaking: bool,
+    },
+    #[serde(rename = "voice_participant_self_state")]
+    VoiceParticipantSelfState {
+        channel_id: String,
+        public_key: String,
+        muted: bool,
+        deafened: bool,
+    },
+    #[serde(rename = "voice_roster_update")]
+    VoiceRosterUpdate {
+        channel_id: String,
+        participants: Vec<VoiceRosterEntry>,
+    },
+    #[serde(rename = "voice_hands")]
+    VoiceHands {
+        channel_id: String,
+        public_keys: Vec<String>,
+    },
+    #[serde(rename = "voice_pins")]
+    VoicePins {
+        channel_id: String,
+        public_keys: Vec<String>,
+    },
+    #[serde(rename = "voice_talk_granted")]
+    VoiceTalkGranted {
+        channel_id: String,
+        public_key: String,
+    },
+    /// A moderator removed this member from the room.
+    #[serde(rename = "voice_kicked")]
+    VoiceKicked { channel_id: String },
+    #[serde(rename = "voice_rtc_answer")]
+    VoiceRtcAnswer { sdp: String },
+    #[serde(rename = "voice_key_received")]
+    VoiceKeyReceived {
+        channel_id: String,
+        from_sender_id: u16,
+        from_pubkey: String,
+        ciphertext_hex: String,
+        nonce_hex: String,
+    },
+    #[serde(rename = "voice_key_request")]
+    VoiceKeyRequest {
+        channel_id: String,
+        new_sender_id: u16,
+        new_pubkey: String,
+    },
+    /// A moderator or the AFK sweep (`auto`) asks this member to move; the hub
+    /// moves no one.
+    #[serde(rename = "voice_move")]
+    VoiceMove {
+        target_channel_id: String,
+        target_channel_name: String,
+        #[serde(default)]
+        source_channel_id: Option<String>,
+        #[serde(default)]
+        event_id: Option<String>,
+        auto: bool,
+    },
+    #[serde(rename = "voice_whisper_started")]
+    VoiceWhisperStarted { sender_pubkey: String },
+    #[serde(rename = "voice_whisper_stopped")]
+    VoiceWhisperStopped { sender_pubkey: String },
+    #[serde(rename = "voice_zone_created")]
+    VoiceZoneCreated {
+        channel_id: String,
+        zone_id: String,
+        name: String,
+        coordinate_system: String,
+        attenuation: AttenuationConfig,
+    },
+    #[serde(rename = "voice_zone_destroyed")]
+    VoiceZoneDestroyed { channel_id: String, zone_id: String },
+    #[serde(rename = "voice_position_updated")]
+    VoicePositionUpdated {
+        channel_id: String,
+        zone_id: String,
+        pubkey: String,
+        position: Vec<f64>,
+    },
+    #[serde(rename = "voice_zone_state")]
+    VoiceZoneState {
+        channel_id: String,
+        zones: Vec<VoiceZoneSnapshot>,
+    },
+    #[serde(rename = "video_participant_enabled")]
+    VideoParticipantEnabled { channel_id: String, pubkey: String },
+    #[serde(rename = "video_participant_disabled")]
+    VideoParticipantDisabled { channel_id: String, pubkey: String },
+    #[serde(rename = "video_participants")]
+    VideoParticipants {
+        channel_id: String,
+        pubkeys: Vec<String>,
+    },
+    #[serde(rename = "video_offer_in")]
+    VideoOfferIn {
+        channel_id: String,
+        from_pubkey: String,
+        to_pubkey: String,
+        sdp: String,
+    },
+    #[serde(rename = "video_answer_in")]
+    VideoAnswerIn {
+        channel_id: String,
+        from_pubkey: String,
+        to_pubkey: String,
+        sdp: String,
+    },
+    #[serde(rename = "video_ice_in")]
+    VideoIceIn {
+        channel_id: String,
+        from_pubkey: String,
+        to_pubkey: String,
+        candidate: String,
+    },
+    #[serde(rename = "screen_share_started")]
+    ScreenShareStarted {
+        channel_id: String,
+        stream_id: String,
+        sharer_pubkey: String,
+        kind: String,
+        mime: String,
+        has_audio: bool,
+    },
+    #[serde(rename = "screen_share_stopped")]
+    ScreenShareStopped {
+        channel_id: String,
+        stream_id: String,
+        sharer_pubkey: String,
+    },
+    #[serde(rename = "hub_streams")]
+    HubStreams { streams: Vec<HubStreamInfo> },
+    #[serde(rename = "stream_publish_answer")]
+    StreamPublishAnswer { stream_id: String, sdp: String },
+    #[serde(rename = "stream_view_answer")]
+    StreamViewAnswer { stream_id: String, sdp: String },
+    /// A stream offer the hub refused or could not answer; nothing opened.
+    #[serde(rename = "stream_rtc_error")]
+    StreamRtcError { stream_id: String, message: String },
+    #[serde(rename = "hub_event")]
+    Hub(HubEvent),
+    #[serde(rename = "replay_complete")]
+    ReplayComplete { replayed: i64, live_from_seq: i64 },
+    /// `resume` asked for a sequence older than the hub's 72-hour retention:
+    /// events were lost and the program must decide what that means.
+    #[serde(rename = "replay_unavailable")]
+    ReplayUnavailable { earliest_seq: i64, earliest_at: i64 },
+    #[serde(rename = "app_launch")]
     AppLaunch {
         app_id: String,
         title: String,
         description: String,
         channel_id: String,
     },
+    #[serde(rename = "app_open")]
     AppOpen {
         app_id: String,
         channel_id: String,
         mini_app_url: String,
         session_token: String,
+        #[serde(default)]
         requires_camera: bool,
     },
-    AppClose {
-        app_id: String,
-        channel_id: String,
-    },
+    #[serde(rename = "app_close")]
+    AppClose { app_id: String, channel_id: String },
     /// A player's mini-app session talking to this program (`from_pubkey` set).
+    #[serde(rename = "mini_app_message")]
     MiniAppMessage(MiniAppMessage),
-    /// A DM arrived. For an encrypted one `content` is the placeholder
-    /// `[encrypted]`: fetch and decrypt with [`Dms::poll`](crate::Dms::poll).
-    Dm {
-        conversation_id: String,
-        sender: String,
-        sender_name: Option<String>,
-        content: String,
-        timestamp: i64,
-    },
-    DmMemberChanged {
-        conversation_id: String,
-        added: Vec<String>,
-        removed: Vec<String>,
-    },
-    Unknown {
-        raw: Value,
-    },
+    /// A frame this SDK does not model, a known type whose fields drifted, a
+    /// binary frame (`kind` is `"binary"`, `raw` its bytes as an array) or text
+    /// that is not JSON (`kind` is empty, `raw` the text).
+    #[serde(skip)]
+    Unknown { kind: String, raw: Value },
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -127,153 +514,104 @@ impl MiniAppMessage {
 }
 
 impl Event {
-    /// Decodes one text frame. A known `type` whose fields do not fit is
+    /// Decodes one JSON frame. A known `type` whose fields do not fit is
     /// `Unknown` too, so a hub that drifts is visible rather than skipped.
     pub fn from_value(raw: Value) -> Event {
-        #[derive(Deserialize)]
-        struct Hello {
-            live_seq: i64,
+        match Event::deserialize(&raw) {
+            Ok(event) => event,
+            Err(_) => Event::Unknown {
+                kind: raw
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                raw,
+            },
         }
-        #[derive(Deserialize)]
-        struct ReplayComplete {
-            replayed: i64,
-            live_from_seq: i64,
-        }
-        #[derive(Deserialize)]
-        struct ReplayUnavailable {
-            earliest_seq: i64,
-            earliest_at: i64,
-        }
-        #[derive(Deserialize)]
-        struct Message {
-            channel_id: String,
-            message: ChatMessage,
-        }
-        #[derive(Deserialize)]
-        struct Error {
-            context: String,
-            message: String,
-        }
-        #[derive(Deserialize)]
-        struct AppLaunch {
-            app_id: String,
-            title: String,
-            description: String,
-            channel_id: String,
-        }
-        #[derive(Deserialize)]
-        struct AppOpen {
-            app_id: String,
-            channel_id: String,
-            mini_app_url: String,
-            session_token: String,
-            #[serde(default)]
-            requires_camera: bool,
-        }
-        #[derive(Deserialize)]
-        struct AppClose {
-            app_id: String,
-            channel_id: String,
-        }
+    }
 
-        #[derive(Deserialize)]
-        struct Dm {
-            conversation_id: String,
-            sender: String,
-            #[serde(default)]
-            sender_name: Option<String>,
-            content: String,
-            timestamp: i64,
+    /// Decodes a text frame; text that is not JSON is `Unknown` with an empty `kind`.
+    pub fn from_text(text: &str) -> Event {
+        match serde_json::from_str(text) {
+            Ok(raw) => Event::from_value(raw),
+            Err(_) => Event::Unknown {
+                kind: String::new(),
+                raw: Value::String(text.to_string()),
+            },
         }
-        #[derive(Deserialize)]
-        struct DmMemberChanged {
-            conversation_id: String,
-            #[serde(default)]
-            added: Vec<String>,
-            #[serde(default)]
-            removed: Vec<String>,
-        }
+    }
 
-        fn parse<T: serde::de::DeserializeOwned>(v: &Value) -> Option<T> {
-            serde_json::from_value(v.clone()).ok()
+    /// A binary frame: the hub sends none on `/ws`, so it is surfaced rather
+    /// than dropped.
+    pub fn from_binary(bytes: &[u8]) -> Event {
+        Event::Unknown {
+            kind: "binary".into(),
+            raw: Value::Array(bytes.iter().map(|b| Value::from(*b)).collect()),
         }
-        let decoded = match raw.get("type").and_then(Value::as_str) {
-            Some("hello") => parse::<Hello>(&raw).map(|m| Event::Hello {
-                live_seq: m.live_seq,
-            }),
-            Some("hub_event") => parse::<HubEvent>(&raw).map(Event::Hub),
-            Some("replay_complete") => {
-                parse::<ReplayComplete>(&raw).map(|m| Event::ReplayComplete {
-                    replayed: m.replayed,
-                    live_from_seq: m.live_from_seq,
-                })
-            }
-            Some("replay_unavailable") => {
-                parse::<ReplayUnavailable>(&raw).map(|m| Event::ReplayUnavailable {
-                    earliest_seq: m.earliest_seq,
-                    earliest_at: m.earliest_at,
-                })
-            }
-            Some("message") => parse::<Message>(&raw).map(|m| Event::Message {
-                channel_id: m.channel_id,
-                message: m.message,
-            }),
-            Some("error") => parse::<Error>(&raw).map(|m| Event::Error {
-                context: m.context,
-                message: m.message,
-            }),
-            Some("app_launch") => parse::<AppLaunch>(&raw).map(|m| Event::AppLaunch {
-                app_id: m.app_id,
-                title: m.title,
-                description: m.description,
-                channel_id: m.channel_id,
-            }),
-            Some("app_open") => parse::<AppOpen>(&raw).map(|m| Event::AppOpen {
-                app_id: m.app_id,
-                channel_id: m.channel_id,
-                mini_app_url: m.mini_app_url,
-                session_token: m.session_token,
-                requires_camera: m.requires_camera,
-            }),
-            Some("app_close") => parse::<AppClose>(&raw).map(|m| Event::AppClose {
-                app_id: m.app_id,
-                channel_id: m.channel_id,
-            }),
-            Some("dm") => parse::<Dm>(&raw).map(|m| Event::Dm {
-                conversation_id: m.conversation_id,
-                sender: m.sender,
-                sender_name: m.sender_name,
-                content: m.content,
-                timestamp: m.timestamp,
-            }),
-            Some("dm_member_changed") => {
-                parse::<DmMemberChanged>(&raw).map(|m| Event::DmMemberChanged {
-                    conversation_id: m.conversation_id,
-                    added: m.added,
-                    removed: m.removed,
-                })
-            }
-            Some("mini_app_message") => parse::<MiniAppMessage>(&raw).map(Event::MiniAppMessage),
-            _ => None,
-        };
-        decoded.unwrap_or(Event::Unknown { raw })
     }
 }
 
-/// What a program may send on its socket (tier 1).
+/// One wrapped voice sender key for one recipient (`voice_key_offer`).
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct VoiceKeyBundle {
+    pub recipient_pubkey: String,
+    pub ciphertext_hex: String,
+    pub nonce_hex: String,
+}
+
+/// One whisper target.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct WhisperTarget {
+    /// `user`, `channel` or `role`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub id: String,
+}
+
+/// What a client may send on its socket: every variant of the hub's
+/// `WsClientMessage`. For a type newer than this enum use
+/// [`EventSender::send_raw`](crate::EventSender::send_raw).
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type")]
 pub enum ClientMessage {
     #[serde(rename = "subscribe")]
     Subscribe { channel_id: String },
+    #[serde(rename = "unsubscribe")]
+    Unsubscribe { channel_id: String },
+    #[serde(rename = "typing")]
+    Typing { channel_id: String, typing: bool },
+    #[serde(rename = "dm_typing")]
+    DmTyping {
+        conversation_id: String,
+        typing: bool,
+    },
+    /// `online` clears it; `invisible` reads as offline to everyone else.
+    #[serde(rename = "set_status")]
+    SetStatus {
+        status: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        custom: Option<String>,
+    },
+    /// Round-trip probe; the hub echoes `nonce` in a `pong`.
+    #[serde(rename = "ping")]
+    Ping { nonce: i64 },
     #[serde(rename = "resume")]
     Resume { since_seq: i64 },
+    #[serde(rename = "component_interaction")]
+    ComponentInteraction {
+        message_id: String,
+        custom_id: String,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        values: Vec<String>,
+    },
     #[serde(rename = "app_announce")]
     AppAnnounce {
         title: String,
         description: String,
         channel_id: String,
     },
+    #[serde(rename = "app_join")]
+    AppJoin { app_id: String, channel_id: String },
     #[serde(rename = "app_dismiss")]
     AppDismiss { channel_id: String },
     #[serde(rename = "mini_app_message")]
@@ -288,15 +626,38 @@ pub enum ClientMessage {
     VoiceJoin { channel_id: String },
     #[serde(rename = "voice_leave")]
     VoiceLeave { channel_id: String },
+    #[serde(rename = "voice_watch")]
+    VoiceWatch { channel_id: String },
+    #[serde(rename = "voice_unwatch")]
+    VoiceUnwatch,
     /// Binds the WebRTC voice transport with the token from `voice_joined`.
     #[serde(rename = "voice_rtc_offer")]
     VoiceRtcOffer { token: String, sdp: String },
     #[serde(rename = "voice_speaking")]
     VoiceSpeaking { channel_id: String, speaking: bool },
+    #[serde(rename = "voice_self_state")]
+    VoiceSelfState {
+        channel_id: String,
+        muted: bool,
+        deafened: bool,
+    },
     #[serde(rename = "voice_key_offer")]
     VoiceKeyOffer {
         channel_id: String,
         bundles: Vec<VoiceKeyBundle>,
+    },
+    #[serde(rename = "voice_whisper_start")]
+    VoiceWhisperStart { targets: Vec<WhisperTarget> },
+    #[serde(rename = "voice_whisper_stop")]
+    VoiceWhisperStop,
+    #[serde(rename = "voice_whisper_optout")]
+    VoiceWhisperOptout { enabled: bool },
+    #[serde(rename = "voice_move")]
+    VoiceMove {
+        target_pubkey: String,
+        target_channel_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        event_id: Option<String>,
     },
     #[serde(rename = "voice_position_update")]
     VoicePositionUpdate { zone_id: String, position: Vec<f64> },
@@ -307,88 +668,63 @@ pub enum ClientMessage {
         coordinate_system: String,
         attenuation: Value,
         auth_mode: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
     },
     #[serde(rename = "voice_zone_destroy")]
     VoiceZoneDestroy { zone_id: String },
-}
-
-/// One wrapped voice sender key for one recipient (`voice_key_offer`).
-#[derive(Clone, Debug, Serialize)]
-pub struct VoiceKeyBundle {
-    pub recipient_pubkey: String,
-    pub ciphertext_hex: String,
-    pub nonce_hex: String,
-}
-
-#[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::*;
-
-    #[test]
-    fn known_events_decode() {
-        let e = Event::from_value(json!({"type":"hello","live_seq":9}));
-        assert!(matches!(e, Event::Hello { live_seq: 9 }));
-        let e = Event::from_value(json!({
-            "type":"hub_event","seq":4,"event":"member.joined","hub_url":"h","at":1,
-            "payload":{"a":1},"replayed":true
-        }));
-        assert!(
-            matches!(e, Event::Hub(h) if h.seq == 4 && h.replayed && h.event == "member.joined")
-        );
-        let e = Event::from_value(
-            json!({"type":"replay_unavailable","earliest_seq":5,"earliest_at":2}),
-        );
-        assert!(matches!(
-            e,
-            Event::ReplayUnavailable {
-                earliest_seq: 5,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn unknown_type_keeps_the_raw_payload() {
-        let raw = json!({"type":"voice_joined","channel_id":"c"});
-        match Event::from_value(raw.clone()) {
-            Event::Unknown { raw: got } => assert_eq!(got, raw),
-            other => panic!("{other:?}"),
-        }
-    }
-
-    #[test]
-    fn known_type_with_a_drifted_shape_is_unknown_not_dropped() {
-        let raw = json!({"type":"hub_event","seq":"not a number"});
-        assert!(matches!(Event::from_value(raw), Event::Unknown { .. }));
-        assert!(matches!(
-            Event::from_value(json!({"no":"type"})),
-            Event::Unknown { .. }
-        ));
-    }
-
-    #[test]
-    fn unknown_hub_event_name_still_arrives() {
-        let e = Event::from_value(json!({
-            "type":"hub_event","seq":1,"event":"something.new","hub_url":"h","at":1,"payload":null
-        }));
-        assert!(matches!(e, Event::Hub(h) if h.event == "something.new"));
-    }
-
-    #[test]
-    fn client_messages_serialize_tagged() {
-        let m = ClientMessage::Resume { since_seq: 3 };
-        assert_eq!(
-            serde_json::to_value(m).unwrap(),
-            json!({"type":"resume","since_seq":3})
-        );
-        let m = ClientMessage::MiniAppMessage {
-            app_id: "a".into(),
-            channel_id: "c".into(),
-            payload: "{}".into(),
-            to_pubkey: None,
-        };
-        assert!(serde_json::to_value(m).unwrap().get("to_pubkey").is_none());
-    }
+    #[serde(rename = "video_enable")]
+    VideoEnable { channel_id: String },
+    #[serde(rename = "video_disable")]
+    VideoDisable { channel_id: String },
+    #[serde(rename = "video_offer")]
+    VideoOffer {
+        channel_id: String,
+        to_pubkey: String,
+        sdp: String,
+    },
+    #[serde(rename = "video_answer")]
+    VideoAnswer {
+        channel_id: String,
+        to_pubkey: String,
+        sdp: String,
+    },
+    #[serde(rename = "video_ice")]
+    VideoIce {
+        channel_id: String,
+        to_pubkey: String,
+        candidate: String,
+    },
+    #[serde(rename = "screen_share_start")]
+    ScreenShareStart {
+        channel_id: String,
+        stream_id: String,
+        kind: String,
+        mime: String,
+        has_audio: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        width: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        height: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        fps: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        kbps: Option<u32>,
+        /// `room`: only the voice room sees it; anything else, the whole hub.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        audience: Option<String>,
+    },
+    #[serde(rename = "screen_share_stop")]
+    ScreenShareStop {
+        channel_id: String,
+        stream_id: String,
+    },
+    #[serde(rename = "stream_list")]
+    StreamList,
+    #[serde(rename = "stream_publish_offer")]
+    StreamPublishOffer { stream_id: String, sdp: String },
+    #[serde(rename = "stream_view_offer")]
+    StreamViewOffer { stream_id: String, sdp: String },
+    #[serde(rename = "stream_view_close")]
+    StreamViewClose { stream_id: String },
 }

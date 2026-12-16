@@ -180,7 +180,7 @@ async fn serve_ws(m: Shared, mut socket: WebSocket) {
         let _ = socket.send(hub_event(2)).await;
         let _ = socket
             .send(Message::text(
-                json!({ "type": "voice_joined", "channel_id": "c" }).to_string(),
+                json!({ "type": "future_frame", "channel_id": "c" }).to_string(),
             ))
             .await;
         tokio::time::sleep(Duration::from_millis(150)).await;
@@ -188,6 +188,14 @@ async fn serve_ws(m: Shared, mut socket: WebSocket) {
     }
     while let Some(Ok(Message::Text(t))) = socket.recv().await {
         let v: Value = serde_json::from_str(t.as_str()).unwrap();
+        if v["type"] == "ping" {
+            let _ = socket
+                .send(Message::text(
+                    json!({ "type": "pong", "nonce": v["nonce"], "outbound_loss_pct": 2.0 })
+                        .to_string(),
+                ))
+                .await;
+        }
         if v["type"] == "resume" {
             m.resumes
                 .lock()
@@ -395,7 +403,9 @@ async fn websocket_reconnects_and_resumes_from_the_last_seq() {
     assert!(matches!(seen[0], Event::Hello { .. }));
     assert!(matches!(&seen[1], Event::Hub(h) if h.seq == 1));
     assert!(matches!(&seen[2], Event::Hub(h) if h.seq == 2));
-    assert!(matches!(&seen[3], Event::Unknown { raw } if raw["type"] == "voice_joined"));
+    assert!(
+        matches!(&seen[3], Event::Unknown { kind, raw } if kind == "future_frame" && raw["channel_id"] == "c")
+    );
     assert!(matches!(seen[4], Event::Hello { .. }), "second connection");
     assert!(matches!(&seen[5], Event::Hub(h) if h.seq == 3));
     assert!(
@@ -445,4 +455,69 @@ async fn websocket_stops_for_good_when_the_hub_refuses_a_fresh_login() {
         wavvon_sdk::ConnectionState::Closed
     );
     assert_eq!(mock.ws_conns.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn pings_feed_connection_stats_and_when_open_resolves() {
+    let (url, _mock) = spawn(&["apps.register"], 0, 0).await;
+    let client = connect(&url).await;
+    let mut events = client.events(EventsOptions {
+        ping_interval: Some(Duration::from_millis(20)),
+        ..Default::default()
+    });
+    assert_eq!(events.connection_stats().samples, 0);
+    assert_eq!(events.outbound_loss_percent(), None);
+    events.when_open(Duration::from_secs(10)).await.unwrap();
+    // The first connection drops on its own; the probes run on the second.
+    let mut pongs = 0;
+    while pongs < 2 {
+        let ev = tokio::time::timeout(Duration::from_secs(10), events.next())
+            .await
+            .expect("event in time")
+            .expect("stream open")
+            .expect("no fatal error");
+        if matches!(ev, Event::Pong { .. }) {
+            pongs += 1;
+        }
+    }
+    let stats = events.connection_stats();
+    assert!(stats.samples >= 1 && stats.rtt_ms.is_some());
+    assert_eq!(events.outbound_loss_percent(), Some(2.0));
+    events.reconnect_now();
+}
+
+#[tokio::test]
+async fn send_raw_reaches_the_hub_untouched() {
+    let (url, _mock) = spawn(&["apps.register"], 0, 0).await;
+    let client = connect(&url).await;
+    let mut events = client.events(EventsOptions::default());
+    // The first connection of the mock drops by itself; use the second.
+    let mut hellos = 0;
+    while hellos < 2 {
+        let ev = tokio::time::timeout(Duration::from_secs(10), events.next())
+            .await
+            .expect("event in time")
+            .expect("stream open")
+            .expect("no fatal error");
+        if matches!(ev, Event::Hello { .. }) {
+            hellos += 1;
+        }
+    }
+    events
+        .sender()
+        .send_raw(json!({ "type": "ping", "nonce": 1 }))
+        .await
+        .unwrap();
+    let mut got = false;
+    for _ in 0..8 {
+        match tokio::time::timeout(Duration::from_secs(10), events.next()).await {
+            Ok(Some(Ok(Event::Pong { nonce: 1, .. }))) => {
+                got = true;
+                break;
+            }
+            Ok(Some(Ok(_))) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(got, "the raw ping was answered");
 }

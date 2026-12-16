@@ -50,6 +50,12 @@ pub enum Error {
     Store(#[from] crate::store::StoreError),
     #[error(transparent)]
     Voice(#[from] VoiceError),
+    /// A paged list ran past the page cap the caller set. The rows already
+    /// yielded are real but the list is not complete.
+    #[error(
+        "the list is longer than {max_pages} pages; stopped rather than return a truncated list"
+    )]
+    PageCapReached { max_pages: usize },
     /// A poll cursor is older than the hub's 72-hour window: events after it
     /// were missed. Resynchronise from REST, then poll without a cursor.
     #[error("events before seq {earliest_seq} are outside the hub's replay window")]
