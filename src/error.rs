@@ -16,6 +16,10 @@ pub enum Error {
     UnsupportedByHub(String),
     #[error(transparent)]
     Auth(#[from] AuthError),
+    /// The hub at this address presents a key the one held never endorsed: a
+    /// different hub, or a reinstall. Never adopted silently.
+    #[error("the hub now presents {presented} with no verifiable endorsement from {known}")]
+    HubIdentityChanged { known: String, presented: String },
     #[error("bad hub url: {0}")]
     Url(String),
     #[error("could not build the request: {0}")]
@@ -115,6 +119,14 @@ pub enum AuthError {
     BadChallengeLength(usize),
     #[error("seed must be 32 bytes of hex")]
     BadSeed,
+    #[error("the subkey cert names a different device key")]
+    CertNotForThisKey,
+    #[error("the subkey cert's master signature does not verify")]
+    CertSignatureInvalid,
+    /// Voice wraps keys from the Ed25519 seed, so a DH scalar that is not
+    /// derived from it (a paired device's) cannot take part.
+    #[error("voice needs a DH key derived from the identity's own seed")]
+    VoiceNeedsSeedDhKey,
 }
 
 /// Why a webhook delivery was not accepted.

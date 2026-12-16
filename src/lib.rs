@@ -14,11 +14,14 @@ pub mod directory;
 pub mod dm;
 pub mod error;
 pub mod events;
+pub mod farm;
 #[rustfmt::skip]
 #[allow(unused_variables, rustdoc::invalid_html_tags, clippy::all)]
 pub mod generated;
 pub mod pager;
+pub mod pow;
 pub mod retry;
+pub mod rotation;
 pub mod session;
 pub mod store;
 #[cfg(feature = "voice")]
@@ -29,10 +32,14 @@ mod ws;
 pub use auth::Identity;
 pub use caps::Capabilities;
 pub use client::{
-    Client, ConnectOptions, ConnectionState, EventSender, EventStream, EventsOptions,
+    CertificationContext, CertificationProvider, Client, ConnectOptions, ConnectionState,
+    EventSender, EventStream, EventsOptions, RotationHook, SessionHook,
 };
 pub use directory::{publish_listing, unpublish_listing, Contact, Listing};
 pub use dm::{DmMessage, DmPlaintext, Dms};
 pub use error::{DmError, Error, Result};
 pub use events::{ClientMessage, Event, HubEvent};
+pub use pow::SecurityProof;
+pub use rotation::HubKeyRotation;
+pub use session::AuthSession;
 pub use store::{MemoryStore, StateStore};

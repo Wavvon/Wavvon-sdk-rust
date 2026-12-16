@@ -46,3 +46,16 @@ impl std::fmt::Debug for Session {
         f.write_str("Session(..)")
     }
 }
+
+/// What a login produced: the token, its scope and the identity the hub
+/// attributes it to. Store it to adopt the session later
+/// ([`ConnectOptions::session`](crate::ConnectOptions)) without logging in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthSession {
+    pub token: String,
+    /// `"member"`, or `"lobby"` on a hub that holds newcomers back.
+    pub scope: String,
+    /// The identity the hub attributes this session's actions to. For a paired
+    /// device this is the master's key, not the device's.
+    pub canonical_pubkey: String,
+}
