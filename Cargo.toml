@@ -80,3 +80,6 @@ required-features = ["voice-pcm"]
 [[example]]
 name = "smoke"
 required-features = ["axum"]
+
+[[example]]
+name = "smoke_tier2"
