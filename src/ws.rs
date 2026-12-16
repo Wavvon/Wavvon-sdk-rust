@@ -1,21 +1,71 @@
 //! The background task behind `Client::events`.
 
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::{SinkExt, StreamExt};
-use tokio::sync::mpsc;
+use serde_json::Value;
+use tokio::sync::{mpsc, watch, Notify};
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::{self, Message};
 
-use crate::client::{Client, ConnectionState};
+use crate::client::{Client, ConnectionState, SocketState};
+use crate::connection_stats::{push_sample, rtt_stats, RttStats};
 use crate::error::{Error, Result};
 use crate::events::{ClientMessage, Event};
 use crate::retry::{classify, Verdict};
 
 const PING_EVERY: Duration = Duration::from_secs(30);
 const SILENCE_LIMIT: Duration = Duration::from_secs(90);
+
+/// What the socket task shares with its `EventStream`.
+pub(crate) struct Shared {
+    pub(crate) socket: watch::Sender<SocketState>,
+    pub(crate) wake: Notify,
+    stats: Mutex<Stats>,
+}
+
+#[derive(Default)]
+struct Stats {
+    samples: Vec<f64>,
+    loss_pct: Option<f32>,
+}
+
+impl Shared {
+    pub(crate) fn new() -> Self {
+        Shared {
+            socket: watch::channel(SocketState::Connecting).0,
+            wake: Notify::new(),
+            stats: Mutex::new(Stats::default()),
+        }
+    }
+
+    pub(crate) fn rtt(&self) -> RttStats {
+        rtt_stats(&self.stats.lock().unwrap_or_else(|e| e.into_inner()).samples)
+    }
+
+    pub(crate) fn loss_pct(&self) -> Option<f32> {
+        self.stats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .loss_pct
+    }
+
+    fn record_pong(&self, nonce: i64, loss: Option<f32>) {
+        let mut st = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+        // A pong for a probe sent before a reconnect reads as one large
+        // sample and ages out of the window.
+        push_sample(&mut st.samples, (now_ms() - nonce) as f64);
+        st.loss_pct = loss;
+    }
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
 
 enum Ended {
     /// The program dropped the stream.
@@ -40,23 +90,47 @@ async fn socket_query(client: &Client, token: Option<&str>) -> String {
 pub(crate) async fn run(
     client: Client,
     out: mpsc::Sender<Result<Event>>,
-    mut cmds: mpsc::Receiver<ClientMessage>,
+    cmds: mpsc::Receiver<Value>,
     last_seq: Arc<AtomicI64>,
+    shared: Arc<Shared>,
+    ping_every: Option<Duration>,
+) {
+    run_loop(&client, &out, cmds, &last_seq, &shared, ping_every).await;
+    shared.socket.send_replace(SocketState::Closed);
+}
+
+async fn run_loop(
+    client: &Client,
+    out: &mpsc::Sender<Result<Event>>,
+    mut cmds: mpsc::Receiver<Value>,
+    last_seq: &AtomicI64,
+    shared: &Shared,
+    ping_every: Option<Duration>,
 ) {
     let mut attempt = 0u32;
-    let mut pending: Option<ClientMessage> = None;
+    let mut pending: Option<Value> = None;
     loop {
         let token = client.token();
         let url = format!(
             "{}/ws?{}",
             client.base().replacen("http", "ws", 1),
-            socket_query(&client, token.as_deref()).await
+            socket_query(client, token.as_deref()).await
         );
         match tokio_tungstenite::connect_async(url).await {
             Ok((ws, _)) => {
                 client.set_state(ConnectionState::Connected);
                 attempt = 0;
-                match pump(ws, &out, &mut cmds, &last_seq, &mut pending).await {
+                match pump(
+                    ws,
+                    out,
+                    &mut cmds,
+                    last_seq,
+                    &mut pending,
+                    shared,
+                    ping_every,
+                )
+                .await
+                {
                     Ended::Dropped => return,
                     Ended::Lost => {}
                 }
@@ -89,8 +163,10 @@ pub(crate) async fn run(
         }
         attempt += 1;
         client.set_state(ConnectionState::Reconnecting { attempt });
+        shared.socket.send_replace(SocketState::Reconnecting);
         tokio::select! {
             _ = tokio::time::sleep(client.retry_policy().delay(attempt)) => {}
+            _ = shared.wake.notified() => attempt = 0,
             _ = out.closed() => return,
         }
     }
@@ -101,9 +177,11 @@ async fn pump(
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
     out: &mpsc::Sender<Result<Event>>,
-    cmds: &mut mpsc::Receiver<ClientMessage>,
+    cmds: &mut mpsc::Receiver<Value>,
     last_seq: &AtomicI64,
-    pending: &mut Option<ClientMessage>,
+    pending: &mut Option<Value>,
+    shared: &Shared,
+    ping_every: Option<Duration>,
 ) -> Ended {
     let (mut tx, mut rx) = ws.split();
     let resume = last_seq.load(Ordering::Relaxed);
@@ -115,6 +193,7 @@ async fn pump(
         return Ended::Lost;
     }
     let mut last_rx = Instant::now();
+    let mut probe = ping_every.map(tokio::time::interval);
     let mut tick = tokio::time::interval(PING_EVERY);
     loop {
         if let Some(msg) = pending.take() {
@@ -129,14 +208,14 @@ async fn pump(
                 None | Some(Err(_)) | Some(Ok(Message::Close(_))) => return Ended::Lost,
                 Some(Ok(Message::Text(text))) => {
                     last_rx = Instant::now();
-                    let event = match serde_json::from_str(text.as_str()) {
-                        Ok(raw) => Event::from_value(raw),
-                        Err(e) => Event::Unknown { raw: serde_json::json!({ "undecodable": e.to_string(), "text": text.as_str() }) },
-                    };
-                    if let Event::Hub(h) = &event {
-                        last_seq.store(h.seq, Ordering::Relaxed);
+                    let event = Event::from_text(text.as_str());
+                    if deliver(event, out, last_seq, shared).await.is_err() {
+                        return Ended::Dropped;
                     }
-                    if out.send(Ok(event)).await.is_err() {
+                }
+                Some(Ok(Message::Binary(bytes))) => {
+                    last_rx = Instant::now();
+                    if deliver(Event::from_binary(&bytes), out, last_seq, shared).await.is_err() {
                         return Ended::Dropped;
                     }
                 }
@@ -145,6 +224,16 @@ async fn pump(
             cmd = cmds.recv() => match cmd {
                 Some(c) => *pending = Some(c),
                 None => return Ended::Dropped,
+            },
+            _ = async {
+                match probe.as_mut() {
+                    Some(i) => { i.tick().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                if send_json(&mut tx, &ClientMessage::Ping { nonce: now_ms() }).await.is_err() {
+                    return Ended::Lost;
+                }
             },
             _ = tick.tick() => {
                 if last_rx.elapsed() > SILENCE_LIMIT {
@@ -158,9 +247,30 @@ async fn pump(
     }
 }
 
-async fn send_json<S>(tx: &mut S, msg: &ClientMessage) -> std::result::Result<(), ()>
+async fn deliver(
+    event: Event,
+    out: &mpsc::Sender<Result<Event>>,
+    last_seq: &AtomicI64,
+    shared: &Shared,
+) -> std::result::Result<(), ()> {
+    match &event {
+        Event::Hello { .. } => {
+            shared.socket.send_replace(SocketState::Open);
+        }
+        Event::Pong {
+            nonce,
+            outbound_loss_pct,
+        } => shared.record_pong(*nonce, *outbound_loss_pct),
+        Event::Hub(h) => last_seq.store(h.seq, Ordering::Relaxed),
+        _ => {}
+    }
+    out.send(Ok(event)).await.map_err(|_| ())
+}
+
+async fn send_json<S, T>(tx: &mut S, msg: &T) -> std::result::Result<(), ()>
 where
     S: futures::Sink<Message> + Unpin,
+    T: serde::Serialize,
 {
     let text = serde_json::to_string(msg).map_err(|_| ())?;
     tx.send(Message::text(text)).await.map_err(|_| ())

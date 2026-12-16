@@ -14,6 +14,7 @@ use tokio::sync::{mpsc, watch, Mutex};
 use crate::apps::{AppCommand, AppProfile, AppRegistration, Subscription};
 use crate::auth::Identity;
 use crate::caps::{self, Capabilities};
+use crate::connection_stats::RttStats;
 use crate::error::{Error, Result};
 use crate::events::{ChatMessage, ClientMessage, Event, HubEvent};
 use crate::generated;
@@ -964,15 +965,19 @@ impl Client {
         let (out_tx, out_rx) = mpsc::channel(256);
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
         let last_seq = Arc::new(AtomicI64::new(opts.resume_from.unwrap_or(-1)));
+        let shared = Arc::new(crate::ws::Shared::new());
         tokio::spawn(crate::ws::run(
             self.clone(),
             out_tx,
             cmd_rx,
             last_seq.clone(),
+            shared.clone(),
+            opts.ping_interval.filter(|d| !d.is_zero()),
         ));
         EventStream {
             rx: out_rx,
             last_seq,
+            shared,
             sender: EventSender {
                 tx: cmd_tx,
                 app_id: self.public_key(),
@@ -985,6 +990,23 @@ impl Client {
 pub struct EventsOptions {
     /// Replay from this `seq` on the first connect (the last one you processed).
     pub resume_from: Option<i64>,
+    /// Send an app-level `ping` this often while the socket is open, which
+    /// feeds [`EventStream::connection_stats`]. Wavvon's own clients use 2 s.
+    /// Default `None`: no probes.
+    pub ping_interval: Option<Duration>,
+}
+
+/// Where the socket is, as opposed to the session ([`ConnectionState`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SocketState {
+    /// Dialling, before the first `hello`.
+    Connecting,
+    /// A `hello` arrived on the current connection.
+    Open,
+    /// The socket dropped; waiting out the backoff to dial again.
+    Reconnecting,
+    /// The stream ended and will not reconnect.
+    Closed,
 }
 
 /// Events from the hub. `next` returns `None` only after a definitive refusal
@@ -992,6 +1014,7 @@ pub struct EventsOptions {
 pub struct EventStream {
     rx: mpsc::Receiver<Result<Event>>,
     last_seq: Arc<AtomicI64>,
+    shared: Arc<crate::ws::Shared>,
     sender: EventSender,
 }
 
@@ -1008,24 +1031,89 @@ impl EventStream {
     pub fn sender(&self) -> EventSender {
         self.sender.clone()
     }
+
+    pub fn socket_state(&self) -> SocketState {
+        *self.shared.socket.subscribe().borrow()
+    }
+
+    /// Resolves once the socket has greeted (`hello`); `Err(Closed)` if the
+    /// stream ends first, `Err(Transient)` after `timeout`.
+    pub async fn when_open(&self, timeout: Duration) -> Result<()> {
+        let mut rx = self.shared.socket.subscribe();
+        let wait = async {
+            loop {
+                match *rx.borrow_and_update() {
+                    SocketState::Open => return Ok(()),
+                    SocketState::Closed => return Err(Error::Closed),
+                    _ => {}
+                }
+                if rx.changed().await.is_err() {
+                    return Err(Error::Closed);
+                }
+            }
+        };
+        tokio::time::timeout(timeout, wait)
+            .await
+            .unwrap_or_else(|_| {
+                Err(Error::Transient {
+                    attempts: 1,
+                    last: "socket did not open in time".into(),
+                })
+            })
+    }
+
+    /// Skips the backoff wait and dials now. Does nothing unless the stream
+    /// is waiting to reconnect.
+    pub fn reconnect_now(&self) {
+        if self.socket_state() == SocketState::Reconnecting {
+            self.shared.wake.notify_one();
+        }
+    }
+
+    /// Round trip (median, jitter) from the last probes; empty before the
+    /// first pong. Needs [`EventsOptions::ping_interval`] or [`EventSender::ping`].
+    pub fn connection_stats(&self) -> RttStats {
+        self.shared.rtt()
+    }
+
+    /// Outbound voice loss the hub reported on the last pong. `None` is "no
+    /// number" (hub does not report it, or this identity is not sending
+    /// voice), never 0.
+    pub fn outbound_loss_percent(&self) -> Option<f32> {
+        self.shared.loss_pct()
+    }
 }
 
 /// Writes to the socket. Messages queue while the socket is reconnecting.
 #[derive(Clone)]
 pub struct EventSender {
-    pub(crate) tx: mpsc::Sender<ClientMessage>,
+    pub(crate) tx: mpsc::Sender<Value>,
     app_id: String,
 }
 
 impl EventSender {
     pub async fn send(&self, msg: ClientMessage) -> Result<()> {
-        self.tx.send(msg).await.map_err(|_| Error::Closed)
+        self.send_raw(to_value(&msg)?).await
+    }
+
+    /// Sends any frame, for a message type newer than [`ClientMessage`].
+    pub async fn send_raw(&self, frame: Value) -> Result<()> {
+        self.tx.send(frame).await.map_err(|_| Error::Closed)
+    }
+
+    /// One round-trip probe now; the nonce is the send time, so the hub keeps
+    /// no state. The pong feeds [`EventStream::connection_stats`].
+    pub async fn ping(&self) -> Result<()> {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+        self.send(ClientMessage::Ping { nonce }).await
     }
 
     /// Queues without waiting, for callers that cannot await. A full queue
     /// is `Closed` and the message is not sent.
     pub fn try_send(&self, msg: ClientMessage) -> Result<()> {
-        self.tx.try_send(msg).map_err(|_| Error::Closed)
+        self.tx.try_send(to_value(&msg)?).map_err(|_| Error::Closed)
     }
 
     /// Needed only for channels created after the socket connected.

@@ -24,7 +24,9 @@ use wavvon_identity::{voice_key_unwrap, voice_key_wrap, voice_packet_open, voice
 use crate::client::{Client, EventSender, EventStream, EventsOptions};
 use crate::dm::per_message;
 use crate::error::{Error, Result, VoiceError};
-use crate::events::{ClientMessage, Event, VoiceKeyBundle};
+use crate::events::{
+    ClientMessage, Event, VoiceKeyBundle, VoiceParticipantInfo, VoiceZoneSnapshot,
+};
 
 const FRAME: Duration = Duration::from_millis(20);
 const FRAME_SAMPLES: u32 = 960;
@@ -122,10 +124,10 @@ pub enum VoiceEvent {
         public_key: String,
         reason: String,
     },
-    /// A `voice_*` message this SDK does not model.
-    Unknown {
-        raw: Value,
-    },
+    /// A `voice_*` frame this module does not act on (hands, pins, self
+    /// state, whispers, or a type newer than the SDK; the latter is
+    /// [`Event::Unknown`]).
+    Other(Box<Event>),
 }
 
 struct OwnKey {
@@ -281,36 +283,47 @@ async fn wait_hello(events: &mut EventStream) -> Result<()> {
     }
 }
 
-fn str_of<'a>(v: &'a Value, k: &str) -> &'a str {
-    v[k].as_str().unwrap_or_default()
-}
-
-fn participant(v: &Value) -> Option<Participant> {
+fn participant(p: &VoiceParticipantInfo) -> Option<Participant> {
     Some(Participant {
-        public_key: v["public_key"].as_str()?.to_string(),
-        sender_id: u16::try_from(v["sender_id"].as_u64()?).ok()?,
-        display_name: v["display_name"].as_str().map(str::to_string),
+        public_key: p.public_key.clone(),
+        sender_id: p.sender_id?,
+        display_name: p.display_name.clone(),
     })
 }
 
-fn zone(v: &Value) -> Option<Zone> {
-    Some(Zone {
-        zone_id: v["zone_id"].as_str()?.to_string(),
-        name: str_of(v, "name").to_string(),
-        coordinate_system: str_of(v, "coordinate_system").to_string(),
-        attenuation: v["attenuation"].clone(),
-        positions: v["positions"]
-            .as_object()
-            .map(|m| {
-                m.iter()
-                    .filter_map(|(k, p)| {
-                        let p: Vec<f64> = p.as_array()?.iter().filter_map(Value::as_f64).collect();
-                        Some((k.clone(), p))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default(),
-    })
+fn zone(
+    zone_id: &str,
+    name: &str,
+    coordinate_system: &str,
+    attenuation: &crate::events::AttenuationConfig,
+    positions: HashMap<String, Vec<f64>>,
+) -> Zone {
+    Zone {
+        zone_id: zone_id.to_string(),
+        name: name.to_string(),
+        coordinate_system: coordinate_system.to_string(),
+        attenuation: serde_json::to_value(attenuation).unwrap_or_default(),
+        positions,
+    }
+}
+
+fn snapshot(z: &VoiceZoneSnapshot) -> Zone {
+    zone(
+        &z.zone_id,
+        &z.name,
+        &z.coordinate_system,
+        &z.attenuation,
+        z.positions.clone(),
+    )
+}
+
+/// The fields of `voice_joined` the session is built from.
+struct Joined {
+    channel_id: String,
+    sender_id: u16,
+    participants: Vec<VoiceParticipantInfo>,
+    voice_token: String,
+    may_speak: Option<bool>,
 }
 
 /// `voice_join` to an open session: joined, audio connected, key offered.
@@ -324,8 +337,20 @@ async fn establish(core: &Arc<Core>, events: &mut EventStream, channel_id: &str)
     let joined = step(async {
         loop {
             match events.next().await {
-                Some(Ok(Event::Unknown { raw })) if raw["type"] == "voice_joined" => {
-                    return Ok(raw)
+                Some(Ok(Event::VoiceJoined {
+                    channel_id,
+                    sender_id,
+                    participants,
+                    voice_token,
+                    may_speak,
+                })) => {
+                    return Ok(Joined {
+                        channel_id,
+                        sender_id,
+                        participants,
+                        voice_token,
+                        may_speak,
+                    })
                 }
                 Some(Ok(Event::Error { context, message })) if context == "voice_join" => {
                     return Err(VoiceError::Refused(message).into())
@@ -338,14 +363,12 @@ async fn establish(core: &Arc<Core>, events: &mut EventStream, channel_id: &str)
     })
     .await??;
 
-    let token = str_of(&joined, "voice_token").to_string();
+    let token = joined.voice_token.clone();
     let (link, deferred) = connect_transport(core, events, &token).await?;
     let conn = Arc::new(link);
 
-    let participants: Vec<Participant> = joined["participants"]
-        .as_array()
-        .map(|a| a.iter().filter_map(participant).collect())
-        .unwrap_or_default();
+    let participants: Vec<Participant> =
+        joined.participants.iter().filter_map(participant).collect();
     let me = core.client.public_key();
     let mut key = [0u8; 32];
     let mut salt = [0u8; 4];
@@ -361,9 +384,8 @@ async fn establish(core: &Arc<Core>, events: &mut EventStream, channel_id: &str)
         // The key id never goes back: a rejoin must not reuse a (sender,
         // key_id) pair whose replay watermark listeners still hold.
         let key_id = st.own.key_id + 1;
-        st.channel_id = str_of(&joined, "channel_id").to_string();
-        st.sender_id = u16::try_from(joined["sender_id"].as_u64().unwrap_or_default())
-            .map_err(|_| Error::Decode("sender_id out of range".into()))?;
+        st.channel_id = joined.channel_id.clone();
+        st.sender_id = joined.sender_id;
         st.own = OwnKey {
             key,
             salt,
@@ -371,7 +393,7 @@ async fn establish(core: &Arc<Core>, events: &mut EventStream, channel_id: &str)
             ctr: 0,
         };
         // A hub without `voice.talk` omits the field; absence is not "muted".
-        st.may_speak = joined["may_speak"].as_bool().unwrap_or(true);
+        st.may_speak = joined.may_speak.unwrap_or(true);
         st.roster = participants.into_iter().map(|p| (p.sender_id, p)).collect();
         st.remote.clear();
         st.marks.clear();
@@ -412,9 +434,7 @@ async fn connect_transport(
     let answer = step(async {
         loop {
             match events.next().await {
-                Some(Ok(Event::Unknown { raw })) if raw["type"] == "voice_rtc_answer" => {
-                    return Ok(str_of(&raw, "sdp").to_string())
-                }
+                Some(Ok(Event::VoiceRtcAnswer { sdp })) => return Ok(sdp),
                 Some(Ok(Event::Error { context, message })) if context == "voice_rtc_offer" => {
                     return Err(VoiceError::Refused(message).into())
                 }
@@ -509,15 +529,11 @@ fn spawn_offer(core: &Arc<Core>, to: Vec<String>) {
     });
 }
 
-fn spawn_unwrap(core: &Arc<Core>, raw: Value) {
+fn spawn_unwrap(core: &Arc<Core>, from: String, ciphertext_hex: String, nonce_hex: String) {
     let core = core.clone();
     tokio::spawn(async move {
-        let from = str_of(&raw, "from_pubkey").to_string();
         let channel = lock(&core.state).channel_id.clone();
-        let (Ok(ct), Ok(nonce)) = (
-            hex::decode(str_of(&raw, "ciphertext_hex")),
-            hex::decode(str_of(&raw, "nonce_hex")),
-        ) else {
+        let (Ok(ct), Ok(nonce)) = (hex::decode(&ciphertext_hex), hex::decode(&nonce_hex)) else {
             return;
         };
         let Ok(nonce) = <[u8; 12]>::try_from(nonce) else {
@@ -616,6 +632,8 @@ async fn rejoin(core: &Arc<Core>, events: &mut EventStream) {
 
 fn handle_event(core: &Arc<Core>, ev: Event) {
     let me = core.client.public_key();
+    // Messages about another room are not this session's.
+    let ours = |channel_id: &str| lock(&core.state).channel_id == channel_id;
     match ev {
         Event::Error { context, message } if context == "voice_position_update" => {
             core.emit(VoiceEvent::PositionRefused { reason: message });
@@ -623,195 +641,223 @@ fn handle_event(core: &Arc<Core>, ev: Event) {
         Event::Error { context, message } if context.starts_with("voice") => {
             core.fail(VoiceError::Refused(format!("{context}: {message}")).into());
         }
-        Event::Unknown { raw } => {
-            let Some(kind) = raw["type"].as_str() else {
-                return;
-            };
-            if !kind.starts_with("voice_") {
-                return;
-            }
-            let ours = {
-                let st = lock(&core.state);
-                // Messages about another room are not this session's.
-                raw["channel_id"]
-                    .as_str()
-                    .is_none_or(|c| c == st.channel_id)
-            };
-            if !ours {
-                return;
-            }
-            match kind {
-                "voice_participant_joined" => {
-                    if let Some(p) = participant(&raw["participant"]) {
-                        let mut st = lock(&core.state);
-                        st.roster.insert(p.sender_id, p);
-                        let list = roster_list(&st);
-                        drop(st);
-                        core.emit(VoiceEvent::Roster(list));
-                    }
-                }
-                "voice_participant_left" => {
-                    let left = str_of(&raw, "public_key").to_string();
-                    let (list, remaining) = {
-                        let mut st = lock(&core.state);
-                        let ids: Vec<u16> = st
-                            .roster
-                            .values()
-                            .filter(|p| p.public_key == left)
-                            .map(|p| p.sender_id)
-                            .collect();
-                        for id in ids {
-                            st.roster.remove(&id);
-                            st.marks.retain(|(s, _), _| *s != id);
-                        }
-                        st.remote.retain(|(pk, _), _| *pk != left);
-                        // Whoever left kept the key: a new one for the rest.
-                        let mut key = [0u8; 32];
-                        let mut salt = [0u8; 4];
-                        rand::rng().fill(&mut key);
-                        rand::rng().fill(&mut salt);
-                        st.own = OwnKey {
-                            key,
-                            salt,
-                            key_id: st.own.key_id + 1,
-                            ctr: 0,
-                        };
-                        let remaining: Vec<String> = st
-                            .roster
-                            .values()
-                            .filter(|p| p.public_key != me)
-                            .map(|p| p.public_key.clone())
-                            .collect();
-                        (roster_list(&st), remaining)
-                    };
-                    core.emit(VoiceEvent::Roster(list));
-                    spawn_offer(core, remaining);
-                }
-                "voice_roster_update" => {
-                    let entries: Vec<Participant> = raw["participants"]
-                        .as_array()
-                        .map(|a| a.iter().filter_map(participant).collect())
-                        .unwrap_or_default();
-                    let mut st = lock(&core.state);
-                    st.roster = entries.into_iter().map(|p| (p.sender_id, p)).collect();
-                    let list = roster_list(&st);
-                    drop(st);
-                    core.emit(VoiceEvent::Roster(list));
-                }
-                "voice_participant_speaking" => core.emit(VoiceEvent::Speaking {
-                    public_key: str_of(&raw, "public_key").to_string(),
-                    speaking: raw["speaking"].as_bool().unwrap_or(false),
-                }),
-                "voice_key_request" => {
-                    let newcomer = str_of(&raw, "new_pubkey").to_string();
-                    if let Some(id) = raw["new_sender_id"]
-                        .as_u64()
-                        .and_then(|v| u16::try_from(v).ok())
-                    {
-                        lock(&core.state)
-                            .roster
-                            .entry(id)
-                            .or_insert_with(|| Participant {
-                                public_key: newcomer.clone(),
-                                sender_id: id,
-                                display_name: None,
-                            });
-                    }
-                    if newcomer != me {
-                        spawn_offer(core, vec![newcomer]);
-                    }
-                }
-                "voice_key_received" => {
-                    if let Some(id) = raw["from_sender_id"]
-                        .as_u64()
-                        .and_then(|v| u16::try_from(v).ok())
-                    {
-                        lock(&core.state)
-                            .roster
-                            .entry(id)
-                            .or_insert_with(|| Participant {
-                                public_key: str_of(&raw, "from_pubkey").to_string(),
-                                sender_id: id,
-                                display_name: None,
-                            });
-                    }
-                    spawn_unwrap(core, raw);
-                }
-                "voice_talk_granted" if str_of(&raw, "public_key") == me => {
-                    lock(&core.state).may_speak = true;
-                    core.emit(VoiceEvent::TalkGranted);
-                }
-                // The hub already dropped us: no voice_leave, and no rejoin.
-                "voice_kicked" => {
-                    let mut st = lock(&core.state);
-                    if raw["channel_id"].as_str() != Some(st.channel_id.as_str()) {
-                        return;
-                    }
-                    st.in_room = false;
-                    st.conn = None;
-                    drop(st);
-                    core.emit(VoiceEvent::Kicked);
-                    let _ = core.cmd.send(Cmd::Leave);
-                }
-                "voice_move" => core.emit(VoiceEvent::MoveRequested {
-                    target_channel_id: str_of(&raw, "target_channel_id").to_string(),
-                    target_channel_name: str_of(&raw, "target_channel_name").to_string(),
-                    source_channel_id: raw["source_channel_id"].as_str().map(str::to_string),
-                    event_id: raw["event_id"].as_str().map(str::to_string),
-                    auto: raw["auto"].as_bool().unwrap_or(false),
-                }),
-                "voice_zone_state" => {
-                    let zones: Vec<Zone> = raw["zones"]
-                        .as_array()
-                        .map(|a| a.iter().filter_map(zone).collect())
-                        .unwrap_or_default();
-                    lock(&core.state).zones = zones.clone();
-                    core.emit(VoiceEvent::Zones(zones));
-                }
-                "voice_zone_created" => {
-                    if let Some(z) = zone(&raw) {
-                        let mut st = lock(&core.state);
-                        st.zones.retain(|x| x.zone_id != z.zone_id);
-                        st.zones.push(z);
-                        let zones = st.zones.clone();
-                        drop(st);
-                        core.emit(VoiceEvent::Zones(zones));
-                    }
-                }
-                "voice_zone_destroyed" => {
-                    let mut st = lock(&core.state);
-                    st.zones.retain(|z| z.zone_id != str_of(&raw, "zone_id"));
-                    let zones = st.zones.clone();
-                    drop(st);
-                    core.emit(VoiceEvent::Zones(zones));
-                }
-                "voice_position_updated" => {
-                    let position: Vec<f64> = raw["position"]
-                        .as_array()
-                        .map(|a| a.iter().filter_map(Value::as_f64).collect())
-                        .unwrap_or_default();
-                    let (zone_id, who) = (
-                        str_of(&raw, "zone_id").to_string(),
-                        str_of(&raw, "pubkey").to_string(),
-                    );
-                    if let Some(z) = lock(&core.state)
-                        .zones
-                        .iter_mut()
-                        .find(|z| z.zone_id == zone_id)
-                    {
-                        z.positions.insert(who.clone(), position.clone());
-                    }
-                    core.emit(VoiceEvent::Position {
-                        zone_id,
-                        public_key: who,
-                        position,
-                    });
-                }
-                "voice_joined" => {}
-                _ => core.emit(VoiceEvent::Unknown { raw }),
+        Event::VoiceParticipantJoined {
+            channel_id,
+            participant: info,
+        } if ours(&channel_id) => {
+            if let Some(p) = participant(&info) {
+                let mut st = lock(&core.state);
+                st.roster.insert(p.sender_id, p);
+                let list = roster_list(&st);
+                drop(st);
+                core.emit(VoiceEvent::Roster(list));
             }
         }
-        _ => {}
+        Event::VoiceParticipantLeft {
+            channel_id,
+            public_key: left,
+        } if ours(&channel_id) => {
+            let (list, remaining) = {
+                let mut st = lock(&core.state);
+                let ids: Vec<u16> = st
+                    .roster
+                    .values()
+                    .filter(|p| p.public_key == left)
+                    .map(|p| p.sender_id)
+                    .collect();
+                for id in ids {
+                    st.roster.remove(&id);
+                    st.marks.retain(|(s, _), _| *s != id);
+                }
+                st.remote.retain(|(pk, _), _| *pk != left);
+                // Whoever left kept the key: a new one for the rest.
+                let mut key = [0u8; 32];
+                let mut salt = [0u8; 4];
+                rand::rng().fill(&mut key);
+                rand::rng().fill(&mut salt);
+                st.own = OwnKey {
+                    key,
+                    salt,
+                    key_id: st.own.key_id + 1,
+                    ctr: 0,
+                };
+                let remaining: Vec<String> = st
+                    .roster
+                    .values()
+                    .filter(|p| p.public_key != me)
+                    .map(|p| p.public_key.clone())
+                    .collect();
+                (roster_list(&st), remaining)
+            };
+            core.emit(VoiceEvent::Roster(list));
+            spawn_offer(core, remaining);
+        }
+        Event::VoiceRosterUpdate {
+            channel_id,
+            participants,
+        } if ours(&channel_id) => {
+            let mut st = lock(&core.state);
+            st.roster = participants
+                .into_iter()
+                .map(|e| {
+                    (
+                        e.sender_id,
+                        Participant {
+                            public_key: e.public_key,
+                            sender_id: e.sender_id,
+                            display_name: e.display_name,
+                        },
+                    )
+                })
+                .collect();
+            let list = roster_list(&st);
+            drop(st);
+            core.emit(VoiceEvent::Roster(list));
+        }
+        Event::VoiceParticipantSpeaking {
+            channel_id,
+            public_key,
+            speaking,
+        } if ours(&channel_id) => core.emit(VoiceEvent::Speaking {
+            public_key,
+            speaking,
+        }),
+        Event::VoiceKeyRequest {
+            channel_id,
+            new_sender_id,
+            new_pubkey: newcomer,
+        } if ours(&channel_id) => {
+            lock(&core.state)
+                .roster
+                .entry(new_sender_id)
+                .or_insert_with(|| Participant {
+                    public_key: newcomer.clone(),
+                    sender_id: new_sender_id,
+                    display_name: None,
+                });
+            if newcomer != me {
+                spawn_offer(core, vec![newcomer]);
+            }
+        }
+        Event::VoiceKeyReceived {
+            channel_id,
+            from_sender_id,
+            from_pubkey,
+            ciphertext_hex,
+            nonce_hex,
+        } if ours(&channel_id) => {
+            lock(&core.state)
+                .roster
+                .entry(from_sender_id)
+                .or_insert_with(|| Participant {
+                    public_key: from_pubkey.clone(),
+                    sender_id: from_sender_id,
+                    display_name: None,
+                });
+            spawn_unwrap(core, from_pubkey, ciphertext_hex, nonce_hex);
+        }
+        Event::VoiceTalkGranted {
+            channel_id,
+            public_key,
+        } if ours(&channel_id) && public_key == me => {
+            lock(&core.state).may_speak = true;
+            core.emit(VoiceEvent::TalkGranted);
+        }
+        // The hub already dropped us: no voice_leave, and no rejoin.
+        Event::VoiceKicked { channel_id } => {
+            let mut st = lock(&core.state);
+            if channel_id != st.channel_id {
+                return;
+            }
+            st.in_room = false;
+            st.conn = None;
+            drop(st);
+            core.emit(VoiceEvent::Kicked);
+            let _ = core.cmd.send(Cmd::Leave);
+        }
+        Event::VoiceMove {
+            target_channel_id,
+            target_channel_name,
+            source_channel_id,
+            event_id,
+            auto,
+        } => core.emit(VoiceEvent::MoveRequested {
+            target_channel_id,
+            target_channel_name,
+            source_channel_id,
+            event_id,
+            auto,
+        }),
+        Event::VoiceZoneState { channel_id, zones } if ours(&channel_id) => {
+            let zones: Vec<Zone> = zones.iter().map(snapshot).collect();
+            lock(&core.state).zones = zones.clone();
+            core.emit(VoiceEvent::Zones(zones));
+        }
+        Event::VoiceZoneCreated {
+            channel_id,
+            zone_id,
+            name,
+            coordinate_system,
+            attenuation,
+        } if ours(&channel_id) => {
+            let z = zone(
+                &zone_id,
+                &name,
+                &coordinate_system,
+                &attenuation,
+                HashMap::new(),
+            );
+            let mut st = lock(&core.state);
+            st.zones.retain(|x| x.zone_id != z.zone_id);
+            st.zones.push(z);
+            let zones = st.zones.clone();
+            drop(st);
+            core.emit(VoiceEvent::Zones(zones));
+        }
+        Event::VoiceZoneDestroyed {
+            channel_id,
+            zone_id,
+        } if ours(&channel_id) => {
+            let mut st = lock(&core.state);
+            st.zones.retain(|z| z.zone_id != zone_id);
+            let zones = st.zones.clone();
+            drop(st);
+            core.emit(VoiceEvent::Zones(zones));
+        }
+        Event::VoicePositionUpdated {
+            channel_id,
+            zone_id,
+            pubkey,
+            position,
+        } if ours(&channel_id) => {
+            if let Some(z) = lock(&core.state)
+                .zones
+                .iter_mut()
+                .find(|z| z.zone_id == zone_id)
+            {
+                z.positions.insert(pubkey.clone(), position.clone());
+            }
+            core.emit(VoiceEvent::Position {
+                zone_id,
+                public_key: pubkey,
+                position,
+            });
+        }
+        // Answered during establish; a stray copy is not news.
+        Event::VoiceJoined { .. } => {}
+        ev => {
+            let surfaced = match &ev {
+                Event::Unknown { kind, .. } => kind.starts_with("voice_"),
+                Event::VoiceParticipantSelfState { channel_id, .. }
+                | Event::VoiceHands { channel_id, .. }
+                | Event::VoicePins { channel_id, .. } => ours(channel_id),
+                Event::VoiceWhisperStarted { .. } | Event::VoiceWhisperStopped { .. } => true,
+                _ => false,
+            };
+            if surfaced {
+                core.emit(VoiceEvent::Other(Box::new(ev)));
+            }
+        }
     }
 }
 
@@ -1130,6 +1176,7 @@ impl Voice {
                 coordinate_system: coordinate_system.into(),
                 attenuation,
                 auth_mode: auth_mode.into(),
+                session_id: None,
             })
             .await
     }

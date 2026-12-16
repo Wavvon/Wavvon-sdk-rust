@@ -40,7 +40,7 @@ same. Run `rustup update stable` first; toolchain skew breaks clippy.
 - **Capabilities, never versions.** A feature needing a string the hub lacks returns `Error::UnsupportedByHub`.
 - **Transient is never an answer.** 429, 5xx, timeouts and socket drops end as `Error::Transient`, not `None`,
   empty or false.
-- **Unknown is loud.** Unmatched WebSocket types are `Event::Unknown { raw }`; no `_ => {}`.
+- **Unknown is loud.** Unmatched WebSocket types are `Event::Unknown { kind, raw }`; no `_ => {}`.
 - **The seed never leaves the process.** No `is_bot`; a program is not a kind of account.
 - **Webhook verifiers take the hub key the caller trusts**, never the key named in the request.
 - No `#[allow(dead_code)]`; delete what a lint flags. Comments in English, only for a non-obvious why.
