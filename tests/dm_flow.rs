@@ -283,8 +283,12 @@ fn wavvon_dh(seed: u8) -> [u8; 32] {
 }
 
 fn paired_device() -> (Identity, SubkeyCert) {
-    let master = SigningKey::from_bytes(&[7; 32]);
-    let subkey = SigningKey::from_bytes(&[8; 32]);
+    paired_device_of(7, 8)
+}
+
+fn paired_device_of(master_seed: u8, subkey_seed: u8) -> (Identity, SubkeyCert) {
+    let master = SigningKey::from_bytes(&[master_seed; 32]);
+    let subkey = SigningKey::from_bytes(&[subkey_seed; 32]);
     let (m, s) = (
         hex::encode(master.verifying_key().to_bytes()),
         hex::encode(subkey.verifying_key().to_bytes()),
@@ -300,13 +304,14 @@ fn paired_device() -> (Identity, SubkeyCert) {
         signature: hex::encode(master.sign(&bytes).to_bytes()),
     };
     (
-        Identity::device([8; 32], cert.clone(), Some(master_scalar())).unwrap(),
+        Identity::device(
+            [subkey_seed; 32],
+            cert.clone(),
+            Some(sha_scalar([master_seed; 32])),
+        )
+        .unwrap(),
         cert,
     )
-}
-
-fn master_scalar() -> [u8; 32] {
-    sha_scalar([7; 32])
 }
 
 fn sha_scalar(seed: [u8; 32]) -> [u8; 32] {
@@ -362,6 +367,34 @@ async fn a_paired_device_signs_as_a_canonical_key_that_is_not_its_master() {
         .unwrap();
     assert_eq!(got[0].content.as_ref().unwrap().content, "from the device");
     assert_eq!(got[0].sender, canonical);
+
+    // The master is pinned on first contact: a later chain to another master
+    // is not that sender, even though its cert verifies.
+    let (other, _) = paired_device_of(9, 10);
+    hub.canonical
+        .lock()
+        .unwrap()
+        .insert(other.public_key_hex(), canonical.clone());
+    let impostor = Client::connect(&url, other, fast()).await.unwrap();
+    impostor
+        .publish_dh_key_as(&Identity::from_seed([3; 32]))
+        .await
+        .unwrap();
+    impostor
+        .dms()
+        .send_text("conv1", "from another master")
+        .await
+        .unwrap();
+    let got = bob
+        .dms()
+        .messages("conv1", &Default::default())
+        .await
+        .unwrap();
+    assert!(got[0].content.is_ok(), "{:?}", got[0].content);
+    assert!(matches!(
+        got[1].content,
+        Err(Error::Dm(DmError::NotSignedBySender))
+    ));
 }
 
 #[tokio::test]
