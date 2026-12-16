@@ -79,6 +79,12 @@ pub enum DmError {
     Malformed(String),
     #[error("decryption failed")]
     DecryptionFailed,
+    #[error("the conversation does not name exactly one other member")]
+    NoPeer,
+    #[error("the conversation's other member changed since it was first seen")]
+    PeerChanged,
+    #[error("the signing key is not the canonical key and the identity has no subkey cert for it")]
+    NotCanonicalSigner,
     #[error("no ratchet session for this conversation")]
     NoSession,
     #[error("more than 1000 skipped messages")]

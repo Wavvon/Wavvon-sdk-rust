@@ -199,6 +199,16 @@ fn signed_dm_envelopes() {
             s(&i["dh_pubkey"]),
         ),
     );
+    let i = vectors.vector("federated_plaintext_dm")["inputs"].clone();
+    check_signed(
+        &vectors,
+        "federated_plaintext_dm",
+        federated_plaintext_dm_signing_bytes(
+            s(&i["conversation_id"]),
+            s(&i["kind"]),
+            s(&i["content"]),
+        ),
+    );
     let i = vectors.vector("federated_plaintext_dm_v2")["inputs"].clone();
     let members: Vec<String> = i["members"]
         .as_array()

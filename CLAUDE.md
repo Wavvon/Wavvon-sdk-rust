@@ -28,7 +28,7 @@ same. Run `rustup update stable` first; toolchain skew breaks clippy.
 - `src/farm.rs`, `src/pow.rs`, `src/rotation.rs`: farm auth origin, the security-level solver, hub key rotation endorsements. `Identity::device` presents a handed-over `SubkeyCert` with an optional DH scalar override; `ConnectOptions::session` adopts a stored session and `on_session` reports each new one. `tests/device_session_flow.rs` covers them.
 - `src/directory.rs`: signed invite-directory listings (`publish_listing`); the document matches the Wavvon clients' builder byte for byte.
 - `src/dm.rs`, `src/dh.rs`, `src/store.rs`: E2E DMs (ratchet, sender keys), the DH key (publish, verify, pin) and the
-  state store trait. `tests/conformance_dm_voice.rs` asserts the DM and voice vectors.
+  state store trait; `src/dm_import.rs` imports the desktop client's `dr_sessions.json`/`dh_pins.json`/own-plaintext files into a store (the session shape is the desktop's). `tests/conformance_dm_voice.rs` asserts the DM and voice vectors; `tests/dm_flow.rs` runs the DM layer against a fake hub.
 - `src/voice/` (features `voice`, `voice-pcm`): a program in a voice room; `examples/smoke_voice.rs` is its real-hub check.
 - `tests/conformance.rs`: byte equality against `wire-vectors.json` (Wavvon-server owns it). Never copy the file in.
 - `tests/session_flow.rs`: retry, re-auth and resume against an in-process fake hub.
