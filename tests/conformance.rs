@@ -200,3 +200,221 @@ fn webhook_delivery_outgoing() {
         "the hex form of the secret is not the secret as shown"
     );
 }
+
+fn seed32(v: &Value) -> [u8; 32] {
+    unhex(v).try_into().expect("32 bytes")
+}
+
+#[test]
+fn master_from_entropy() {
+    let Some(vectors) = load() else { return };
+    let v = vectors.vector("master_from_entropy");
+    let entropy = seed32(&v["inputs"]["entropy"]);
+    assert_eq!(
+        wavvon_sdk::master::master_public_key(&entropy).unwrap(),
+        s(&v["public_key"])
+    );
+    let master_seed = wavvon_sdk::master::master_seed_from_entropy(&entropy).unwrap();
+    assert_eq!(
+        wavvon_sdk::master::public_key_of(&master_seed),
+        s(&v["public_key"])
+    );
+}
+
+#[test]
+fn master_dh_pubkey() {
+    let Some(vectors) = load() else { return };
+    let v = vectors.vector("master_dh_pubkey");
+    let scalar = wavvon_sdk::master::dh_scalar_from_seed(&seed32(&v["inputs"]["seed"]));
+    assert_eq!(
+        wavvon_sdk::master::dh_public_key_of(&scalar),
+        s(&v["dh_pubkey"])
+    );
+}
+
+#[test]
+fn subkey_cert() {
+    use wavvon_sdk::identity_wire::{build_subkey_cert, verify_subkey_cert, SubkeyCertSpec};
+    let Some(vectors) = load() else { return };
+    let v = vectors.vector("subkey_cert");
+    let i = &v["inputs"];
+    let cert = build_subkey_cert(
+        &seed32(&i["signer_seed"]),
+        SubkeyCertSpec {
+            subkey_pubkey: s(&i["subkey_pubkey"]).into(),
+            device_label: s(&i["device_label"]).into(),
+            issued_at: i["issued_at"].as_u64().unwrap(),
+            not_after: i["not_after"].as_u64(),
+            fallback_hubs: vec![],
+        },
+    );
+    assert_eq!(cert.master_pubkey, s(&i["master_pubkey"]));
+    assert_eq!(hex::encode(cert.to_signing_bytes()), s(&v["signing_bytes"]));
+    assert_eq!(cert.signature, s(&v["signature"]));
+    assert!(verify_subkey_cert(&cert));
+    let mut other = cert;
+    other.device_label = "other".into();
+    assert!(!verify_subkey_cert(&other));
+}
+
+#[test]
+fn revocation() {
+    use wavvon_sdk::identity_wire::{build_revocation, verify_revocation};
+    let Some(vectors) = load() else { return };
+    let v = vectors.vector("revocation");
+    let i = &v["inputs"];
+    let entry = build_revocation(
+        &seed32(&i["signer_seed"]),
+        s(&i["subkey_pubkey"]),
+        i["revoked_at"].as_u64().unwrap(),
+    );
+    assert_eq!(entry.master_pubkey, s(&i["master_pubkey"]));
+    assert_eq!(
+        hex::encode(entry.to_signing_bytes()),
+        s(&v["signing_bytes"])
+    );
+    assert_eq!(entry.signature, s(&v["signature"]));
+    assert!(verify_revocation(&entry));
+    let mut late = entry;
+    late.revoked_at += 1;
+    assert!(!verify_revocation(&late));
+}
+
+#[test]
+fn pairing_offer() {
+    use wavvon_sdk::identity_wire::{build_pairing_offer, verify_pairing_offer};
+    let Some(vectors) = load() else { return };
+    let v = vectors.vector("pairing_offer");
+    let i = &v["inputs"];
+    let hubs = i["home_hubs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| s(h).to_string())
+        .collect();
+    let offer = build_pairing_offer(
+        &seed32(&i["signer_seed"]),
+        hubs,
+        s(&i["pairing_token"]),
+        i["issued_at"].as_u64().unwrap(),
+        i["expires_at"].as_u64().unwrap(),
+    );
+    assert_eq!(offer.master_pubkey, s(&i["master_pubkey"]));
+    assert_eq!(
+        hex::encode(offer.to_signing_bytes()),
+        s(&v["signing_bytes"])
+    );
+    assert_eq!(offer.signature, s(&v["signature"]));
+    assert!(verify_pairing_offer(&offer));
+    let mut forged = offer;
+    forged.home_hubs = vec!["https://evil.example".into()];
+    assert!(!verify_pairing_offer(&forged));
+}
+
+#[test]
+fn pairing_claim() {
+    use wavvon_sdk::identity_wire::{build_pairing_claim, verify_pairing_claim};
+    let Some(vectors) = load() else { return };
+    let v = vectors.vector("pairing_claim");
+    let i = &v["inputs"];
+    let claim = build_pairing_claim(
+        &seed32(&i["signer_seed"]),
+        s(&i["pairing_token"]),
+        s(&i["subkey_pubkey"]),
+        s(&i["device_label"]),
+    );
+    assert_eq!(
+        hex::encode(claim.to_signing_bytes()),
+        s(&v["signing_bytes"])
+    );
+    assert_eq!(claim.proof, s(&v["proof"]));
+    assert!(verify_pairing_claim(&claim));
+}
+
+#[test]
+fn ecies_wrap() {
+    use wavvon_sdk::ecies::{unwrap_blob_key, wrap_blob_key_with};
+    let Some(vectors) = load() else { return };
+    let v = vectors.vector("ecies_wrap");
+    let i = &v["inputs"];
+    let wrapped = wrap_blob_key_with(
+        &seed32(&i["blob_key"]),
+        s(&i["recipient_pubkey"]),
+        seed32(&i["eph_secret"]),
+        unhex(&i["nonce"]).try_into().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(wrapped, s(&v["wrapped"]));
+    let subkey_seed = seed32(&vectors.vector("subkey_pubkey")["inputs"]["seed"]);
+    assert_eq!(
+        unwrap_blob_key(&wrapped, &subkey_seed).unwrap(),
+        seed32(&i["blob_key"])
+    );
+    assert!(unwrap_blob_key(&wrapped, &[9; 32]).is_err());
+}
+
+#[test]
+fn recovery_request() {
+    use wavvon_sdk::identity_wire::sign_recovery_request;
+    let Some(vectors) = load() else { return };
+    let v = vectors.vector("recovery_request");
+    let i = &v["inputs"];
+    let bytes = wavvon_identity::recovery_request_signing_bytes(
+        s(&i["hub_pubkey"]),
+        s(&i["old_pubkey"]),
+        s(&i["new_pubkey"]),
+    );
+    assert_eq!(hex::encode(bytes), s(&v["signing_bytes"]));
+    assert_eq!(
+        sign_recovery_request(
+            &seed32(&i["signer_seed"]),
+            s(&i["hub_pubkey"]),
+            s(&i["old_pubkey"]),
+            s(&i["new_pubkey"]),
+        ),
+        s(&v["proof"])
+    );
+}
+
+#[test]
+fn recovery_attestation() {
+    use wavvon_sdk::identity_wire::sign_recovery_attestation;
+    let Some(vectors) = load() else { return };
+    let v = vectors.vector("recovery_attestation");
+    let i = &v["inputs"];
+    let bytes = wavvon_identity::recovery_attestation_signing_bytes(
+        s(&i["hub_pubkey"]),
+        s(&i["old_pubkey"]),
+        s(&i["new_pubkey"]),
+        s(&i["request_nonce"]),
+    );
+    assert_eq!(hex::encode(bytes), s(&v["signing_bytes"]));
+    assert_eq!(
+        sign_recovery_attestation(
+            &seed32(&i["signer_seed"]),
+            s(&i["hub_pubkey"]),
+            s(&i["old_pubkey"]),
+            s(&i["new_pubkey"]),
+            s(&i["request_nonce"]),
+        ),
+        s(&v["signature"])
+    );
+}
+
+#[test]
+fn prefs_blob_key_matches_the_typescript_sdk() {
+    use wavvon_sdk::master::{derive_prefs_blob_key, master_seed_from_entropy};
+    let master = master_seed_from_entropy(&[
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+        26, 27, 28, 29, 30, 31, 32,
+    ])
+    .unwrap();
+    assert_eq!(
+        hex::encode(master),
+        "5a5d527b13bccb7a21160cbe6d433b0c59e2793f27df43b74759da500b3b78c0"
+    );
+    assert_eq!(
+        hex::encode(derive_prefs_blob_key(&master)),
+        "1b9b7050c27e40bccaef1efec2981dfc4b676093619782655a5427c1d08eaedd"
+    );
+}

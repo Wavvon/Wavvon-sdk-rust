@@ -105,14 +105,7 @@ impl Identity {
         if let Some(scalar) = self.dh_scalar {
             return scalar;
         }
-        use sha2::{Digest, Sha512};
-        let hash = Sha512::digest(self.seed());
-        let mut scalar = [0u8; 32];
-        scalar.copy_from_slice(&hash[..32]);
-        scalar[0] &= 248;
-        scalar[31] &= 127;
-        scalar[31] |= 64;
-        scalar
+        crate::master::dh_scalar_from_seed(&self.seed())
     }
 
     /// The X25519 public key peers wrap voice keys and DMs to.

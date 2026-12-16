@@ -180,6 +180,21 @@ verify_dispatch(&client.hub_public_key(), &headers, raw_body_bytes, unix_now())?
 Pass the hub key *you* trust (`Client::hub_public_key`), not the one in the request: a signature checked against a key
 the sender names proves nothing. Verify the raw bytes before parsing. The 300 s window is enforced.
 
+## Devices, pairing, recovery, backup (tier 2)
+
+On top of `wavvon-identity`, mirroring the TypeScript SDK. Calls that carry no session take an explicit hub URL and a
+`HubCallOptions`; the one that needs a session (`devices::register_device_cert`, `ensure_self_device_cert`) takes the
+`Client`, and the hub accepts a cert only for the session's own key.
+
+- `master`: master seed and pubkey from entropy, DH scalar, prefs-blob key.
+- `identity_wire`: build and verify subkey certs, revocations, pairing offers and claims, recovery proofs.
+- `devices`: list and register certs, list, post and sign revocations.
+- `pairing`: both sides of a pairing. The new device ends in a `PairedDevice` whose `identity()` is
+  `Identity::device(seed, cert, Some(dh_scalar))`.
+- `recovery`: contacts (session), rotation requests and attestations (no session).
+- `backup`, `archive`, `phrase`, `ecies`: the `.wavvon-backup` and archive envelopes (Argon2id is heavy: call from
+  `spawn_blocking`), the 24-word phrase, the key wrap.
+
 ## Conformance
 
 `tests/conformance.rs` asserts the tier-1 vectors (`auth_challenge`, `webhook_delivery_hub`,
@@ -210,5 +225,5 @@ invocation.
 
 ## Not here
 
-Tier 2 (multi-device, home hubs) is a later layer. `/auth/*` always goes to the hub itself, not to a
+Tier 2 is in: devices, pairing, recovery and backup above; the home hub list and prefs blob are the next layer. `/auth/*` always goes to the hub itself, not to a
 farm in front of it.
