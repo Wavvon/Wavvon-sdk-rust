@@ -5,7 +5,7 @@
 //! explicit [`Dms::send_plaintext`].
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use rand::RngExt;
 use reqwest::Method;
@@ -18,7 +18,7 @@ use wavvon_identity::{
 };
 
 use crate::client::{encode, Client};
-use crate::dh::key32;
+use crate::dh::{self, key32};
 use crate::error::{DmError, Error, Result};
 use crate::store::{get_json, put_json, StateStore};
 
@@ -26,14 +26,31 @@ const MAX_SKIP: usize = 1000;
 const PLAIN_CACHE: usize = 2048;
 const SEEN_CAP: usize = 4096;
 
-/// State shared by every clone of a [`Client`]: one lock so a ratchet is
+/// State shared by every [`Dms`] over one store: one lock so a ratchet is
 /// never advanced by two tasks at once, a cache of what was already
 /// decrypted, and which messages `poll` has handed out.
 #[derive(Default)]
-pub(crate) struct Shared {
+struct Shared {
     lock: tokio::sync::Mutex<()>,
     plain: Mutex<Cache>,
     seen: Mutex<Seen>,
+}
+
+static SHARED: LazyLock<Mutex<HashMap<usize, Weak<Shared>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+// Keyed by the store's address: a `Dms` holds its store, so the address is
+// not reused while the entry is alive.
+fn shared_for(store: &Arc<dyn StateStore>) -> Arc<Shared> {
+    let key = Arc::as_ptr(store).cast::<()>() as usize;
+    let mut map = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, w| w.strong_count() > 0);
+    if let Some(shared) = map.get(&key).and_then(Weak::upgrade) {
+        return shared;
+    }
+    let shared = Arc::new(Shared::default());
+    map.insert(key, Arc::downgrade(&shared));
+    shared
 }
 
 // A ratchet message key is used once, so reading a message a second time
@@ -75,6 +92,10 @@ pub struct Conversation {
     /// `"dm"`: direct messages are 1:1 only.
     pub conv_type: String,
     pub members: Vec<String>,
+    #[serde(default)]
+    pub created_at: Option<i64>,
+    #[serde(default)]
+    pub last_activity_at: Option<i64>,
 }
 
 /// One message of a conversation as read. `content` is per message: a program
@@ -89,12 +110,38 @@ pub struct DmMessage {
     pub created_at: i64,
     pub encrypted: bool,
     pub content: Result<DmPlaintext>,
+    pub delivery_failed: bool,
 }
 
 #[derive(Debug)]
 pub struct Sent {
     pub id: String,
     pub created_at: i64,
+    /// False when the message went out but our readable copy could not be
+    /// stored (always false for a plaintext send).
+    pub stashed: bool,
+}
+
+/// Where a person on another hub is reached, for [`Dms::create_conversation_via`].
+#[derive(Clone, Debug)]
+pub struct Via {
+    pub hub_url: String,
+    /// Their master key, when known.
+    pub master_pubkey: Option<String>,
+}
+
+/// What [`Client::dms`] leaves to the program; see [`Dms::new`].
+#[derive(Clone, Default)]
+pub struct DmsOptions {
+    /// Where ratchet sessions (`dr/<conv>`), pinned DH keys (`dh-pin/<pubkey>`),
+    /// each conversation's pinned peer (`peer/<conv>`) and the program's own
+    /// sent plaintext (`own/<message id>`) live. Default: the client's store.
+    pub store: Option<Arc<dyn StateStore>>,
+    /// The key conversations know this program by (a paired device's master).
+    /// Default: what the hub's session says.
+    pub canonical_pubkey: Option<String>,
+    /// Where peers' DH keys are looked up. Default: the DM hub's own client.
+    pub key_client: Option<Client>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -118,6 +165,10 @@ struct Row {
     #[serde(default)]
     attachments: Vec<Value>,
     #[serde(default)]
+    is_encrypted: bool,
+    #[serde(default)]
+    delivery_failed: bool,
+    #[serde(default)]
     encrypted_envelope: Option<Value>,
 }
 
@@ -126,7 +177,7 @@ struct Row {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Default, Serialize, Deserialize)]
-struct DrSession {
+pub(crate) struct DrSession {
     rk: String,
     cks: Option<String>,
     ckr: Option<String>,
@@ -271,13 +322,13 @@ impl DrSession {
 // ---------------------------------------------------------------------------
 
 /// Whether `sender` (the member the hub names) signed this envelope:
-/// directly, or through a device whose `SubkeyCert` `sender` issued. The hub
+/// directly, or through a device whose `SubkeyCert` carries a valid master signature and whose subkey signed the envelope. The hub
 /// checked too; a program does not rely on that.
 fn verify_envelope(conv: &str, env: &Value, sender: &str) -> std::result::Result<(), DmError> {
     let bad = DmError::NotSignedBySender;
     let text = |k: &str| env[k].as_str().unwrap_or_default();
     let int = |k: &str| env[k].as_u64().and_then(|v| u32::try_from(v).ok());
-    if text("sender_pubkey") != sender {
+    if text("sender_pubkey") != sender || text("conv_id") != conv {
         return Err(bad);
     }
     let signed = if env["v"].as_u64() == Some(2) {
@@ -305,7 +356,10 @@ fn verify_envelope(conv: &str, env: &Value, sender: &str) -> std::result::Result
         Some(cert) => {
             let cert: SubkeyCert =
                 serde_json::from_value(cert.clone()).map_err(|_| DmError::NotSignedBySender)?;
-            if cert.master_pubkey != sender || cert.verify().is_err() {
+            // Not bound to `sender`: for an account that began on another
+            // device the canonical key and the master differ. The hub binds
+            // the cert master to the posting session (`bind_cert_master`).
+            if cert.verify().is_err() {
                 return Err(DmError::NotSignedBySender);
             }
             cert.subkey_pubkey
@@ -357,27 +411,48 @@ fn unix_now() -> u64 {
 // ---------------------------------------------------------------------------
 
 impl Client {
-    /// E2E DMs. Publish the DH key first ([`Client::publish_dh_key`]).
+    /// E2E DMs on this hub with the defaults: the client's store, the session's
+    /// canonical key, peers' keys looked up on this hub. Publish the DH key
+    /// first ([`Client::publish_dh_key`]).
     pub fn dms(&self) -> Dms {
-        Dms {
-            client: self.clone(),
-        }
+        Dms::new(self, DmsOptions::default())
     }
 }
 
-/// A program's DMs. Cheap to clone; clones share the session and the state.
+/// A program's DMs. Cheap to clone; clones share the state, and so does every
+/// other `Dms` over the same store.
 #[derive(Clone)]
 pub struct Dms {
     client: Client,
+    key_client: Client,
+    store: Arc<dyn StateStore>,
+    canonical: Option<String>,
+    shared: Arc<Shared>,
 }
 
 impl Dms {
+    /// `client` is the hub the DMs live on: the program's home hub, not
+    /// whichever hub it is looking at.
+    pub fn new(client: &Client, opts: DmsOptions) -> Dms {
+        let store = opts.store.unwrap_or_else(|| client.store_arc());
+        Dms {
+            shared: shared_for(&store),
+            key_client: opts.key_client.unwrap_or_else(|| client.clone()),
+            canonical: opts.canonical_pubkey,
+            client: client.clone(),
+            store,
+        }
+    }
+
     fn me(&self) -> String {
-        self.client.public_key()
+        self.canonical
+            .clone()
+            .or_else(|| self.client.canonical_pubkey())
+            .unwrap_or_else(|| self.client.public_key())
     }
 
     fn store(&self) -> &dyn StateStore {
-        self.client.store()
+        self.store.as_ref()
     }
 
     pub async fn conversation(&self, id: &str) -> Result<Conversation> {
@@ -423,40 +498,115 @@ impl Dms {
     /// A direct conversation with `member`; the hub adds the caller. One
     /// with a member you already talk to is returned, not duplicated.
     pub async fn create_conversation(&self, member: &str) -> Result<Conversation> {
+        self.create(member, None).await
+    }
+
+    /// [`Dms::create_conversation`] for a person on another hub: where to
+    /// reach them and, when known, their master key.
+    pub async fn create_conversation_via(&self, member: &str, via: &Via) -> Result<Conversation> {
+        self.create(member, Some(via)).await
+    }
+
+    async fn create(&self, member: &str, via: Option<&Via>) -> Result<Conversation> {
+        let mut body = json!({ "members": [member] });
+        if let Some(via) = via {
+            body["member_hubs"] = json!({ member: via.hub_url });
+            if let Some(master) = &via.master_pubkey {
+                body["member_masters"] = json!({ member: master });
+            }
+        }
         self.client
-            .json(
-                Method::POST,
-                "/conversations",
-                &[],
-                Some(&json!({ "members": [member] })),
-                true,
-            )
+            .json(Method::POST, "/conversations", &[], Some(&body), true)
             .await
     }
+
+    // ---- peer keys ----
+
+    /// The other member of a direct conversation, held to the one first seen.
+    fn peer_of(&self, c: &Conversation, me: &str) -> std::result::Result<String, Error> {
+        let mut others: Vec<&String> = c.members.iter().filter(|m| m.as_str() != me).collect();
+        others.dedup();
+        let [peer] = others.as_slice() else {
+            return Err(DmError::NoPeer.into());
+        };
+        let key = format!("peer/{}", c.id);
+        match self.store().get(&key)? {
+            Some(pinned) if pinned != peer.as_bytes() => Err(DmError::PeerChanged.into()),
+            Some(_) => Ok((*peer).clone()),
+            None => {
+                self.store().put(&key, peer.as_bytes())?;
+                Ok((*peer).clone())
+            }
+        }
+    }
+
+    /// The peer of `c` when their DH key changed since it was pinned, for a
+    /// warning on opening a conversation; `None` otherwise. A failed lookup is
+    /// not a change: sending checks again and refuses then.
+    pub async fn peer_key_changed(&self, c: &Conversation) -> Option<String> {
+        let me = self.me();
+        let peer = c.members.iter().find(|m| **m != me)?;
+        match dh::peer_dh_key(&self.key_client, self.store(), peer).await {
+            Err(Error::DhKeyChanged { .. }) => Some(peer.clone()),
+            _ => None,
+        }
+    }
+
+    /// The user checked with `pubkey` and accepts the key the hub now holds.
+    pub async fn accept_dh_key(&self, pubkey: &str) -> Result<()> {
+        dh::accept_dh_key(&self.key_client, self.store(), pubkey).await
+    }
+
+    // ---- send ----
 
     pub async fn send_text(&self, conv: &str, text: &str) -> Result<Sent> {
         self.send(conv, &DmPlaintext::text(text)).await
     }
 
     /// Encrypts with the double ratchet and sends. Fails with
-    /// `RecipientHasNoKey` or `DhKeyChanged` rather than ever sending in the
-    /// clear.
+    /// `RecipientHasNoKey`, `DhKeyChanged` or a hub error (a transient lookup
+    /// failure included) rather than ever sending in the clear.
     pub async fn send(&self, conv: &str, message: &DmPlaintext) -> Result<Sent> {
-        let _guard = self.client.dm_shared().lock.lock().await;
+        let me = self.me();
         let c = self.conversation(conv).await?;
         if !is_direct(&c) {
             return Err(DmError::Malformed("not a direct conversation".into()).into());
         }
         let plaintext = serde_json::to_vec(message).map_err(|e| Error::Request(e.to_string()))?;
-        let body = self.seal_dr(&c, &plaintext).await?;
-        self.post_message(conv, &body).await
+        let body = {
+            let _guard = self.shared.lock.lock().await;
+            self.seal_dr(&c, &me, &plaintext).await?
+        };
+        let mut sent = self.post_message(conv, &body).await?;
+        // A ratchet cannot read its own output: keep what we sent.
+        sent.stashed = put_json(self.store(), &format!("own/{}", sent.id), message).is_ok();
+        Ok(sent)
     }
 
     /// The explicit, signed plaintext DM. Whether to ever call it is the
-    /// program's decision; `send` never does.
+    /// program's decision; `send` never does. A device signing with a key
+    /// other than the canonical one sends its cert where the hub takes it
+    /// (`dms.plaintext.signercert`), and otherwise sends unsigned (a recipient
+    /// on another hub refuses that).
     pub async fn send_plaintext(&self, conv: &str, content: &str) -> Result<Sent> {
+        self.send_plaintext_with(conv, content, &[]).await
+    }
+
+    /// [`Dms::send_plaintext`] with attachment descriptors.
+    pub async fn send_plaintext_with(
+        &self,
+        conv: &str,
+        content: &str,
+        attachments: &[Value],
+    ) -> Result<Sent> {
+        let me = self.me();
         let c = self.conversation(conv).await?;
-        let v2 = self.client.capabilities().has("dms.plaintext.v2");
+        let caps = self.client.capabilities();
+        let v2 = caps.has("dms.plaintext.v2");
+        let id = self.client.identity();
+        let as_self = id.public_key_hex() == me;
+        let cert = id.subkey_cert();
+        let cert_ok = !as_self && cert.is_some() && caps.has("dms.plaintext.signercert");
         let message_id = {
             let mut b = [0u8; 16];
             rand::rng().fill(&mut b);
@@ -475,14 +625,17 @@ impl Dms {
         } else {
             federated_plaintext_dm_signing_bytes(conv, &c.conv_type, content)
         };
-        let mut body = json!({
-            "content": content,
-            "attachments": [],
-            "plaintext_signature": self.client.identity().sign_hex(&signing),
-        });
-        if v2 {
-            body["message_id"] = json!(message_id);
-            body["created_at"] = json!(created_at);
+        let mut body = json!({ "content": content, "attachments": attachments });
+        if as_self || cert_ok {
+            body["plaintext_signature"] = json!(id.sign_hex(&signing));
+            if v2 {
+                body["message_id"] = json!(message_id);
+                body["created_at"] = json!(created_at);
+            }
+        }
+        if let (true, Some(cert)) = (cert_ok, cert) {
+            body["plaintext_signer_cert"] =
+                serde_json::to_value(cert).map_err(|e| Error::Request(e.to_string()))?;
         }
         self.post_message(conv, &body).await
     }
@@ -501,29 +654,27 @@ impl Dms {
         Ok(Sent {
             id: v["id"].as_str().unwrap_or_default().to_string(),
             created_at: v["created_at"].as_i64().unwrap_or_default(),
+            stashed: false,
         })
     }
 
     // ---- 1:1 send ----
 
-    async fn seal_dr(&self, c: &Conversation, plaintext: &[u8]) -> Result<Value> {
-        let me = self.me();
-        let peer = c
-            .members
-            .iter()
-            .find(|m| **m != me)
-            .ok_or_else(|| DmError::Malformed("conversation has no other member".into()))?;
+    async fn seal_dr(&self, c: &Conversation, me: &str, plaintext: &[u8]) -> Result<Value> {
+        let peer = self.peer_of(c, me)?;
+        let id = self.client.identity();
+        let as_self = id.public_key_hex() == me;
+        let cert = id.subkey_cert();
+        // Checked before the ratchet moves: a refusal must not burn a key.
+        if !as_self && cert.is_none() {
+            return Err(DmError::NotCanonicalSigner.into());
+        }
         let key = format!("dr/{}", c.id);
         let mut session = match get_json::<DrSession>(self.store(), &key)? {
             Some(s) => s,
             None => {
-                let their = self.client.peer_dh_key(peer).await?;
-                DrSession::initiator(
-                    &self.client.identity().dh_secret(),
-                    &their,
-                    &c.id,
-                    random32(),
-                )
+                let their = dh::peer_dh_key(&self.key_client, self.store(), &peer).await?;
+                DrSession::initiator(&id.dh_secret(), &their, &c.id, random32())
             }
         };
         let dh_pub = session.dhs_pub.clone();
@@ -532,10 +683,10 @@ impl Dms {
         // send leaves a gap the receiver skips over.
         put_json(self.store(), &key, &session)?;
         let ct_hex = hex::encode(ct);
-        let signature = self.client.identity().sign_hex(&dr_envelope_signing_bytes(
+        let signature = id.sign_hex(&dr_envelope_signing_bytes(
             &c.id, index, prev, &ct_hex, &dh_pub,
         ));
-        Ok(json!({ "encrypted_envelope": {
+        let mut envelope = json!({
             "sender_pubkey": me,
             "conv_id": c.id,
             "ciphertext_hex": ct_hex,
@@ -545,7 +696,12 @@ impl Dms {
             "v": 2,
             "message_index": index,
             "prev_count": prev,
-        }}))
+        });
+        if let (false, Some(cert)) = (as_self, cert) {
+            envelope["signer_cert"] =
+                serde_json::to_value(cert).map_err(|e| Error::Request(e.to_string()))?;
+        }
+        Ok(json!({ "encrypted_envelope": envelope }))
     }
 
     // ---- receive ----
@@ -562,9 +718,10 @@ impl Dms {
             query.push(("cursor", c.clone()));
         }
         let rows = self.rows(conv, &query).await?;
+        let me = self.me();
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
-            out.push(self.read_row(conv, row).await?);
+            out.push(self.read_row(conv, row, &me).await?);
         }
         Ok(out)
     }
@@ -574,13 +731,14 @@ impl Dms {
     /// only wants what arrives from now on calls [`Dms::skip_existing`] first.
     /// The hub's `dm` event says a message arrived; this fetches it.
     pub async fn poll(&self, conv: &str) -> Result<Vec<DmMessage>> {
+        let me = self.me();
         let mut out = Vec::new();
         for row in self.rows(conv, &[("limit", "100".to_string())]).await? {
             if self.is_seen(&row.id) {
                 continue;
             }
             let id = row.id.clone();
-            out.push(self.read_row(conv, row).await?);
+            out.push(self.read_row(conv, row, &me).await?);
             self.mark_seen(&id);
         }
         Ok(out)
@@ -614,22 +772,12 @@ impl Dms {
     }
 
     fn is_seen(&self, id: &str) -> bool {
-        let seen = self
-            .client
-            .dm_shared()
-            .seen
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let seen = self.shared.seen.lock().unwrap_or_else(|e| e.into_inner());
         seen.set.contains(id)
     }
 
     fn mark_seen(&self, id: &str) {
-        let mut seen = self
-            .client
-            .dm_shared()
-            .seen
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut seen = self.shared.seen.lock().unwrap_or_else(|e| e.into_inner());
         if seen.set.insert(id.to_string()) {
             seen.order.push_back(id.to_string());
             if seen.order.len() > SEEN_CAP {
@@ -640,9 +788,9 @@ impl Dms {
         }
     }
 
-    async fn read_row(&self, conv: &str, row: Row) -> Result<DmMessage> {
-        let encrypted = row.encrypted_envelope.is_some();
-        let content = match self.open_row(conv, &row).await {
+    async fn read_row(&self, conv: &str, row: Row, me: &str) -> Result<DmMessage> {
+        let encrypted = row.is_encrypted || row.encrypted_envelope.is_some();
+        let content = match self.open_row(conv, &row, me, encrypted).await {
             Err(e) if !per_message(&e) => return Err(e),
             other => other,
         };
@@ -654,12 +802,25 @@ impl Dms {
             created_at: row.created_at,
             encrypted,
             content,
+            delivery_failed: row.delivery_failed,
         })
     }
 
-    async fn open_row(&self, conv: &str, row: &Row) -> Result<DmPlaintext> {
-        let shared = self.client.dm_shared();
-        if let Some(hit) = shared
+    async fn open_row(
+        &self,
+        conv: &str,
+        row: &Row,
+        me: &str,
+        encrypted: bool,
+    ) -> Result<DmPlaintext> {
+        if !encrypted {
+            return Ok(DmPlaintext {
+                content: row.content.clone().unwrap_or_default(),
+                attachments: row.attachments.clone(),
+            });
+        }
+        if let Some(hit) = self
+            .shared
             .plain
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -668,25 +829,24 @@ impl Dms {
         {
             return Ok(hit.clone());
         }
-        let _guard = shared.lock.lock().await;
-        let plain = if let Some(env) = &row.encrypted_envelope {
-            verify_envelope(conv, env, &row.sender)?;
-            if row.sender == self.me() {
-                return Err(DmError::OwnMessage.into());
-            }
+        if row.sender == me {
+            return get_json::<DmPlaintext>(self.store(), &format!("own/{}", row.id))?
+                .ok_or_else(|| DmError::OwnMessage.into());
+        }
+        let env = row.encrypted_envelope.as_ref().ok_or_else(|| {
+            DmError::Malformed("the hub sent an encrypted message without its envelope".into())
+        })?;
+        verify_envelope(conv, env, &row.sender)?;
+        let plain = {
+            let _guard = self.shared.lock.lock().await;
             let bytes = if env["v"].as_u64() == Some(2) {
                 self.open_dr(conv, env, &row.sender).await?
             } else {
                 self.open_v1(conv, env)?
             };
             parse_plaintext(&bytes)?
-        } else {
-            DmPlaintext {
-                content: row.content.clone().unwrap_or_default(),
-                attachments: row.attachments.clone(),
-            }
         };
-        let mut cache = shared.plain.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = self.shared.plain.lock().unwrap_or_else(|e| e.into_inner());
         if cache.map.insert(row.id.clone(), plain.clone()).is_none() {
             cache.order.push_back(row.id.clone());
             if cache.order.len() > PLAIN_CACHE {
@@ -718,7 +878,7 @@ impl Dms {
             None => {
                 // First inbound message of a conversation this side never
                 // sent in: responder-init from the sender's published key.
-                let their = self.client.peer_dh_key(sender).await?;
+                let their = dh::peer_dh_key(&self.key_client, self.store(), sender).await?;
                 DrSession::responder(
                     &self.client.identity().dh_secret(),
                     &their,
@@ -818,7 +978,7 @@ mod tests {
         let ct = "aa";
         let sig = key.sign(&dr_envelope_signing_bytes("c", 1, 0, ct, "bb"));
         let env = json!({
-            "sender_pubkey": sender, "v": 2, "message_index": 1, "prev_count": 0,
+            "sender_pubkey": sender, "conv_id": "c", "v": 2, "message_index": 1, "prev_count": 0,
             "ciphertext_hex": ct, "dh_pubkey_hex": "bb",
             "signature_hex": hex::encode(sig.to_bytes()),
         });

@@ -198,7 +198,6 @@ struct Inner {
     reauth: Mutex<()>,
     state: watch::Sender<ConnectionState>,
     pub(crate) store: Arc<dyn StateStore>,
-    pub(crate) dm: crate::dm::Shared,
 }
 
 /// A session with one hub. Cheap to clone; clones share the session.
@@ -259,7 +258,6 @@ impl Client {
                 store: opts
                     .store
                     .unwrap_or_else(|| Arc::new(MemoryStore::default())),
-                dm: crate::dm::Shared::default(),
             }),
         };
         client.refresh_info().await?;
@@ -277,8 +275,8 @@ impl Client {
         self.inner.store.as_ref()
     }
 
-    pub(crate) fn dm_shared(&self) -> &crate::dm::Shared {
-        &self.inner.dm
+    pub(crate) fn store_arc(&self) -> Arc<dyn StateStore> {
+        self.inner.store.clone()
     }
 
     pub fn public_key(&self) -> String {
