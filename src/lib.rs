@@ -47,7 +47,7 @@ pub use auth::Identity;
 pub use caps::Capabilities;
 pub use client::{
     CertificationContext, CertificationProvider, Client, ConnectOptions, ConnectionState,
-    EventSender, EventStream, EventsOptions, RotationHook, SessionHook, SocketState,
+    EventSender, EventStream, EventsOptions, HubResponse, RotationHook, SessionHook, SocketState,
 };
 pub use connection_stats::RttStats;
 pub use dh::DhSigner;

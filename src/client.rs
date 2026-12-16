@@ -600,6 +600,72 @@ impl Client {
         })
     }
 
+    /// A call to any hub route, including those the generated client does not
+    /// cover, under the SDK's session and retry rules: the bearer is attached, a
+    /// 401 re-authenticates once, reads are repeated on 408/429/5xx and a POST or
+    /// PATCH only on 429 (see [`crate::retry::may_repeat`]). A 429 or 5xx that
+    /// outlasts the policy is `Error::Transient`; every other status, 4xx
+    /// included, comes back as the answer for the caller to read.
+    pub async fn request(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Option<&Value>,
+    ) -> Result<HubResponse> {
+        let resp = self.execute(method, path, query, body, true).await?;
+        HubResponse::read(resp).await
+    }
+
+    /// [`Client::request`] with a body sent as is, for uploads and multipart
+    /// forms (`content_type` carries the boundary). A body that cannot be cloned
+    /// cannot be sent twice, so this makes exactly one attempt and applies no
+    /// per-attempt timeout: a 429 or 5xx is `Error::Transient` with
+    /// `attempts: 1`, and a 401 re-authenticates so the next call works, then
+    /// comes back as the answer for the caller to resend.
+    pub async fn request_raw(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, String)],
+        content_type: &str,
+        body: impl Into<reqwest::Body>,
+    ) -> Result<HubResponse> {
+        let used = self.token();
+        let mut req = self
+            .inner
+            .http
+            .request(method, format!("{}{path}", self.inner.base))
+            .query(query)
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .timeout(UNBOUNDED);
+        if let Some(t) = &used {
+            req = req.bearer_auth(t);
+        }
+        let resp = match req.body(body).send().await {
+            Err(e) if e.is_builder() => return Err(Error::Request(e.to_string())),
+            Err(e) => {
+                return Err(Error::Transient {
+                    attempts: 1,
+                    last: e.to_string(),
+                })
+            }
+            Ok(r) => r,
+        };
+        let status = resp.status().as_u16();
+        match classify(status) {
+            Verdict::Answer => {}
+            Verdict::Reauth => self.reauth(used).await?,
+            Verdict::Retry => {
+                return Err(Error::Transient {
+                    attempts: 1,
+                    last: format!("HTTP {status}"),
+                })
+            }
+        }
+        HubResponse::read(resp).await
+    }
+
     pub(crate) async fn json<T: DeserializeOwned>(
         &self,
         method: Method,
@@ -1213,4 +1279,49 @@ pub(crate) async fn ok_or_status(resp: reqwest::Response) -> Result<reqwest::Res
         status,
         body: resp.text().await.unwrap_or_default(),
     })
+}
+
+/// Longer than any upload; reqwest has no "no timeout" per request, only the
+/// client default to override.
+const UNBOUNDED: Duration = Duration::from_secs(60 * 60 * 24);
+
+/// A hub answer: the status and the whole body.
+#[derive(Clone, Debug)]
+pub struct HubResponse {
+    pub status: u16,
+    pub body: Vec<u8>,
+}
+
+impl HubResponse {
+    async fn read(resp: reqwest::Response) -> Result<Self> {
+        let status = resp.status().as_u16();
+        let body = resp
+            .bytes()
+            .await
+            .map_err(|e| Error::Transient {
+                attempts: 1,
+                last: e.to_string(),
+            })?
+            .to_vec();
+        Ok(Self { status, body })
+    }
+
+    pub fn is_success(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+
+    /// Decodes the body; a non-2xx status is `Error::Status` instead.
+    pub fn json<T: DeserializeOwned>(&self) -> Result<T> {
+        if !self.is_success() {
+            return Err(Error::Status {
+                status: self.status,
+                body: self.text(),
+            });
+        }
+        serde_json::from_slice(&self.body).map_err(|e| Error::Decode(e.to_string()))
+    }
 }

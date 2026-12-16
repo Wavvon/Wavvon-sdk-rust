@@ -5,6 +5,8 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use reqwest::Method;
+use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use wavvon_sdk::retry::RetryPolicy;
@@ -20,6 +22,7 @@ enum Reply {
 struct Script {
     replies: VecDeque<Reply>,
     messages_seen: u32,
+    verifies: u32,
 }
 
 async fn respond(sock: &mut tokio::net::TcpStream, status: u16, body: &str) {
@@ -79,6 +82,7 @@ async fn serve(script: Arc<Mutex<Script>>) -> String {
                     )
                     .await;
                 } else if line.starts_with("POST /auth/verify ") {
+                    script.lock().unwrap().verifies += 1;
                     respond(&mut sock, 200, r#"{"token":"tok"}"#).await;
                 } else {
                     let reply = {
@@ -109,6 +113,7 @@ async fn setup(replies: &[Reply]) -> (Client, Arc<Mutex<Script>>) {
     let script = Arc::new(Mutex::new(Script {
         replies: replies.iter().copied().collect(),
         messages_seen: 0,
+        verifies: 0,
     }));
     let url = serve(script.clone()).await;
     let opts = ConnectOptions {
@@ -198,4 +203,115 @@ async fn a_generated_write_whose_connection_drops_is_not_repeated() {
         "{err:?}"
     );
     assert_eq!(seen(&script), 1);
+}
+
+#[tokio::test]
+async fn request_post_answered_502_is_sent_once() {
+    let (client, script) = setup(&[Reply::Status(502); 4]).await;
+    let err = client
+        .request(Method::POST, "/x", &[], Some(&json!({"a": 1})))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Transient { attempts: 1, .. }),
+        "{err:?}"
+    );
+    assert_eq!(seen(&script), 1);
+}
+
+#[tokio::test]
+async fn request_post_answered_429_is_sent_again() {
+    let (client, script) = setup(&[Reply::Status(429)]).await;
+    let resp = client
+        .request(Method::POST, "/x", &[], Some(&json!({"a": 1})))
+        .await
+        .unwrap();
+    assert_eq!(resp.status, 200);
+    assert_eq!(seen(&script), 2);
+}
+
+#[tokio::test]
+async fn request_get_answered_502_is_repeated() {
+    let (client, script) = setup(&[Reply::Status(502)]).await;
+    let resp = client
+        .request(Method::GET, "/x", &[("q", "1".into())], None)
+        .await
+        .unwrap();
+    assert!(resp.is_success());
+    assert_eq!(seen(&script), 2);
+}
+
+#[tokio::test]
+async fn request_answers_a_4xx_as_a_response() {
+    let (client, script) = setup(&[Reply::Status(404)]).await;
+    let resp = client.request(Method::GET, "/x", &[], None).await.unwrap();
+    assert_eq!(resp.status, 404);
+    assert!(matches!(
+        resp.json::<Value>(),
+        Err(Error::Status { status: 404, .. })
+    ));
+    assert_eq!(seen(&script), 1);
+}
+
+#[tokio::test]
+async fn request_401_logs_in_again_then_succeeds() {
+    let (client, script) = setup(&[Reply::Status(401)]).await;
+    let before = script.lock().unwrap().verifies;
+    let resp = client
+        .request(Method::POST, "/x", &[], Some(&json!({})))
+        .await
+        .unwrap();
+    assert_eq!(resp.status, 200);
+    assert_eq!(seen(&script), 2);
+    assert_eq!(script.lock().unwrap().verifies, before + 1);
+}
+
+#[tokio::test]
+async fn request_raw_is_sent_once_on_502() {
+    let (client, script) = setup(&[Reply::Status(502); 4]).await;
+    let err = client
+        .request_raw(
+            Method::GET,
+            "/x",
+            &[],
+            "multipart/form-data; boundary=b",
+            "--b--",
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Transient { attempts: 1, .. }),
+        "{err:?}"
+    );
+    assert_eq!(seen(&script), 1);
+}
+
+#[tokio::test]
+async fn request_raw_401_logs_in_again_and_returns_the_401() {
+    let (client, script) = setup(&[Reply::Status(401)]).await;
+    let before = script.lock().unwrap().verifies;
+    let resp = client
+        .request_raw(
+            Method::POST,
+            "/x",
+            &[],
+            "application/octet-stream",
+            vec![1u8, 2],
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status, 401);
+    assert_eq!(seen(&script), 1);
+    assert_eq!(script.lock().unwrap().verifies, before + 1);
+    let again = client
+        .request_raw(
+            Method::POST,
+            "/x",
+            &[],
+            "application/octet-stream",
+            vec![1u8, 2],
+        )
+        .await
+        .unwrap();
+    assert_eq!(again.status, 200);
 }
