@@ -1405,7 +1405,11 @@ where
     let typed = crate::session::RAW_ANSWER
         .scope(sink.clone(), call_generated(policy, api, session, f))
         .await;
-    let raw = sink.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let raw = sink
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .filter(|(status, _)| (200..300).contains(status));
     match (typed, raw) {
         (Ok(_) | Err(Error::Decode(_)), Some((_, body))) if body.is_empty() => Ok(Value::Null),
         (Ok(_) | Err(Error::Decode(_)), Some((_, body))) => {
@@ -1435,14 +1439,28 @@ where
     let sent = Arc::new(std::sync::Mutex::new(None));
     for attempt in 0..policy.max_attempts {
         let used = session.and_then(Client::token);
-        let outcome = SENT_METHOD.scope(sent.clone(), f(api.clone())).await;
+        let raw = crate::session::RAW_ANSWER
+            .try_with(Arc::clone)
+            .unwrap_or_default();
+        let outcome = crate::session::RAW_ANSWER
+            .scope(raw.clone(), SENT_METHOD.scope(sent.clone(), f(api.clone())))
+            .await;
         let method = sent.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let raw_body = |status: u16| {
+            raw.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .filter(|(s, _)| *s == status)
+                .map(|(_, body)| String::from_utf8_lossy(body).into_owned())
+        };
         let repeat =
             |status: Option<u16>| method.as_ref().is_none_or(|m| may_repeat(m, "", status));
         let (status, detail) = match outcome {
             Ok(v) => return Ok(v),
             Err(generated::Error::ErrorResponse(rv)) => {
-                (rv.status().as_u16(), format!("{:?}", rv.into_inner()))
+                let status = rv.status().as_u16();
+                let detail = raw_body(status).unwrap_or_else(|| format!("{:?}", rv.into_inner()));
+                (status, detail)
             }
             Err(generated::Error::UnexpectedResponse(resp)) => {
                 let status = resp.status();

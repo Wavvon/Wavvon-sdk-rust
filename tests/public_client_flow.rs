@@ -172,3 +172,33 @@ async fn call_json_keeps_the_typed_errors() {
         .unwrap();
     assert_eq!(info["a_field_from_a_newer_hub"], 1);
 }
+
+#[tokio::test]
+async fn a_refusal_the_spec_declares_keeps_the_hubs_words() {
+    let app = Router::new().route(
+        "/challenge/new",
+        get(|| async { (StatusCode::NOT_FOUND, "Challenges are disabled") }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = PublicClient::new(&url, &opts(1)).unwrap();
+    for json in [false, true] {
+        let err = if json {
+            client
+                .call_json(|api| async move { api.get_new_challenge().pubkey("ab").send().await })
+                .await
+                .unwrap_err()
+        } else {
+            client
+                .call(|api| async move { api.get_new_challenge().pubkey("ab").send().await })
+                .await
+                .map(|_| ())
+                .unwrap_err()
+        };
+        assert!(
+            matches!(&err, Error::Status { status: 404, body } if body == "Challenges are disabled"),
+            "{err:?}"
+        );
+    }
+}

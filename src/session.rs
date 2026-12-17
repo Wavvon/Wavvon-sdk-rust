@@ -61,8 +61,9 @@ pub struct AuthSession {
 }
 
 tokio::task_local! {
-    /// Set by `call_json` around one attempt: the 2xx answer's status and body,
-    /// as the hub sent them.
+    /// Set around each attempt of a generated call: the answer's status and
+    /// body as the hub sent them, for `call_json` and for the words of a
+    /// refusal the spec declares (which the generated code parses away).
     pub(crate) static RAW_ANSWER: std::sync::Arc<std::sync::Mutex<Option<(u16, Vec<u8>)>>>;
 }
 
@@ -83,10 +84,7 @@ impl progenitor_client::ClientHooks<Session> for crate::generated::Client {
         let version = resp.version();
         let headers = resp.headers().clone();
         let body = resp.bytes().await?;
-        if status.is_success() {
-            *sink.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some((status.as_u16(), body.to_vec()));
-        }
+        *sink.lock().unwrap_or_else(|e| e.into_inner()) = Some((status.as_u16(), body.to_vec()));
         let mut rebuilt = http::Response::new(body);
         *rebuilt.status_mut() = status;
         *rebuilt.version_mut() = version;
