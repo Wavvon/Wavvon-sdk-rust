@@ -17,6 +17,7 @@ mod dh;
 pub mod directory;
 pub mod dm;
 mod dm_import;
+pub mod double_option;
 pub mod ecies;
 pub mod error;
 pub mod events;

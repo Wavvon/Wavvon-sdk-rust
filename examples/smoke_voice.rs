@@ -104,7 +104,7 @@ async fn join(hub: &str, owner: &Client) -> Result<Client, Box<dyn std::error::E
             let pubkey = pubkey.clone();
             async move {
                 api.create_invite()
-                    .body_map(|b| b.bound_pubkey(pubkey))
+                    .body_map(|b| b.bound_pubkey(Some(pubkey)))
                     .send()
                     .await
             }

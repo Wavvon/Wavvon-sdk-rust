@@ -284,8 +284,12 @@ pub mod types {
     ///An alliance role as replicated between member hubs.
     #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
     pub struct AllianceRoleEntry {
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub colour: ::std::option::Option<::std::string::String>,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub colour: ::std::option::Option<::std::option::Option<::std::string::String>>,
         ///A removal, kept so it propagates
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub deleted: ::std::option::Option<bool>,
@@ -365,8 +369,14 @@ pub mod types {
         pub alliance_id: ::std::string::String,
         pub channel_id: ::std::string::String,
         ///Roster display only. Hub-vouched, not proven.
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub display_name: ::std::option::Option<::std::string::String>,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub display_name: ::std::option::Option<
+            ::std::option::Option<::std::string::String>,
+        >,
         pub expires_at: i64,
         pub issued_at: i64,
         pub origin_hub_pubkey: ::std::string::String,
@@ -2196,8 +2206,12 @@ membership of the origin hub, never for identity.
     ///`CreateAlliancePushInviteBody`
     #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
     pub struct CreateAlliancePushInviteBody {
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub message: ::std::option::Option<::std::string::String>,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub message: ::std::option::Option<::std::option::Option<::std::string::String>>,
         pub own_hub_url: ::std::string::String,
         pub target_hub_url: ::std::string::String,
     }
@@ -2328,8 +2342,12 @@ membership of the origin hub, never for identity.
     #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
     pub struct CreateChannelBanBody {
         pub pubkey: ::std::string::String,
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub reason: ::std::option::Option<::std::string::String>,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub reason: ::std::option::Option<::std::option::Option<::std::string::String>>,
     }
     impl CreateChannelBanBody {
         pub fn builder() -> builder::CreateChannelBanBody {
@@ -2346,8 +2364,12 @@ membership of the origin hub, never for identity.
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub channel_type: ::std::option::Option<::std::string::String>,
         ///Shown on arrival. Absent or null on a channel inherits its category's; a category takes true when absent.
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub default_shown: ::std::option::Option<bool>,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub default_shown: ::std::option::Option<::std::option::Option<bool>>,
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub description: ::std::option::Option<::std::string::String>,
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
@@ -2355,8 +2377,14 @@ membership of the origin hub, never for identity.
         pub name: ::std::string::String,
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub nsfw: ::std::option::Option<bool>,
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub parent_id: ::std::option::Option<::std::string::String>,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub parent_id: ::std::option::Option<
+            ::std::option::Option<::std::string::String>,
+        >,
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub spawner_name_template: ::std::option::Option<::std::string::String>,
     }
@@ -2399,8 +2427,12 @@ membership of the origin hub, never for identity.
     ///`CreateChannelPollBody`
     #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
     pub struct CreateChannelPollBody {
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub ends_at: ::std::option::Option<i64>,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub ends_at: ::std::option::Option<::std::option::Option<i64>>,
         #[serde(default = "defaults::default_u64::<i64, 1>")]
         pub max_choices: i64,
         pub options: ::std::vec::Vec<PollOption>,
@@ -2468,8 +2500,12 @@ membership of the origin hub, never for identity.
     ///`CreateChannelTagBody`
     #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
     pub struct CreateChannelTagBody {
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub color: ::std::option::Option<::std::string::String>,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub color: ::std::option::Option<::std::option::Option<::std::string::String>>,
         ///1–50 characters
         pub label: ::std::string::String,
         #[serde(default)]
@@ -2547,18 +2583,38 @@ membership of the origin hub, never for identity.
     #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
     pub struct CreateEventBody {
         pub channel_id: ::std::string::String,
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub description: ::std::option::Option<::std::string::String>,
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub ends_at: ::std::option::Option<i64>,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub description: ::std::option::Option<
+            ::std::option::Option<::std::string::String>,
+        >,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub ends_at: ::std::option::Option<::std::option::Option<i64>>,
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub hub_wide: ::std::option::Option<bool>,
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub location: ::std::option::Option<::std::string::String>,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub location: ::std::option::Option<
+            ::std::option::Option<::std::string::String>,
+        >,
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub propagate_to_children: ::std::option::Option<bool>,
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub reminder_minutes: ::std::option::Option<i64>,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub reminder_minutes: ::std::option::Option<::std::option::Option<i64>>,
         #[serde(default, skip_serializing_if = "::std::vec::Vec::is_empty")]
         pub slots: ::std::vec::Vec<CreateSlotRequest>,
         ///Unix timestamp
@@ -2629,8 +2685,12 @@ membership of the origin hub, never for identity.
         pub from_hub_pubkey: ::std::string::String,
         pub from_hub_url: ::std::string::String,
         pub label: ::std::string::String,
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub note: ::std::option::Option<::std::string::String>,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub note: ::std::option::Option<::std::option::Option<::std::string::String>>,
         ///Canonical BadgePayload JSON string
         pub payload: ::std::string::String,
         ///Hex Ed25519 signature over payload bytes
@@ -2791,20 +2851,44 @@ membership of the origin hub, never for identity.
     #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug, Default)]
     pub struct CreateInviteBody {
         ///64 hex characters. The only identity this invite admits.
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub bound_pubkey: ::std::option::Option<::std::string::String>,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub bound_pubkey: ::std::option::Option<
+            ::std::option::Option<::std::string::String>,
+        >,
         ///A code the creator chooses instead of a random one (`invites.customcode`): 3–32 of a-z, 0-9, - and _, stored and matched case-insensitively. A taken code is a 409.
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub code: ::std::option::Option<::std::string::String>,
         ///Lifetime in seconds from now. Omitted means no expiry, except as noted under `grant_role_id`. Below 1, or large enough to overflow the expiry timestamp, is a 400.
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub expires_in_seconds: ::std::option::Option<::std::num::NonZeroU64>,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub expires_in_seconds: ::std::option::Option<
+            ::std::option::Option<::std::num::NonZeroU64>,
+        >,
         ///Role granted to the joining member besides the everyone role. Must exist, and the creator must be able to grant every permission it carries. A role that amounts to a takeover caps the invite to one use and a short expiry.
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub grant_role_id: ::std::option::Option<::std::string::String>,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub grant_role_id: ::std::option::Option<
+            ::std::option::Option<::std::string::String>,
+        >,
         ///Omitted means unlimited. Below 1 is a 400.
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub max_uses: ::std::option::Option<::std::num::NonZeroU64>,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub max_uses: ::std::option::Option<
+            ::std::option::Option<::std::num::NonZeroU64>,
+        >,
     }
     impl CreateInviteBody {
         pub fn builder() -> builder::CreateInviteBody {
@@ -2873,14 +2957,28 @@ membership of the origin hub, never for identity.
     ///`CreateRoleBody`
     #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
     pub struct CreateRoleBody {
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub category_id: ::std::option::Option<::std::string::String>,
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub color: ::std::option::Option<::std::string::String>,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub category_id: ::std::option::Option<
+            ::std::option::Option<::std::string::String>,
+        >,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub color: ::std::option::Option<::std::option::Option<::std::string::String>>,
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub display_separately: ::std::option::Option<bool>,
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub icon: ::std::option::Option<::std::string::String>,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub icon: ::std::option::Option<::std::option::Option<::std::string::String>>,
         #[serde(default)]
         pub mentionable: bool,
         pub name: ::std::string::String,
@@ -2896,11 +2994,19 @@ membership of the origin hub, never for identity.
     #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
     pub struct CreateRoleCategoryBody {
         ///^#[0-9a-fA-F]{6}$
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub color: ::std::option::Option<::std::string::String>,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub color: ::std::option::Option<::std::option::Option<::std::string::String>>,
         ///Single emoji grapheme, max 16 bytes
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub icon: ::std::option::Option<::std::string::String>,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub icon: ::std::option::Option<::std::option::Option<::std::string::String>>,
         pub name: ::std::string::String,
         #[serde(default)]
         pub position: i64,
@@ -2914,8 +3020,12 @@ membership of the origin hub, never for identity.
     #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
     pub struct CreateSlotRequest {
         ///Omit or null = unlimited
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub capacity: ::std::option::Option<i64>,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub capacity: ::std::option::Option<::std::option::Option<i64>>,
         pub name: ::std::string::String,
     }
     impl CreateSlotRequest {
@@ -3899,8 +4009,12 @@ membership of the origin hub, never for identity.
     ///`FavoriteHub`
     #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
     pub struct FavoriteHub {
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub icon: ::std::option::Option<::std::string::String>,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub icon: ::std::option::Option<::std::option::Option<::std::string::String>>,
         pub name: ::std::string::String,
         pub url: ::std::string::String,
     }
@@ -6580,8 +6694,14 @@ the capability `mentions.roles`.
     pub struct PatchAdminSettingsLobbyBody {
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub lobby_enabled: ::std::option::Option<bool>,
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub welcome_md: ::std::option::Option<::std::string::String>,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub welcome_md: ::std::option::Option<
+            ::std::option::Option<::std::string::String>,
+        >,
     }
     impl PatchAdminSettingsLobbyBody {
         pub fn builder() -> builder::PatchAdminSettingsLobbyBody {
@@ -7128,8 +7248,14 @@ the capability `mentions.roles`.
     ///`PutCrestBody`
     #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
     pub struct PutCrestBody {
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub badge_id: ::std::option::Option<::std::string::String>,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub badge_id: ::std::option::Option<
+            ::std::option::Option<::std::string::String>,
+        >,
         pub enabled: bool,
         pub levels: ::std::vec::Vec<PutCrestBodyLevelsItem>,
         #[serde(default = "defaults::default_bool::<true>")]
@@ -8545,8 +8671,12 @@ channel. Capability `mentions.roles`.
         pub hub_wide: ::std::option::Option<bool>,
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub location: ::std::option::Option<::std::string::String>,
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub reminder_minutes: ::std::option::Option<i64>,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub reminder_minutes: ::std::option::Option<::std::option::Option<i64>>,
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub starts_at: ::std::option::Option<i64>,
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
@@ -8689,8 +8819,14 @@ channel. Capability `mentions.roles`.
         pub bio: ::std::string::String,
         pub hub_url: ::std::string::String,
         ///The invite the listing offers; null offers none.
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub invite_code: ::std::option::Option<::std::string::String>,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub invite_code: ::std::option::Option<
+            ::std::option::Option<::std::string::String>,
+        >,
         ///Language codes spoken on the hub; sorted in the payload.
         pub languages: ::std::vec::Vec<::std::string::String>,
         pub tags: ::std::vec::Vec<::std::string::String>,
@@ -8893,8 +9029,12 @@ channel. Capability `mentions.roles`.
         pub fallback_hubs: ::std::vec::Vec<::std::string::String>,
         pub issued_at: i64,
         pub master_pubkey: ::std::string::String,
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub not_after: ::std::option::Option<i64>,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub not_after: ::std::option::Option<::std::option::Option<i64>>,
         pub signature: ::std::string::String,
         pub subkey_pubkey: ::std::string::String,
     }
@@ -9689,9 +9829,15 @@ nothing to the hub's total.
     ///`UpdateAdminSettingsTagsBody`
     #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
     pub struct UpdateAdminSettingsTagsBody {
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
         pub emoji: ::std::option::Option<
-            ::std::collections::HashMap<::std::string::String, ::std::string::String>,
+            ::std::option::Option<
+                ::std::collections::HashMap<::std::string::String, ::std::string::String>,
+            >,
         >,
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub nsfw: ::std::option::Option<bool>,
@@ -9737,29 +9883,57 @@ nothing to the hub's total.
         ///Switch between text and voice; both keep their chat.
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub channel_type: ::std::option::Option<UpdateChannelBodyChannelType>,
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub color: ::std::option::Option<::std::string::String>,
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub custom_icon_svg: ::std::option::Option<::std::string::String>,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub color: ::std::option::Option<::std::option::Option<::std::string::String>>,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub custom_icon_svg: ::std::option::Option<
+            ::std::option::Option<::std::string::String>,
+        >,
         ///Shown on arrival (capability `channels.browse`). Null makes a channel inherit its category's; a category refuses null with 400. Needs channels.manage.
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub default_shown: ::std::option::Option<bool>,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub default_shown: ::std::option::Option<::std::option::Option<bool>>,
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub description: ::std::option::Option<::std::string::String>,
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub forum_require_tag: ::std::option::Option<bool>,
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub icon: ::std::option::Option<::std::string::String>,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub icon: ::std::option::Option<::std::option::Option<::std::string::String>>,
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub min_talk_power: ::std::option::Option<i64>,
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub name: ::std::option::Option<::std::string::String>,
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub nsfw: ::std::option::Option<bool>,
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub parent_id: ::std::option::Option<::std::string::String>,
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub retention_days: ::std::option::Option<i64>,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub parent_id: ::std::option::Option<
+            ::std::option::Option<::std::string::String>,
+        >,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub retention_days: ::std::option::Option<::std::option::Option<i64>>,
         ///Seconds between one member's messages here, 0 to turn slowmode off. Needs channels.manage.
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub slowmode_secs: ::std::option::Option<i64>,
@@ -9843,8 +10017,14 @@ nothing to the hub's total.
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub body: ::std::option::Option<::std::string::String>,
         ///An empty list clears every tag; absent or null keeps them.
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub tag_ids: ::std::option::Option<::std::vec::Vec<::std::string::String>>,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub tag_ids: ::std::option::Option<
+            ::std::option::Option<::std::vec::Vec<::std::string::String>>,
+        >,
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub title: ::std::option::Option<::std::string::String>,
     }
@@ -9866,8 +10046,12 @@ nothing to the hub's total.
     ///`UpdateEventSlotBody`
     #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug, Default)]
     pub struct UpdateEventSlotBody {
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub capacity: ::std::option::Option<i64>,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub capacity: ::std::option::Option<::std::option::Option<i64>>,
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub name: ::std::option::Option<::std::string::String>,
     }
@@ -9895,16 +10079,26 @@ nothing to the hub's total.
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub birthdays_enabled: ::std::option::Option<bool>,
         ///An empty string clears the setting; null leaves it as it is.
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub default_invite_role_id: ::std::option::Option<::std::string::String>,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub default_invite_role_id: ::std::option::Option<
+            ::std::option::Option<::std::string::String>,
+        >,
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub description: ::std::option::Option<::std::string::String>,
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub icon: ::std::option::Option<::std::string::String>,
         ///Two colours for the invite landing; an empty array clears them, absent or null keeps them.
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
         pub landing_colors: ::std::option::Option<
-            ::std::vec::Vec<UpdateHubBodyLandingColorsItem>,
+            ::std::option::Option<::std::vec::Vec<UpdateHubBodyLandingColorsItem>>,
         >,
         ///Invite landing image as a base64 data: URL, at most 1 MB decoded, re-encoded by the hub. Empty clears it. 413 when too large, 400 when not an image.
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
@@ -9930,9 +10124,13 @@ nothing to the hub's total.
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub require_approval: ::std::option::Option<bool>,
         ///An empty array clears them; absent or null keeps them.
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
         pub spoken_languages: ::std::option::Option<
-            ::std::vec::Vec<::std::string::String>,
+            ::std::option::Option<::std::vec::Vec<::std::string::String>>,
         >,
         ///1 to 200, default 20
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
@@ -10042,8 +10240,12 @@ nothing to the hub's total.
         pub accent_color: ::std::option::Option<::std::string::String>,
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub activities: ::std::option::Option<::std::string::String>,
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub avatar: ::std::option::Option<::std::string::String>,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub avatar: ::std::option::Option<::std::option::Option<::std::string::String>>,
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub bio: ::std::option::Option<::std::string::String>,
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
@@ -10083,22 +10285,42 @@ nothing to the hub's total.
     ///`UpdateRoleBody`
     #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug, Default)]
     pub struct UpdateRoleBody {
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub category_id: ::std::option::Option<::std::string::String>,
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub color: ::std::option::Option<::std::string::String>,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub category_id: ::std::option::Option<
+            ::std::option::Option<::std::string::String>,
+        >,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub color: ::std::option::Option<::std::option::Option<::std::string::String>>,
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub display_separately: ::std::option::Option<bool>,
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub icon: ::std::option::Option<::std::string::String>,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub icon: ::std::option::Option<::std::option::Option<::std::string::String>>,
         ///Refused on the built-in everyone role.
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub mentionable: ::std::option::Option<bool>,
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub name: ::std::option::Option<::std::string::String>,
         ///An empty list clears every permission; absent or null keeps them.
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub permissions: ::std::option::Option<::std::vec::Vec<::std::string::String>>,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub permissions: ::std::option::Option<
+            ::std::option::Option<::std::vec::Vec<::std::string::String>>,
+        >,
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub priority: ::std::option::Option<i64>,
     }
@@ -10110,10 +10332,18 @@ nothing to the hub's total.
     ///`UpdateRoleCategoryBody`
     #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug, Default)]
     pub struct UpdateRoleCategoryBody {
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub color: ::std::option::Option<::std::string::String>,
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub icon: ::std::option::Option<::std::string::String>,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub color: ::std::option::Option<::std::option::Option<::std::string::String>>,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub icon: ::std::option::Option<::std::option::Option<::std::string::String>>,
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub name: ::std::option::Option<::std::string::String>,
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
@@ -10148,8 +10378,12 @@ nothing to the hub's total.
     ///`UpdateTagBody`
     #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug, Default)]
     pub struct UpdateTagBody {
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub color: ::std::option::Option<::std::string::String>,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub color: ::std::option::Option<::std::option::Option<::std::string::String>>,
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub label: ::std::option::Option<::std::string::String>,
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
@@ -10897,15 +11131,25 @@ confined to the federation routes and refused at /ws.
     ///A widget's configuration. Replacing is total: a field left out takes its default. Unknown fields are refused with 422.
     #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
     pub struct WidgetInput {
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub accent: ::std::option::Option<WidgetInputAccent>,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub accent: ::std::option::Option<::std::option::Option<WidgetInputAccent>>,
         #[serde(default = "defaults::widget_input_align")]
         pub align: WidgetInputAlign,
         #[serde(default)]
         pub avatars: bool,
         ///Trimmed; empty is none.
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub button_label: ::std::option::Option<WidgetInputButtonLabel>,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub button_label: ::std::option::Option<
+            ::std::option::Option<WidgetInputButtonLabel>,
+        >,
         #[serde(default = "defaults::widget_input_button_place")]
         pub button_place: WidgetInputButtonPlace,
         #[serde(default = "defaults::widget_input_density")]
@@ -10913,23 +11157,45 @@ confined to the federation routes and refused at /ws.
         #[serde(default = "defaults::default_u64::<i64, 240>")]
         pub height: i64,
         ///Letters, digits, `-` and `_`, at most 64; empty is none.
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub invite_code: ::std::option::Option<::std::string::String>,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub invite_code: ::std::option::Option<
+            ::std::option::Option<::std::string::String>,
+        >,
         #[serde(default = "defaults::default_nzu64::<::std::num::NonZeroU64, 10>")]
         pub max_names: ::std::num::NonZeroU64,
         pub mode: WidgetInputMode,
         ///Trimmed; empty is none.
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub more_label: ::std::option::Option<WidgetInputMoreLabel>,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub more_label: ::std::option::Option<
+            ::std::option::Option<WidgetInputMoreLabel>,
+        >,
         ///1 to 64 characters to save (the hub refuses an empty name with 400); a preview takes an empty one.
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub name: ::std::option::Option<WidgetInputName>,
         ///Trimmed; empty is none.
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub note: ::std::option::Option<WidgetInputNote>,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub note: ::std::option::Option<::std::option::Option<WidgetInputNote>>,
         ///Trimmed; empty is none.
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub online_label: ::std::option::Option<WidgetInputOnlineLabel>,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub online_label: ::std::option::Option<
+            ::std::option::Option<WidgetInputOnlineLabel>,
+        >,
         ///Capability `hub.widgets.layout`, as are the fields below and the two labels above.
         #[serde(default = "defaults::widget_input_order")]
         pub order: ::std::vec::Vec<WidgetInputOrderItem>,
@@ -10938,8 +11204,14 @@ confined to the federation routes and refused at /ws.
         #[serde(default = "defaults::widget_input_theme")]
         pub theme: WidgetInputTheme,
         ///Existing channel ids of this hub.
-        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-        pub voice_rooms: ::std::option::Option<::std::vec::Vec<::std::string::String>>,
+        #[serde(
+            default,
+            skip_serializing_if = "::std::option::Option::is_none",
+            with = "crate::double_option"
+        )]
+        pub voice_rooms: ::std::option::Option<
+            ::std::option::Option<::std::vec::Vec<::std::string::String>>,
+        >,
         #[serde(default = "defaults::default_u64::<i64, 320>")]
         pub width: i64,
     }
@@ -13675,7 +13947,7 @@ confined to the federation routes and refused at /ws.
         #[derive(Clone, Debug)]
         pub struct AllianceRoleEntry {
             colour: ::std::result::Result<
-                ::std::option::Option<::std::string::String>,
+                ::std::option::Option<::std::option::Option<::std::string::String>>,
                 ::std::string::String,
             >,
             deleted: ::std::result::Result<
@@ -13700,7 +13972,9 @@ confined to the federation routes and refused at /ws.
         impl AllianceRoleEntry {
             pub fn colour<T>(mut self, value: T) -> Self
             where
-                T: ::std::convert::TryInto<::std::option::Option<::std::string::String>>,
+                T: ::std::convert::TryInto<
+                    ::std::option::Option<::std::option::Option<::std::string::String>>,
+                >,
                 T::Error: ::std::fmt::Display,
             {
                 self.colour = value
@@ -14259,7 +14533,7 @@ confined to the federation routes and refused at /ws.
                 ::std::string::String,
             >,
             display_name: ::std::result::Result<
-                ::std::option::Option<::std::string::String>,
+                ::std::option::Option<::std::option::Option<::std::string::String>>,
                 ::std::string::String,
             >,
             expires_at: ::std::result::Result<i64, ::std::string::String>,
@@ -14331,7 +14605,9 @@ confined to the federation routes and refused at /ws.
             }
             pub fn display_name<T>(mut self, value: T) -> Self
             where
-                T: ::std::convert::TryInto<::std::option::Option<::std::string::String>>,
+                T: ::std::convert::TryInto<
+                    ::std::option::Option<::std::option::Option<::std::string::String>>,
+                >,
                 T::Error: ::std::fmt::Display,
             {
                 self.display_name = value
@@ -20898,7 +21174,7 @@ confined to the federation routes and refused at /ws.
         #[derive(Clone, Debug)]
         pub struct CreateAlliancePushInviteBody {
             message: ::std::result::Result<
-                ::std::option::Option<::std::string::String>,
+                ::std::option::Option<::std::option::Option<::std::string::String>>,
                 ::std::string::String,
             >,
             own_hub_url: ::std::result::Result<
@@ -20924,7 +21200,9 @@ confined to the federation routes and refused at /ws.
         impl CreateAlliancePushInviteBody {
             pub fn message<T>(mut self, value: T) -> Self
             where
-                T: ::std::convert::TryInto<::std::option::Option<::std::string::String>>,
+                T: ::std::convert::TryInto<
+                    ::std::option::Option<::std::option::Option<::std::string::String>>,
+                >,
                 T::Error: ::std::fmt::Display,
             {
                 self.message = value
@@ -21274,7 +21552,7 @@ confined to the federation routes and refused at /ws.
         pub struct CreateChannelBanBody {
             pubkey: ::std::result::Result<::std::string::String, ::std::string::String>,
             reason: ::std::result::Result<
-                ::std::option::Option<::std::string::String>,
+                ::std::option::Option<::std::option::Option<::std::string::String>>,
                 ::std::string::String,
             >,
         }
@@ -21301,7 +21579,9 @@ confined to the federation routes and refused at /ws.
             }
             pub fn reason<T>(mut self, value: T) -> Self
             where
-                T: ::std::convert::TryInto<::std::option::Option<::std::string::String>>,
+                T: ::std::convert::TryInto<
+                    ::std::option::Option<::std::option::Option<::std::string::String>>,
+                >,
                 T::Error: ::std::fmt::Display,
             {
                 self.reason = value
@@ -21347,7 +21627,7 @@ confined to the federation routes and refused at /ws.
                 ::std::string::String,
             >,
             default_shown: ::std::result::Result<
-                ::std::option::Option<bool>,
+                ::std::option::Option<::std::option::Option<bool>>,
                 ::std::string::String,
             >,
             description: ::std::result::Result<
@@ -21364,7 +21644,7 @@ confined to the federation routes and refused at /ws.
                 ::std::string::String,
             >,
             parent_id: ::std::result::Result<
-                ::std::option::Option<::std::string::String>,
+                ::std::option::Option<::std::option::Option<::std::string::String>>,
                 ::std::string::String,
             >,
             spawner_name_template: ::std::result::Result<
@@ -21429,7 +21709,9 @@ confined to the federation routes and refused at /ws.
             }
             pub fn default_shown<T>(mut self, value: T) -> Self
             where
-                T: ::std::convert::TryInto<::std::option::Option<bool>>,
+                T: ::std::convert::TryInto<
+                    ::std::option::Option<::std::option::Option<bool>>,
+                >,
                 T::Error: ::std::fmt::Display,
             {
                 self.default_shown = value
@@ -21489,7 +21771,9 @@ confined to the federation routes and refused at /ws.
             }
             pub fn parent_id<T>(mut self, value: T) -> Self
             where
-                T: ::std::convert::TryInto<::std::option::Option<::std::string::String>>,
+                T: ::std::convert::TryInto<
+                    ::std::option::Option<::std::option::Option<::std::string::String>>,
+                >,
                 T::Error: ::std::fmt::Display,
             {
                 self.parent_id = value
@@ -21714,7 +21998,7 @@ confined to the federation routes and refused at /ws.
         #[derive(Clone, Debug)]
         pub struct CreateChannelPollBody {
             ends_at: ::std::result::Result<
-                ::std::option::Option<i64>,
+                ::std::option::Option<::std::option::Option<i64>>,
                 ::std::string::String,
             >,
             max_choices: ::std::result::Result<i64, ::std::string::String>,
@@ -21740,7 +22024,9 @@ confined to the federation routes and refused at /ws.
         impl CreateChannelPollBody {
             pub fn ends_at<T>(mut self, value: T) -> Self
             where
-                T: ::std::convert::TryInto<::std::option::Option<i64>>,
+                T: ::std::convert::TryInto<
+                    ::std::option::Option<::std::option::Option<i64>>,
+                >,
                 T::Error: ::std::fmt::Display,
             {
                 self.ends_at = value
@@ -22079,7 +22365,7 @@ confined to the federation routes and refused at /ws.
         #[derive(Clone, Debug)]
         pub struct CreateChannelTagBody {
             color: ::std::result::Result<
-                ::std::option::Option<::std::string::String>,
+                ::std::option::Option<::std::option::Option<::std::string::String>>,
                 ::std::string::String,
             >,
             label: ::std::result::Result<::std::string::String, ::std::string::String>,
@@ -22097,7 +22383,9 @@ confined to the federation routes and refused at /ws.
         impl CreateChannelTagBody {
             pub fn color<T>(mut self, value: T) -> Self
             where
-                T: ::std::convert::TryInto<::std::option::Option<::std::string::String>>,
+                T: ::std::convert::TryInto<
+                    ::std::option::Option<::std::option::Option<::std::string::String>>,
+                >,
                 T::Error: ::std::fmt::Display,
             {
                 self.color = value
@@ -22473,11 +22761,11 @@ confined to the federation routes and refused at /ws.
                 ::std::string::String,
             >,
             description: ::std::result::Result<
-                ::std::option::Option<::std::string::String>,
+                ::std::option::Option<::std::option::Option<::std::string::String>>,
                 ::std::string::String,
             >,
             ends_at: ::std::result::Result<
-                ::std::option::Option<i64>,
+                ::std::option::Option<::std::option::Option<i64>>,
                 ::std::string::String,
             >,
             hub_wide: ::std::result::Result<
@@ -22485,7 +22773,7 @@ confined to the federation routes and refused at /ws.
                 ::std::string::String,
             >,
             location: ::std::result::Result<
-                ::std::option::Option<::std::string::String>,
+                ::std::option::Option<::std::option::Option<::std::string::String>>,
                 ::std::string::String,
             >,
             propagate_to_children: ::std::result::Result<
@@ -22493,7 +22781,7 @@ confined to the federation routes and refused at /ws.
                 ::std::string::String,
             >,
             reminder_minutes: ::std::result::Result<
-                ::std::option::Option<i64>,
+                ::std::option::Option<::std::option::Option<i64>>,
                 ::std::string::String,
             >,
             slots: ::std::result::Result<
@@ -22534,7 +22822,9 @@ confined to the federation routes and refused at /ws.
             }
             pub fn description<T>(mut self, value: T) -> Self
             where
-                T: ::std::convert::TryInto<::std::option::Option<::std::string::String>>,
+                T: ::std::convert::TryInto<
+                    ::std::option::Option<::std::option::Option<::std::string::String>>,
+                >,
                 T::Error: ::std::fmt::Display,
             {
                 self.description = value
@@ -22546,7 +22836,9 @@ confined to the federation routes and refused at /ws.
             }
             pub fn ends_at<T>(mut self, value: T) -> Self
             where
-                T: ::std::convert::TryInto<::std::option::Option<i64>>,
+                T: ::std::convert::TryInto<
+                    ::std::option::Option<::std::option::Option<i64>>,
+                >,
                 T::Error: ::std::fmt::Display,
             {
                 self.ends_at = value
@@ -22570,7 +22862,9 @@ confined to the federation routes and refused at /ws.
             }
             pub fn location<T>(mut self, value: T) -> Self
             where
-                T: ::std::convert::TryInto<::std::option::Option<::std::string::String>>,
+                T: ::std::convert::TryInto<
+                    ::std::option::Option<::std::option::Option<::std::string::String>>,
+                >,
                 T::Error: ::std::fmt::Display,
             {
                 self.location = value
@@ -22596,7 +22890,9 @@ confined to the federation routes and refused at /ws.
             }
             pub fn reminder_minutes<T>(mut self, value: T) -> Self
             where
-                T: ::std::convert::TryInto<::std::option::Option<i64>>,
+                T: ::std::convert::TryInto<
+                    ::std::option::Option<::std::option::Option<i64>>,
+                >,
                 T::Error: ::std::fmt::Display,
             {
                 self.reminder_minutes = value
@@ -23088,7 +23384,7 @@ confined to the federation routes and refused at /ws.
             >,
             label: ::std::result::Result<::std::string::String, ::std::string::String>,
             note: ::std::result::Result<
-                ::std::option::Option<::std::string::String>,
+                ::std::option::Option<::std::option::Option<::std::string::String>>,
                 ::std::string::String,
             >,
             payload: ::std::result::Result<::std::string::String, ::std::string::String>,
@@ -23165,7 +23461,9 @@ confined to the federation routes and refused at /ws.
             }
             pub fn note<T>(mut self, value: T) -> Self
             where
-                T: ::std::convert::TryInto<::std::option::Option<::std::string::String>>,
+                T: ::std::convert::TryInto<
+                    ::std::option::Option<::std::option::Option<::std::string::String>>,
+                >,
                 T::Error: ::std::fmt::Display,
             {
                 self.note = value
@@ -24320,7 +24618,7 @@ confined to the federation routes and refused at /ws.
         #[derive(Clone, Debug)]
         pub struct CreateInviteBody {
             bound_pubkey: ::std::result::Result<
-                ::std::option::Option<::std::string::String>,
+                ::std::option::Option<::std::option::Option<::std::string::String>>,
                 ::std::string::String,
             >,
             code: ::std::result::Result<
@@ -24328,15 +24626,15 @@ confined to the federation routes and refused at /ws.
                 ::std::string::String,
             >,
             expires_in_seconds: ::std::result::Result<
-                ::std::option::Option<::std::num::NonZeroU64>,
+                ::std::option::Option<::std::option::Option<::std::num::NonZeroU64>>,
                 ::std::string::String,
             >,
             grant_role_id: ::std::result::Result<
-                ::std::option::Option<::std::string::String>,
+                ::std::option::Option<::std::option::Option<::std::string::String>>,
                 ::std::string::String,
             >,
             max_uses: ::std::result::Result<
-                ::std::option::Option<::std::num::NonZeroU64>,
+                ::std::option::Option<::std::option::Option<::std::num::NonZeroU64>>,
                 ::std::string::String,
             >,
         }
@@ -24354,7 +24652,9 @@ confined to the federation routes and refused at /ws.
         impl CreateInviteBody {
             pub fn bound_pubkey<T>(mut self, value: T) -> Self
             where
-                T: ::std::convert::TryInto<::std::option::Option<::std::string::String>>,
+                T: ::std::convert::TryInto<
+                    ::std::option::Option<::std::option::Option<::std::string::String>>,
+                >,
                 T::Error: ::std::fmt::Display,
             {
                 self.bound_pubkey = value
@@ -24379,7 +24679,7 @@ confined to the federation routes and refused at /ws.
             pub fn expires_in_seconds<T>(mut self, value: T) -> Self
             where
                 T: ::std::convert::TryInto<
-                    ::std::option::Option<::std::num::NonZeroU64>,
+                    ::std::option::Option<::std::option::Option<::std::num::NonZeroU64>>,
                 >,
                 T::Error: ::std::fmt::Display,
             {
@@ -24394,7 +24694,9 @@ confined to the federation routes and refused at /ws.
             }
             pub fn grant_role_id<T>(mut self, value: T) -> Self
             where
-                T: ::std::convert::TryInto<::std::option::Option<::std::string::String>>,
+                T: ::std::convert::TryInto<
+                    ::std::option::Option<::std::option::Option<::std::string::String>>,
+                >,
                 T::Error: ::std::fmt::Display,
             {
                 self.grant_role_id = value
@@ -24407,7 +24709,7 @@ confined to the federation routes and refused at /ws.
             pub fn max_uses<T>(mut self, value: T) -> Self
             where
                 T: ::std::convert::TryInto<
-                    ::std::option::Option<::std::num::NonZeroU64>,
+                    ::std::option::Option<::std::option::Option<::std::num::NonZeroU64>>,
                 >,
                 T::Error: ::std::fmt::Display,
             {
@@ -24800,11 +25102,11 @@ confined to the federation routes and refused at /ws.
         #[derive(Clone, Debug)]
         pub struct CreateRoleBody {
             category_id: ::std::result::Result<
-                ::std::option::Option<::std::string::String>,
+                ::std::option::Option<::std::option::Option<::std::string::String>>,
                 ::std::string::String,
             >,
             color: ::std::result::Result<
-                ::std::option::Option<::std::string::String>,
+                ::std::option::Option<::std::option::Option<::std::string::String>>,
                 ::std::string::String,
             >,
             display_separately: ::std::result::Result<
@@ -24812,7 +25114,7 @@ confined to the federation routes and refused at /ws.
                 ::std::string::String,
             >,
             icon: ::std::result::Result<
-                ::std::option::Option<::std::string::String>,
+                ::std::option::Option<::std::option::Option<::std::string::String>>,
                 ::std::string::String,
             >,
             mentionable: ::std::result::Result<bool, ::std::string::String>,
@@ -24840,7 +25142,9 @@ confined to the federation routes and refused at /ws.
         impl CreateRoleBody {
             pub fn category_id<T>(mut self, value: T) -> Self
             where
-                T: ::std::convert::TryInto<::std::option::Option<::std::string::String>>,
+                T: ::std::convert::TryInto<
+                    ::std::option::Option<::std::option::Option<::std::string::String>>,
+                >,
                 T::Error: ::std::fmt::Display,
             {
                 self.category_id = value
@@ -24852,7 +25156,9 @@ confined to the federation routes and refused at /ws.
             }
             pub fn color<T>(mut self, value: T) -> Self
             where
-                T: ::std::convert::TryInto<::std::option::Option<::std::string::String>>,
+                T: ::std::convert::TryInto<
+                    ::std::option::Option<::std::option::Option<::std::string::String>>,
+                >,
                 T::Error: ::std::fmt::Display,
             {
                 self.color = value
@@ -24878,7 +25184,9 @@ confined to the federation routes and refused at /ws.
             }
             pub fn icon<T>(mut self, value: T) -> Self
             where
-                T: ::std::convert::TryInto<::std::option::Option<::std::string::String>>,
+                T: ::std::convert::TryInto<
+                    ::std::option::Option<::std::option::Option<::std::string::String>>,
+                >,
                 T::Error: ::std::fmt::Display,
             {
                 self.icon = value
@@ -24971,11 +25279,11 @@ confined to the federation routes and refused at /ws.
         #[derive(Clone, Debug)]
         pub struct CreateRoleCategoryBody {
             color: ::std::result::Result<
-                ::std::option::Option<::std::string::String>,
+                ::std::option::Option<::std::option::Option<::std::string::String>>,
                 ::std::string::String,
             >,
             icon: ::std::result::Result<
-                ::std::option::Option<::std::string::String>,
+                ::std::option::Option<::std::option::Option<::std::string::String>>,
                 ::std::string::String,
             >,
             name: ::std::result::Result<::std::string::String, ::std::string::String>,
@@ -24994,7 +25302,9 @@ confined to the federation routes and refused at /ws.
         impl CreateRoleCategoryBody {
             pub fn color<T>(mut self, value: T) -> Self
             where
-                T: ::std::convert::TryInto<::std::option::Option<::std::string::String>>,
+                T: ::std::convert::TryInto<
+                    ::std::option::Option<::std::option::Option<::std::string::String>>,
+                >,
                 T::Error: ::std::fmt::Display,
             {
                 self.color = value
@@ -25006,7 +25316,9 @@ confined to the federation routes and refused at /ws.
             }
             pub fn icon<T>(mut self, value: T) -> Self
             where
-                T: ::std::convert::TryInto<::std::option::Option<::std::string::String>>,
+                T: ::std::convert::TryInto<
+                    ::std::option::Option<::std::option::Option<::std::string::String>>,
+                >,
                 T::Error: ::std::fmt::Display,
             {
                 self.icon = value
@@ -25069,7 +25381,7 @@ confined to the federation routes and refused at /ws.
         #[derive(Clone, Debug)]
         pub struct CreateSlotRequest {
             capacity: ::std::result::Result<
-                ::std::option::Option<i64>,
+                ::std::option::Option<::std::option::Option<i64>>,
                 ::std::string::String,
             >,
             name: ::std::result::Result<::std::string::String, ::std::string::String>,
@@ -25085,7 +25397,9 @@ confined to the federation routes and refused at /ws.
         impl CreateSlotRequest {
             pub fn capacity<T>(mut self, value: T) -> Self
             where
-                T: ::std::convert::TryInto<::std::option::Option<i64>>,
+                T: ::std::convert::TryInto<
+                    ::std::option::Option<::std::option::Option<i64>>,
+                >,
                 T::Error: ::std::fmt::Display,
             {
                 self.capacity = value
@@ -28391,7 +28705,7 @@ confined to the federation routes and refused at /ws.
         #[derive(Clone, Debug)]
         pub struct FavoriteHub {
             icon: ::std::result::Result<
-                ::std::option::Option<::std::string::String>,
+                ::std::option::Option<::std::option::Option<::std::string::String>>,
                 ::std::string::String,
             >,
             name: ::std::result::Result<::std::string::String, ::std::string::String>,
@@ -28409,7 +28723,9 @@ confined to the federation routes and refused at /ws.
         impl FavoriteHub {
             pub fn icon<T>(mut self, value: T) -> Self
             where
-                T: ::std::convert::TryInto<::std::option::Option<::std::string::String>>,
+                T: ::std::convert::TryInto<
+                    ::std::option::Option<::std::option::Option<::std::string::String>>,
+                >,
                 T::Error: ::std::fmt::Display,
             {
                 self.icon = value
@@ -37025,7 +37341,7 @@ confined to the federation routes and refused at /ws.
                 ::std::string::String,
             >,
             welcome_md: ::std::result::Result<
-                ::std::option::Option<::std::string::String>,
+                ::std::option::Option<::std::option::Option<::std::string::String>>,
                 ::std::string::String,
             >,
         }
@@ -37052,7 +37368,9 @@ confined to the federation routes and refused at /ws.
             }
             pub fn welcome_md<T>(mut self, value: T) -> Self
             where
-                T: ::std::convert::TryInto<::std::option::Option<::std::string::String>>,
+                T: ::std::convert::TryInto<
+                    ::std::option::Option<::std::option::Option<::std::string::String>>,
+                >,
                 T::Error: ::std::fmt::Display,
             {
                 self.welcome_md = value
@@ -40368,7 +40686,7 @@ confined to the federation routes and refused at /ws.
         #[derive(Clone, Debug)]
         pub struct PutCrestBody {
             badge_id: ::std::result::Result<
-                ::std::option::Option<::std::string::String>,
+                ::std::option::Option<::std::option::Option<::std::string::String>>,
                 ::std::string::String,
             >,
             enabled: ::std::result::Result<bool, ::std::string::String>,
@@ -40391,7 +40709,9 @@ confined to the federation routes and refused at /ws.
         impl PutCrestBody {
             pub fn badge_id<T>(mut self, value: T) -> Self
             where
-                T: ::std::convert::TryInto<::std::option::Option<::std::string::String>>,
+                T: ::std::convert::TryInto<
+                    ::std::option::Option<::std::option::Option<::std::string::String>>,
+                >,
                 T::Error: ::std::fmt::Display,
             {
                 self.badge_id = value
@@ -44248,7 +44568,7 @@ confined to the federation routes and refused at /ws.
                 ::std::string::String,
             >,
             reminder_minutes: ::std::result::Result<
-                ::std::option::Option<i64>,
+                ::std::option::Option<::std::option::Option<i64>>,
                 ::std::string::String,
             >,
             starts_at: ::std::result::Result<
@@ -44324,7 +44644,9 @@ confined to the federation routes and refused at /ws.
             }
             pub fn reminder_minutes<T>(mut self, value: T) -> Self
             where
-                T: ::std::convert::TryInto<::std::option::Option<i64>>,
+                T: ::std::convert::TryInto<
+                    ::std::option::Option<::std::option::Option<i64>>,
+                >,
                 T::Error: ::std::fmt::Display,
             {
                 self.reminder_minutes = value
@@ -45193,7 +45515,7 @@ confined to the federation routes and refused at /ws.
             bio: ::std::result::Result<::std::string::String, ::std::string::String>,
             hub_url: ::std::result::Result<::std::string::String, ::std::string::String>,
             invite_code: ::std::result::Result<
-                ::std::option::Option<::std::string::String>,
+                ::std::option::Option<::std::option::Option<::std::string::String>>,
                 ::std::string::String,
             >,
             languages: ::std::result::Result<
@@ -45243,7 +45565,9 @@ confined to the federation routes and refused at /ws.
             }
             pub fn invite_code<T>(mut self, value: T) -> Self
             where
-                T: ::std::convert::TryInto<::std::option::Option<::std::string::String>>,
+                T: ::std::convert::TryInto<
+                    ::std::option::Option<::std::option::Option<::std::string::String>>,
+                >,
                 T::Error: ::std::fmt::Display,
             {
                 self.invite_code = value
@@ -46191,7 +46515,7 @@ confined to the federation routes and refused at /ws.
                 ::std::string::String,
             >,
             not_after: ::std::result::Result<
-                ::std::option::Option<i64>,
+                ::std::option::Option<::std::option::Option<i64>>,
                 ::std::string::String,
             >,
             signature: ::std::result::Result<
@@ -46269,7 +46593,9 @@ confined to the federation routes and refused at /ws.
             }
             pub fn not_after<T>(mut self, value: T) -> Self
             where
-                T: ::std::convert::TryInto<::std::option::Option<i64>>,
+                T: ::std::convert::TryInto<
+                    ::std::option::Option<::std::option::Option<i64>>,
+                >,
                 T::Error: ::std::fmt::Display,
             {
                 self.not_after = value
@@ -48492,9 +48818,11 @@ confined to the federation routes and refused at /ws.
         pub struct UpdateAdminSettingsTagsBody {
             emoji: ::std::result::Result<
                 ::std::option::Option<
-                    ::std::collections::HashMap<
-                        ::std::string::String,
-                        ::std::string::String,
+                    ::std::option::Option<
+                        ::std::collections::HashMap<
+                            ::std::string::String,
+                            ::std::string::String,
+                        >,
                     >,
                 >,
                 ::std::string::String,
@@ -48522,9 +48850,11 @@ confined to the federation routes and refused at /ws.
             where
                 T: ::std::convert::TryInto<
                     ::std::option::Option<
-                        ::std::collections::HashMap<
-                            ::std::string::String,
-                            ::std::string::String,
+                        ::std::option::Option<
+                            ::std::collections::HashMap<
+                                ::std::string::String,
+                                ::std::string::String,
+                            >,
                         >,
                     >,
                 >,
@@ -48707,15 +49037,15 @@ confined to the federation routes and refused at /ws.
                 ::std::string::String,
             >,
             color: ::std::result::Result<
-                ::std::option::Option<::std::string::String>,
+                ::std::option::Option<::std::option::Option<::std::string::String>>,
                 ::std::string::String,
             >,
             custom_icon_svg: ::std::result::Result<
-                ::std::option::Option<::std::string::String>,
+                ::std::option::Option<::std::option::Option<::std::string::String>>,
                 ::std::string::String,
             >,
             default_shown: ::std::result::Result<
-                ::std::option::Option<bool>,
+                ::std::option::Option<::std::option::Option<bool>>,
                 ::std::string::String,
             >,
             description: ::std::result::Result<
@@ -48727,7 +49057,7 @@ confined to the federation routes and refused at /ws.
                 ::std::string::String,
             >,
             icon: ::std::result::Result<
-                ::std::option::Option<::std::string::String>,
+                ::std::option::Option<::std::option::Option<::std::string::String>>,
                 ::std::string::String,
             >,
             min_talk_power: ::std::result::Result<
@@ -48743,11 +49073,11 @@ confined to the federation routes and refused at /ws.
                 ::std::string::String,
             >,
             parent_id: ::std::result::Result<
-                ::std::option::Option<::std::string::String>,
+                ::std::option::Option<::std::option::Option<::std::string::String>>,
                 ::std::string::String,
             >,
             retention_days: ::std::result::Result<
-                ::std::option::Option<i64>,
+                ::std::option::Option<::std::option::Option<i64>>,
                 ::std::string::String,
             >,
             slowmode_secs: ::std::result::Result<
@@ -48819,7 +49149,9 @@ confined to the federation routes and refused at /ws.
             }
             pub fn color<T>(mut self, value: T) -> Self
             where
-                T: ::std::convert::TryInto<::std::option::Option<::std::string::String>>,
+                T: ::std::convert::TryInto<
+                    ::std::option::Option<::std::option::Option<::std::string::String>>,
+                >,
                 T::Error: ::std::fmt::Display,
             {
                 self.color = value
@@ -48831,7 +49163,9 @@ confined to the federation routes and refused at /ws.
             }
             pub fn custom_icon_svg<T>(mut self, value: T) -> Self
             where
-                T: ::std::convert::TryInto<::std::option::Option<::std::string::String>>,
+                T: ::std::convert::TryInto<
+                    ::std::option::Option<::std::option::Option<::std::string::String>>,
+                >,
                 T::Error: ::std::fmt::Display,
             {
                 self.custom_icon_svg = value
@@ -48845,7 +49179,9 @@ confined to the federation routes and refused at /ws.
             }
             pub fn default_shown<T>(mut self, value: T) -> Self
             where
-                T: ::std::convert::TryInto<::std::option::Option<bool>>,
+                T: ::std::convert::TryInto<
+                    ::std::option::Option<::std::option::Option<bool>>,
+                >,
                 T::Error: ::std::fmt::Display,
             {
                 self.default_shown = value
@@ -48883,7 +49219,9 @@ confined to the federation routes and refused at /ws.
             }
             pub fn icon<T>(mut self, value: T) -> Self
             where
-                T: ::std::convert::TryInto<::std::option::Option<::std::string::String>>,
+                T: ::std::convert::TryInto<
+                    ::std::option::Option<::std::option::Option<::std::string::String>>,
+                >,
                 T::Error: ::std::fmt::Display,
             {
                 self.icon = value
@@ -48933,7 +49271,9 @@ confined to the federation routes and refused at /ws.
             }
             pub fn parent_id<T>(mut self, value: T) -> Self
             where
-                T: ::std::convert::TryInto<::std::option::Option<::std::string::String>>,
+                T: ::std::convert::TryInto<
+                    ::std::option::Option<::std::option::Option<::std::string::String>>,
+                >,
                 T::Error: ::std::fmt::Display,
             {
                 self.parent_id = value
@@ -48945,7 +49285,9 @@ confined to the federation routes and refused at /ws.
             }
             pub fn retention_days<T>(mut self, value: T) -> Self
             where
-                T: ::std::convert::TryInto<::std::option::Option<i64>>,
+                T: ::std::convert::TryInto<
+                    ::std::option::Option<::std::option::Option<i64>>,
+                >,
                 T::Error: ::std::fmt::Display,
             {
                 self.retention_days = value
@@ -49085,7 +49427,9 @@ confined to the federation routes and refused at /ws.
                 ::std::string::String,
             >,
             tag_ids: ::std::result::Result<
-                ::std::option::Option<::std::vec::Vec<::std::string::String>>,
+                ::std::option::Option<
+                    ::std::option::Option<::std::vec::Vec<::std::string::String>>,
+                >,
                 ::std::string::String,
             >,
             title: ::std::result::Result<
@@ -49118,7 +49462,9 @@ confined to the federation routes and refused at /ws.
             pub fn tag_ids<T>(mut self, value: T) -> Self
             where
                 T: ::std::convert::TryInto<
-                    ::std::option::Option<::std::vec::Vec<::std::string::String>>,
+                    ::std::option::Option<
+                        ::std::option::Option<::std::vec::Vec<::std::string::String>>,
+                    >,
                 >,
                 T::Error: ::std::fmt::Display,
             {
@@ -49208,7 +49554,7 @@ confined to the federation routes and refused at /ws.
         #[derive(Clone, Debug)]
         pub struct UpdateEventSlotBody {
             capacity: ::std::result::Result<
-                ::std::option::Option<i64>,
+                ::std::option::Option<::std::option::Option<i64>>,
                 ::std::string::String,
             >,
             name: ::std::result::Result<
@@ -49227,7 +49573,9 @@ confined to the federation routes and refused at /ws.
         impl UpdateEventSlotBody {
             pub fn capacity<T>(mut self, value: T) -> Self
             where
-                T: ::std::convert::TryInto<::std::option::Option<i64>>,
+                T: ::std::convert::TryInto<
+                    ::std::option::Option<::std::option::Option<i64>>,
+                >,
                 T::Error: ::std::fmt::Display,
             {
                 self.capacity = value
@@ -49297,7 +49645,7 @@ confined to the federation routes and refused at /ws.
                 ::std::string::String,
             >,
             default_invite_role_id: ::std::result::Result<
-                ::std::option::Option<::std::string::String>,
+                ::std::option::Option<::std::option::Option<::std::string::String>>,
                 ::std::string::String,
             >,
             description: ::std::result::Result<
@@ -49310,7 +49658,9 @@ confined to the federation routes and refused at /ws.
             >,
             landing_colors: ::std::result::Result<
                 ::std::option::Option<
-                    ::std::vec::Vec<super::UpdateHubBodyLandingColorsItem>,
+                    ::std::option::Option<
+                        ::std::vec::Vec<super::UpdateHubBodyLandingColorsItem>,
+                    >,
                 >,
                 ::std::string::String,
             >,
@@ -49355,7 +49705,9 @@ confined to the federation routes and refused at /ws.
                 ::std::string::String,
             >,
             spoken_languages: ::std::result::Result<
-                ::std::option::Option<::std::vec::Vec<::std::string::String>>,
+                ::std::option::Option<
+                    ::std::option::Option<::std::vec::Vec<::std::string::String>>,
+                >,
                 ::std::string::String,
             >,
             sticker_packs_per_hub: ::std::result::Result<
@@ -49523,7 +49875,9 @@ confined to the federation routes and refused at /ws.
             }
             pub fn default_invite_role_id<T>(mut self, value: T) -> Self
             where
-                T: ::std::convert::TryInto<::std::option::Option<::std::string::String>>,
+                T: ::std::convert::TryInto<
+                    ::std::option::Option<::std::option::Option<::std::string::String>>,
+                >,
                 T::Error: ::std::fmt::Display,
             {
                 self.default_invite_role_id = value
@@ -49563,7 +49917,9 @@ confined to the federation routes and refused at /ws.
             where
                 T: ::std::convert::TryInto<
                     ::std::option::Option<
-                        ::std::vec::Vec<super::UpdateHubBodyLandingColorsItem>,
+                        ::std::option::Option<
+                            ::std::vec::Vec<super::UpdateHubBodyLandingColorsItem>,
+                        >,
                     >,
                 >,
                 T::Error: ::std::fmt::Display,
@@ -49716,7 +50072,9 @@ confined to the federation routes and refused at /ws.
             pub fn spoken_languages<T>(mut self, value: T) -> Self
             where
                 T: ::std::convert::TryInto<
-                    ::std::option::Option<::std::vec::Vec<::std::string::String>>,
+                    ::std::option::Option<
+                        ::std::option::Option<::std::vec::Vec<::std::string::String>>,
+                    >,
                 >,
                 T::Error: ::std::fmt::Display,
             {
@@ -49992,7 +50350,7 @@ confined to the federation routes and refused at /ws.
                 ::std::string::String,
             >,
             avatar: ::std::result::Result<
-                ::std::option::Option<::std::string::String>,
+                ::std::option::Option<::std::option::Option<::std::string::String>>,
                 ::std::string::String,
             >,
             bio: ::std::result::Result<
@@ -50097,7 +50455,9 @@ confined to the federation routes and refused at /ws.
             }
             pub fn avatar<T>(mut self, value: T) -> Self
             where
-                T: ::std::convert::TryInto<::std::option::Option<::std::string::String>>,
+                T: ::std::convert::TryInto<
+                    ::std::option::Option<::std::option::Option<::std::string::String>>,
+                >,
                 T::Error: ::std::fmt::Display,
             {
                 self.avatar = value
@@ -50318,11 +50678,11 @@ confined to the federation routes and refused at /ws.
         #[derive(Clone, Debug)]
         pub struct UpdateRoleBody {
             category_id: ::std::result::Result<
-                ::std::option::Option<::std::string::String>,
+                ::std::option::Option<::std::option::Option<::std::string::String>>,
                 ::std::string::String,
             >,
             color: ::std::result::Result<
-                ::std::option::Option<::std::string::String>,
+                ::std::option::Option<::std::option::Option<::std::string::String>>,
                 ::std::string::String,
             >,
             display_separately: ::std::result::Result<
@@ -50330,7 +50690,7 @@ confined to the federation routes and refused at /ws.
                 ::std::string::String,
             >,
             icon: ::std::result::Result<
-                ::std::option::Option<::std::string::String>,
+                ::std::option::Option<::std::option::Option<::std::string::String>>,
                 ::std::string::String,
             >,
             mentionable: ::std::result::Result<
@@ -50342,7 +50702,9 @@ confined to the federation routes and refused at /ws.
                 ::std::string::String,
             >,
             permissions: ::std::result::Result<
-                ::std::option::Option<::std::vec::Vec<::std::string::String>>,
+                ::std::option::Option<
+                    ::std::option::Option<::std::vec::Vec<::std::string::String>>,
+                >,
                 ::std::string::String,
             >,
             priority: ::std::result::Result<
@@ -50367,7 +50729,9 @@ confined to the federation routes and refused at /ws.
         impl UpdateRoleBody {
             pub fn category_id<T>(mut self, value: T) -> Self
             where
-                T: ::std::convert::TryInto<::std::option::Option<::std::string::String>>,
+                T: ::std::convert::TryInto<
+                    ::std::option::Option<::std::option::Option<::std::string::String>>,
+                >,
                 T::Error: ::std::fmt::Display,
             {
                 self.category_id = value
@@ -50379,7 +50743,9 @@ confined to the federation routes and refused at /ws.
             }
             pub fn color<T>(mut self, value: T) -> Self
             where
-                T: ::std::convert::TryInto<::std::option::Option<::std::string::String>>,
+                T: ::std::convert::TryInto<
+                    ::std::option::Option<::std::option::Option<::std::string::String>>,
+                >,
                 T::Error: ::std::fmt::Display,
             {
                 self.color = value
@@ -50405,7 +50771,9 @@ confined to the federation routes and refused at /ws.
             }
             pub fn icon<T>(mut self, value: T) -> Self
             where
-                T: ::std::convert::TryInto<::std::option::Option<::std::string::String>>,
+                T: ::std::convert::TryInto<
+                    ::std::option::Option<::std::option::Option<::std::string::String>>,
+                >,
                 T::Error: ::std::fmt::Display,
             {
                 self.icon = value
@@ -50442,7 +50810,9 @@ confined to the federation routes and refused at /ws.
             pub fn permissions<T>(mut self, value: T) -> Self
             where
                 T: ::std::convert::TryInto<
-                    ::std::option::Option<::std::vec::Vec<::std::string::String>>,
+                    ::std::option::Option<
+                        ::std::option::Option<::std::vec::Vec<::std::string::String>>,
+                    >,
                 >,
                 T::Error: ::std::fmt::Display,
             {
@@ -50500,11 +50870,11 @@ confined to the federation routes and refused at /ws.
         #[derive(Clone, Debug)]
         pub struct UpdateRoleCategoryBody {
             color: ::std::result::Result<
-                ::std::option::Option<::std::string::String>,
+                ::std::option::Option<::std::option::Option<::std::string::String>>,
                 ::std::string::String,
             >,
             icon: ::std::result::Result<
-                ::std::option::Option<::std::string::String>,
+                ::std::option::Option<::std::option::Option<::std::string::String>>,
                 ::std::string::String,
             >,
             name: ::std::result::Result<
@@ -50529,7 +50899,9 @@ confined to the federation routes and refused at /ws.
         impl UpdateRoleCategoryBody {
             pub fn color<T>(mut self, value: T) -> Self
             where
-                T: ::std::convert::TryInto<::std::option::Option<::std::string::String>>,
+                T: ::std::convert::TryInto<
+                    ::std::option::Option<::std::option::Option<::std::string::String>>,
+                >,
                 T::Error: ::std::fmt::Display,
             {
                 self.color = value
@@ -50541,7 +50913,9 @@ confined to the federation routes and refused at /ws.
             }
             pub fn icon<T>(mut self, value: T) -> Self
             where
-                T: ::std::convert::TryInto<::std::option::Option<::std::string::String>>,
+                T: ::std::convert::TryInto<
+                    ::std::option::Option<::std::option::Option<::std::string::String>>,
+                >,
                 T::Error: ::std::fmt::Display,
             {
                 self.icon = value
@@ -50694,7 +51068,7 @@ confined to the federation routes and refused at /ws.
         #[derive(Clone, Debug)]
         pub struct UpdateTagBody {
             color: ::std::result::Result<
-                ::std::option::Option<::std::string::String>,
+                ::std::option::Option<::std::option::Option<::std::string::String>>,
                 ::std::string::String,
             >,
             label: ::std::result::Result<
@@ -50718,7 +51092,9 @@ confined to the federation routes and refused at /ws.
         impl UpdateTagBody {
             pub fn color<T>(mut self, value: T) -> Self
             where
-                T: ::std::convert::TryInto<::std::option::Option<::std::string::String>>,
+                T: ::std::convert::TryInto<
+                    ::std::option::Option<::std::option::Option<::std::string::String>>,
+                >,
                 T::Error: ::std::fmt::Display,
             {
                 self.color = value
@@ -53300,13 +53676,15 @@ confined to the federation routes and refused at /ws.
         #[derive(Clone, Debug)]
         pub struct WidgetInput {
             accent: ::std::result::Result<
-                ::std::option::Option<super::WidgetInputAccent>,
+                ::std::option::Option<::std::option::Option<super::WidgetInputAccent>>,
                 ::std::string::String,
             >,
             align: ::std::result::Result<super::WidgetInputAlign, ::std::string::String>,
             avatars: ::std::result::Result<bool, ::std::string::String>,
             button_label: ::std::result::Result<
-                ::std::option::Option<super::WidgetInputButtonLabel>,
+                ::std::option::Option<
+                    ::std::option::Option<super::WidgetInputButtonLabel>,
+                >,
                 ::std::string::String,
             >,
             button_place: ::std::result::Result<
@@ -53319,7 +53697,7 @@ confined to the federation routes and refused at /ws.
             >,
             height: ::std::result::Result<i64, ::std::string::String>,
             invite_code: ::std::result::Result<
-                ::std::option::Option<::std::string::String>,
+                ::std::option::Option<::std::option::Option<::std::string::String>>,
                 ::std::string::String,
             >,
             max_names: ::std::result::Result<
@@ -53328,7 +53706,9 @@ confined to the federation routes and refused at /ws.
             >,
             mode: ::std::result::Result<super::WidgetInputMode, ::std::string::String>,
             more_label: ::std::result::Result<
-                ::std::option::Option<super::WidgetInputMoreLabel>,
+                ::std::option::Option<
+                    ::std::option::Option<super::WidgetInputMoreLabel>,
+                >,
                 ::std::string::String,
             >,
             name: ::std::result::Result<
@@ -53336,11 +53716,13 @@ confined to the federation routes and refused at /ws.
                 ::std::string::String,
             >,
             note: ::std::result::Result<
-                ::std::option::Option<super::WidgetInputNote>,
+                ::std::option::Option<::std::option::Option<super::WidgetInputNote>>,
                 ::std::string::String,
             >,
             online_label: ::std::result::Result<
-                ::std::option::Option<super::WidgetInputOnlineLabel>,
+                ::std::option::Option<
+                    ::std::option::Option<super::WidgetInputOnlineLabel>,
+                >,
                 ::std::string::String,
             >,
             order: ::std::result::Result<
@@ -53350,7 +53732,9 @@ confined to the federation routes and refused at /ws.
             show_banner: ::std::result::Result<bool, ::std::string::String>,
             theme: ::std::result::Result<super::WidgetInputTheme, ::std::string::String>,
             voice_rooms: ::std::result::Result<
-                ::std::option::Option<::std::vec::Vec<::std::string::String>>,
+                ::std::option::Option<
+                    ::std::option::Option<::std::vec::Vec<::std::string::String>>,
+                >,
                 ::std::string::String,
             >,
             width: ::std::result::Result<i64, ::std::string::String>,
@@ -53386,7 +53770,9 @@ confined to the federation routes and refused at /ws.
             pub fn accent<T>(mut self, value: T) -> Self
             where
                 T: ::std::convert::TryInto<
-                    ::std::option::Option<super::WidgetInputAccent>,
+                    ::std::option::Option<
+                        ::std::option::Option<super::WidgetInputAccent>,
+                    >,
                 >,
                 T::Error: ::std::fmt::Display,
             {
@@ -53424,7 +53810,9 @@ confined to the federation routes and refused at /ws.
             pub fn button_label<T>(mut self, value: T) -> Self
             where
                 T: ::std::convert::TryInto<
-                    ::std::option::Option<super::WidgetInputButtonLabel>,
+                    ::std::option::Option<
+                        ::std::option::Option<super::WidgetInputButtonLabel>,
+                    >,
                 >,
                 T::Error: ::std::fmt::Display,
             {
@@ -53473,7 +53861,9 @@ confined to the federation routes and refused at /ws.
             }
             pub fn invite_code<T>(mut self, value: T) -> Self
             where
-                T: ::std::convert::TryInto<::std::option::Option<::std::string::String>>,
+                T: ::std::convert::TryInto<
+                    ::std::option::Option<::std::option::Option<::std::string::String>>,
+                >,
                 T::Error: ::std::fmt::Display,
             {
                 self.invite_code = value
@@ -53510,7 +53900,9 @@ confined to the federation routes and refused at /ws.
             pub fn more_label<T>(mut self, value: T) -> Self
             where
                 T: ::std::convert::TryInto<
-                    ::std::option::Option<super::WidgetInputMoreLabel>,
+                    ::std::option::Option<
+                        ::std::option::Option<super::WidgetInputMoreLabel>,
+                    >,
                 >,
                 T::Error: ::std::fmt::Display,
             {
@@ -53538,7 +53930,7 @@ confined to the federation routes and refused at /ws.
             pub fn note<T>(mut self, value: T) -> Self
             where
                 T: ::std::convert::TryInto<
-                    ::std::option::Option<super::WidgetInputNote>,
+                    ::std::option::Option<::std::option::Option<super::WidgetInputNote>>,
                 >,
                 T::Error: ::std::fmt::Display,
             {
@@ -53552,7 +53944,9 @@ confined to the federation routes and refused at /ws.
             pub fn online_label<T>(mut self, value: T) -> Self
             where
                 T: ::std::convert::TryInto<
-                    ::std::option::Option<super::WidgetInputOnlineLabel>,
+                    ::std::option::Option<
+                        ::std::option::Option<super::WidgetInputOnlineLabel>,
+                    >,
                 >,
                 T::Error: ::std::fmt::Display,
             {
@@ -53602,7 +53996,9 @@ confined to the federation routes and refused at /ws.
             pub fn voice_rooms<T>(mut self, value: T) -> Self
             where
                 T: ::std::convert::TryInto<
-                    ::std::option::Option<::std::vec::Vec<::std::string::String>>,
+                    ::std::option::Option<
+                        ::std::option::Option<::std::vec::Vec<::std::string::String>>,
+                    >,
                 >,
                 T::Error: ::std::fmt::Display,
             {

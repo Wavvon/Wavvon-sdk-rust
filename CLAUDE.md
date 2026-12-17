@@ -19,6 +19,7 @@ same. Run `rustup update stable` first; toolchain skew breaks clippy.
 - `xtask/` is the generator. The only in-memory spec change left drops the operations with a non-JSON body
   (`POST /channels/{id}/upload`, `POST /stickers/packs/{id}/stickers`, `POST /soundboard`, `POST /hub/themes`,
   `PUT /hub/themes/{id}`, `PUT /hub/languages`), which progenitor cannot generate; it prints what it dropped.
+  The generator also rewrites the progenitor output (syn AST): each optional `nullable: true` property of a request body (inline or via `$ref`) becomes `Option<Option<T>>` with `crate::double_option` (absent `None`, `null` `Some(None)`), in `types` and `types::builder`, because the hub reads null and absent differently on PATCH; the builder setter takes `Some(v)` or `None::<T>`. It panics if a spec pair is not found in the output.
   A spec gap belongs in Wavvon-docs, not in a new patch here. `src/uploads.rs` carries those six by hand as typed
   `Client` methods (body held in memory, so a 401 or 429 resends it); `tests/uploads_flow.rs`.
 - `src/session.rs`: the bearer token shared with the generated client (its pre-hook), and its `ClientHooks::exec`
