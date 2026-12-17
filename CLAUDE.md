@@ -19,7 +19,8 @@ same. Run `rustup update stable` first; toolchain skew breaks clippy.
 - `xtask/` is the generator. The only in-memory spec change left drops the operations with a non-JSON body
   (`POST /channels/{id}/upload`, `POST /stickers/packs/{id}/stickers`, `POST /soundboard`, `POST /hub/themes`,
   `PUT /hub/themes/{id}`, `PUT /hub/languages`), which progenitor cannot generate; it prints what it dropped.
-  A spec gap belongs in Wavvon-docs, not in a new patch here.
+  A spec gap belongs in Wavvon-docs, not in a new patch here. `src/uploads.rs` carries those six by hand as typed
+  `Client` methods (body held in memory, so a 401 or 429 resends it); `tests/uploads_flow.rs`.
 - `src/session.rs`: the bearer token shared with the generated client (its pre-hook).
 - `src/client.rs`, `src/ws.rs`: session, retry, re-auth, paging, registration, the WebSocket task. `call_generated` is the one retry loop behind `Client::call` and `PublicClient::call`.
 - `src/auth.rs`, `src/webhooks.rs`: thin wrappers over `wavvon-identity` (Wavvon-server `crates/identity`,
