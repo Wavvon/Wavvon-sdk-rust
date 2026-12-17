@@ -112,7 +112,7 @@ async fn an_upload_survives_a_401_and_a_429_with_the_same_bytes() {
     let (client, hub) = spawn(vec![401, 429]).await;
     let file = FilePart::new("a.png", vec![0x89, b'P']).mime("image/png");
     let att = client
-        .upload_channel_file("chan 1", &file, true)
+        .upload_channel_file::<wavvon_sdk::generated::types::AttachmentRef>("chan 1", &file, true)
         .await
         .unwrap();
     assert_eq!(att.id, "att1");
@@ -137,7 +137,7 @@ async fn an_upload_survives_a_401_and_a_429_with_the_same_bytes() {
 async fn a_package_goes_as_a_zip_and_a_refusal_is_the_hubs_answer() {
     let (client, hub) = spawn(vec![]).await;
     let err = client
-        .replace_hub_theme("t/1", b"PK\x03\x04")
+        .replace_hub_theme::<serde_json::Value>("t/1", b"PK\x03\x04")
         .await
         .unwrap_err();
     assert!(
@@ -153,7 +153,7 @@ async fn a_package_goes_as_a_zip_and_a_refusal_is_the_hubs_answer() {
 async fn a_write_answered_503_is_not_sent_again() {
     let (client, hub) = spawn(vec![503, 503]).await;
     let err = client
-        .upload_channel_file("c", &FilePart::new("a", vec![1]), false)
+        .upload_channel_file::<serde_json::Value>("c", &FilePart::new("a", vec![1]), false)
         .await
         .unwrap_err();
     assert!(
