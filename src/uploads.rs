@@ -8,7 +8,6 @@ use serde_json::json;
 
 use crate::client::{encode, Body, Client};
 use crate::error::{Error, Result};
-use crate::generated::types::{AttachmentRef, HubLanguagePack, HubTheme, SoundboardClip, Sticker};
 
 /// A file to send in a form.
 #[derive(Clone, Debug)]
@@ -37,34 +36,41 @@ impl FilePart {
 
 const ZIP: &str = "application/zip";
 
+/// Each method answers as `T`: the generated type (`HubTheme`, `HubLanguagePack`,
+/// `AttachmentRef`, `Sticker`, `SoundboardClip`) to read the answer, or
+/// `serde_json::Value` to relay it as the hub sent it.
 impl Client {
     /// `POST /hub/themes`: saves a `.wavvontheme` package as a new theme, not in use.
-    pub async fn create_hub_theme(&self, package: &[u8]) -> Result<HubTheme> {
+    pub async fn create_hub_theme<T: DeserializeOwned>(&self, package: &[u8]) -> Result<T> {
         self.send_body(Method::POST, "/hub/themes", raw(ZIP, package))
             .await
     }
 
     /// `PUT /hub/themes/{id}`: replaces a theme's package (the editor's Publish).
-    pub async fn replace_hub_theme(&self, id: &str, package: &[u8]) -> Result<HubTheme> {
+    pub async fn replace_hub_theme<T: DeserializeOwned>(
+        &self,
+        id: &str,
+        package: &[u8],
+    ) -> Result<T> {
         let path = format!("/hub/themes/{}", encode(id));
         self.send_body(Method::PUT, &path, raw(ZIP, package)).await
     }
 
     /// `PUT /hub/languages`: stores a `.wavvonlang` package, replacing one with
     /// the same code.
-    pub async fn put_hub_language(&self, package: &[u8]) -> Result<HubLanguagePack> {
+    pub async fn put_hub_language<T: DeserializeOwned>(&self, package: &[u8]) -> Result<T> {
         self.send_body(Method::PUT, "/hub/languages", raw(ZIP, package))
             .await
     }
 
     /// `POST /channels/{channel_id}/upload`: one attachment, to claim through
     /// `attachment_ids`. `as_file` keeps an image as it is, as a download.
-    pub async fn upload_channel_file(
+    pub async fn upload_channel_file<T: DeserializeOwned>(
         &self,
         channel_id: &str,
         file: &FilePart,
         as_file: bool,
-    ) -> Result<AttachmentRef> {
+    ) -> Result<T> {
         let mut form = Multipart::new().file("file", file)?;
         if as_file {
             form = form.text("as_file", "true");
@@ -74,12 +80,12 @@ impl Client {
     }
 
     /// `POST /stickers/packs/{pack_id}/stickers` with an image file.
-    pub async fn add_sticker_to_pack(
+    pub async fn add_sticker_to_pack<T: DeserializeOwned>(
         &self,
         pack_id: &str,
         file: &FilePart,
         name: Option<&str>,
-    ) -> Result<Sticker> {
+    ) -> Result<T> {
         let mut form = Multipart::new();
         if let Some(name) = name {
             form = form.text("name", name);
@@ -91,7 +97,11 @@ impl Client {
 
     /// `POST /stickers/packs/{pack_id}/stickers` with the hash of a copy this
     /// hub already holds, which then counts as the hub's own.
-    pub async fn copy_sticker_to_pack(&self, pack_id: &str, sha256: &str) -> Result<Sticker> {
+    pub async fn copy_sticker_to_pack<T: DeserializeOwned>(
+        &self,
+        pack_id: &str,
+        sha256: &str,
+    ) -> Result<T> {
         let path = format!("/stickers/packs/{}/stickers", encode(pack_id));
         self.send_body(
             Method::POST,
@@ -102,12 +112,12 @@ impl Client {
     }
 
     /// `POST /soundboard`: a clip, Opus in Ogg, within the hub's limits.
-    pub async fn create_soundboard_sound(
+    pub async fn create_soundboard_sound<T: DeserializeOwned>(
         &self,
         name: &str,
         emoji: Option<&str>,
         audio: &FilePart,
-    ) -> Result<SoundboardClip> {
+    ) -> Result<T> {
         let mut form = Multipart::new().text("name", name);
         if let Some(emoji) = emoji {
             form = form.text("emoji", emoji);
