@@ -112,7 +112,7 @@ async fn join(hub: &str, owner: &Client) -> Result<Client, Box<dyn std::error::E
         .await?
         .into_inner();
     let opts = ConnectOptions {
-        invite_code: invite.code,
+        invite_code: Some(invite.code),
         ..Default::default()
     };
     Ok(Client::connect(hub, identity, opts).await?)
@@ -150,8 +150,8 @@ async fn main() -> Out {
             .into_inner();
         channels
             .iter()
-            .find(|c| c.name.as_deref() == Some(name.as_str()))
-            .and_then(|c| c.id.clone())
+            .find(|c| c.name == name)
+            .map(|c| c.id.clone())
             .ok_or("created voice channel is not listed")?
     };
 

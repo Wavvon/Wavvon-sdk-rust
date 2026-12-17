@@ -489,95 +489,7 @@ impl Client {
         Fut: Future<Output = std::result::Result<generated::ResponseValue<T>, generated::Error<E>>>,
         E: std::fmt::Debug,
     {
-        let policy = self.retry_policy();
-        let mut reauthed = false;
-        let mut last = String::new();
-        let mut answer = None;
-        let sent = Arc::new(std::sync::Mutex::new(None));
-        for attempt in 0..policy.max_attempts {
-            let used = self.token();
-            let outcome = SENT_METHOD.scope(sent.clone(), f(self.rest())).await;
-            let method = sent.lock().unwrap_or_else(|e| e.into_inner()).take();
-            let repeat =
-                |status: Option<u16>| method.as_ref().is_none_or(|m| may_repeat(m, "", status));
-            let (status, detail) = match outcome {
-                Ok(v) => return Ok(v),
-                Err(generated::Error::ErrorResponse(rv)) => {
-                    (rv.status().as_u16(), format!("{:?}", rv.into_inner()))
-                }
-                Err(generated::Error::UnexpectedResponse(resp)) => {
-                    let status = resp.status();
-                    if status.is_success() {
-                        return Err(Error::Decode(format!("unexpected success status {status}")));
-                    }
-                    (status.as_u16(), resp.text().await.unwrap_or_default())
-                }
-                Err(generated::Error::InvalidRequest(m) | generated::Error::Custom(m)) => {
-                    return Err(Error::Request(m))
-                }
-                Err(generated::Error::InvalidResponsePayload(_, e)) => {
-                    return Err(Error::Decode(e.to_string()))
-                }
-                Err(
-                    generated::Error::CommunicationError(e)
-                    | generated::Error::ResponseBodyError(e)
-                    | generated::Error::InvalidUpgrade(e),
-                ) => {
-                    if e.is_builder() {
-                        return Err(Error::Request(e.to_string()));
-                    }
-                    last = e.to_string();
-                    answer = None;
-                    if !repeat(None) {
-                        return Err(Error::Transient {
-                            attempts: attempt + 1,
-                            last,
-                            answer,
-                        });
-                    }
-                    self.backoff(attempt).await;
-                    continue;
-                }
-            };
-            match classify(status) {
-                Verdict::Answer => {
-                    return Err(Error::Status {
-                        status,
-                        body: detail,
-                    })
-                }
-                Verdict::Reauth if !reauthed => {
-                    reauthed = true;
-                    self.reauth(used).await?;
-                }
-                Verdict::Reauth => {
-                    return Err(Error::Status {
-                        status,
-                        body: detail,
-                    })
-                }
-                Verdict::Retry => {
-                    last = not_now(status, &detail);
-                    answer = Some(HubResponse {
-                        status,
-                        body: detail.into_bytes(),
-                    });
-                    if !repeat(Some(status)) {
-                        return Err(Error::Transient {
-                            attempts: attempt + 1,
-                            last,
-                            answer,
-                        });
-                    }
-                    self.backoff(attempt).await;
-                }
-            }
-        }
-        Err(Error::Transient {
-            attempts: policy.max_attempts,
-            last,
-            answer,
-        })
+        call_generated(self.retry_policy(), &self.inner.api, Some(self), f).await
     }
 
     async fn backoff(&self, attempt: u32) {
@@ -1417,4 +1329,109 @@ impl HubResponse {
         }
         serde_json::from_slice(&self.body).map_err(|e| Error::Decode(e.to_string()))
     }
+}
+
+/// The retry loop behind [`Client::call`] and [`crate::PublicClient::call`].
+/// With no session a 401 is an answer like any other 4xx.
+pub(crate) async fn call_generated<T, E, F, Fut>(
+    policy: &RetryPolicy,
+    api: &generated::Client,
+    session: Option<&Client>,
+    f: F,
+) -> Result<generated::ResponseValue<T>>
+where
+    F: Fn(generated::Client) -> Fut,
+    Fut: Future<Output = std::result::Result<generated::ResponseValue<T>, generated::Error<E>>>,
+    E: std::fmt::Debug,
+{
+    let mut reauthed = false;
+    let mut last = String::new();
+    let mut answer = None;
+    let sent = Arc::new(std::sync::Mutex::new(None));
+    for attempt in 0..policy.max_attempts {
+        let used = session.and_then(Client::token);
+        let outcome = SENT_METHOD.scope(sent.clone(), f(api.clone())).await;
+        let method = sent.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let repeat =
+            |status: Option<u16>| method.as_ref().is_none_or(|m| may_repeat(m, "", status));
+        let (status, detail) = match outcome {
+            Ok(v) => return Ok(v),
+            Err(generated::Error::ErrorResponse(rv)) => {
+                (rv.status().as_u16(), format!("{:?}", rv.into_inner()))
+            }
+            Err(generated::Error::UnexpectedResponse(resp)) => {
+                let status = resp.status();
+                if status.is_success() {
+                    return Err(Error::Decode(format!("unexpected success status {status}")));
+                }
+                (status.as_u16(), resp.text().await.unwrap_or_default())
+            }
+            Err(generated::Error::InvalidRequest(m) | generated::Error::Custom(m)) => {
+                return Err(Error::Request(m))
+            }
+            Err(generated::Error::InvalidResponsePayload(_, e)) => {
+                return Err(Error::Decode(e.to_string()))
+            }
+            Err(
+                generated::Error::CommunicationError(e)
+                | generated::Error::ResponseBodyError(e)
+                | generated::Error::InvalidUpgrade(e),
+            ) => {
+                if e.is_builder() {
+                    return Err(Error::Request(e.to_string()));
+                }
+                last = e.to_string();
+                answer = None;
+                if !repeat(None) {
+                    return Err(Error::Transient {
+                        attempts: attempt + 1,
+                        last,
+                        answer,
+                    });
+                }
+                tokio::time::sleep(policy.delay(attempt)).await;
+                continue;
+            }
+        };
+        match classify(status) {
+            Verdict::Answer => {
+                return Err(Error::Status {
+                    status,
+                    body: detail,
+                })
+            }
+            Verdict::Reauth if !reauthed && session.is_some() => {
+                reauthed = true;
+                if let Some(client) = session {
+                    client.reauth(used).await?;
+                }
+            }
+            Verdict::Reauth => {
+                return Err(Error::Status {
+                    status,
+                    body: detail,
+                })
+            }
+            Verdict::Retry => {
+                last = not_now(status, &detail);
+                answer = Some(HubResponse {
+                    status,
+                    body: detail.into_bytes(),
+                });
+                if !repeat(Some(status)) {
+                    return Err(Error::Transient {
+                        attempts: attempt + 1,
+                        last,
+                        answer,
+                    });
+                }
+                tokio::time::sleep(policy.delay(attempt)).await;
+            }
+        }
+    }
+    Err(Error::Transient {
+        attempts: policy.max_attempts,
+        last,
+        answer,
+    })
 }

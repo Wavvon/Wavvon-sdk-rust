@@ -96,7 +96,7 @@ async fn serve(script: Arc<Mutex<Script>>) -> String {
                             respond(
                                 &mut sock,
                                 200,
-                                r#"{"id":"m1","channel_id":"c","sender":"s","content":"hi","created_at":1}"#,
+                                r#"{"id":"m1","channel_id":"c","sender":"s","sender_name":null,"content":"hi","created_at":1,"edited_at":null,"reply_to":null,"reply_count":0,"attachments":[],"components":[],"embeds":[],"reactions":[]}"#,
                             )
                             .await
                         }

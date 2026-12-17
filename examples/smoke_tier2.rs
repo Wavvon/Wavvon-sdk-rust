@@ -584,10 +584,8 @@ async fn main() -> Result<(), E> {
             .into_inner();
         let channel = channels
             .iter()
-            .find(|c| {
-                c.is_category != Some(true) && c.channel_type.as_deref().unwrap_or("text") == "text"
-            })
-            .and_then(|c| c.id.clone())
+            .find(|c| !c.is_category && c.channel_type == "text")
+            .map(|c| c.id.clone())
             .ok_or("no text channel")?;
         stream.sender().subscribe(&channel).await?;
         let stream_a = open_socket(a).await?;
