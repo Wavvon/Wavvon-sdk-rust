@@ -22,8 +22,10 @@ same. Run `rustup update stable` first; toolchain skew breaks clippy.
   A spec gap belongs in Wavvon-docs, not in a new patch here. `src/uploads.rs` carries those six by hand as typed
   `Client` methods (body held in memory, so a 401 or 429 resends it); `tests/uploads_flow.rs`.
 - `src/session.rs`: the bearer token shared with the generated client (its pre-hook), and its `ClientHooks::exec`
-  (generated with `HooksMode::Expected`), which keeps a 2xx body when `call_json` asks: `call_json` returns the answer
-  as the hub sent it, for relaying clients that must not refuse a hub older or newer than the spec.
+  (generated with `HooksMode::Expected`), which keeps each answer's status and body for the length of a call:
+  `call_json` returns a 2xx answer as the hub sent it, `call_raw` any answer as status and bytes, and `call` puts a
+  declared refusal's own words in `Error::Status`. For relaying clients that must not refuse a hub older or newer than
+  the spec, nor change what it said.
 - `src/client.rs`, `src/ws.rs`: session, retry, re-auth, paging, registration, the WebSocket task. `call_generated` is the one retry loop behind `Client::call` and `PublicClient::call`.
 - `src/auth.rs`, `src/webhooks.rs`: thin wrappers over `wavvon-identity` (Wavvon-server `crates/identity`,
   Apache-2.0 since 2026-10-18, a git dependency pinned by rev until it is on crates.io) for the signing bytes, the

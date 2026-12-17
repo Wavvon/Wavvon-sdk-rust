@@ -509,6 +509,47 @@ impl Client {
         call_json_generated(self.retry_policy(), &self.inner.api, Some(self), f).await
     }
 
+    /// [`Client::call`], with whatever the hub answered as status and bytes:
+    /// a 2xx, a refusal in the hub's own words, or the last 429 or 5xx once
+    /// the retries are spent. An error only when nothing answered (or a
+    /// re-login failed). For a program that relays answers to a person.
+    pub async fn call_raw<T, E, F, Fut>(&self, f: F) -> Result<HubResponse>
+    where
+        F: Fn(generated::Client) -> Fut,
+        Fut: Future<Output = std::result::Result<generated::ResponseValue<T>, generated::Error<E>>>,
+        E: std::fmt::Debug,
+    {
+        let sink = Arc::new(std::sync::Mutex::new(None));
+        let typed = crate::session::RAW_ANSWER
+            .scope(
+                sink.clone(),
+                call_generated(self.retry_policy(), &self.inner.api, Some(self), f),
+            )
+            .await;
+        let raw = sink.lock().unwrap_or_else(|e| e.into_inner()).take();
+        match (typed, raw) {
+            (Ok(_) | Err(Error::Decode(_)), Some((status, body))) => {
+                Ok(HubResponse { status, body })
+            }
+            (Ok(_), None) => Ok(HubResponse {
+                status: 204,
+                body: Vec::new(),
+            }),
+            (Err(Error::Status { status, body }), _) => Ok(HubResponse {
+                status,
+                body: body.into_bytes(),
+            }),
+            (
+                Err(Error::Transient {
+                    answer: Some(answer),
+                    ..
+                }),
+                _,
+            ) => Ok(answer),
+            (Err(e), _) => Err(e),
+        }
+    }
+
     /// One request with the retry rules. A 429 or 5xx never comes back as an
     /// answer; a 401 on an authenticated call re-authenticates once.
     pub(crate) async fn execute(

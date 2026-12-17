@@ -339,3 +339,43 @@ async fn a_transient_error_keeps_what_the_hub_said() {
         "{err:?}"
     );
 }
+
+async fn raw_write(client: &Client) -> wavvon_sdk::Result<wavvon_sdk::HubResponse> {
+    client
+        .call_raw(|api| async move {
+            api.create_channel_message()
+                .channel_id("c")
+                .body_map(|b| b.content("hi"))
+                .send()
+                .await
+        })
+        .await
+}
+
+#[tokio::test]
+async fn call_raw_hands_back_any_answer_and_fails_only_without_one() {
+    let (client, _) = setup(&[Reply::Status(200)]).await;
+    let answer = raw_write(&client).await.unwrap();
+    assert_eq!(answer.status, 200);
+    assert!(String::from_utf8_lossy(&answer.body).contains("\"content\":\"hi\""));
+    for status in [403, 502] {
+        let (client, script) = setup(&[Reply::Status(status); 4]).await;
+        let answer = raw_write(&client).await.unwrap();
+        assert_eq!(
+            (answer.status, answer.body.as_slice()),
+            (status, &b"{}"[..])
+        );
+        assert_eq!(seen(&script), 1);
+    }
+    let (client, script) = setup(&[
+        Reply::Status(429),
+        Reply::Status(429),
+        Reply::Status(429),
+        Reply::Status(429),
+    ])
+    .await;
+    assert_eq!(raw_write(&client).await.unwrap().status, 429);
+    assert_eq!(seen(&script), 4);
+    let (client, _) = setup(&[Reply::Drop; 4]).await;
+    assert!(raw_write(&client).await.is_err());
+}
