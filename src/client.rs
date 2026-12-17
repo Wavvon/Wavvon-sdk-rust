@@ -507,7 +507,18 @@ impl Client {
         authed: bool,
     ) -> Result<reqwest::Response> {
         let auth = if authed { Auth::Session } else { Auth::None };
-        self.execute_at(&self.inner.base, method, path, query, body, auth)
+        self.execute_at(&self.inner.base, method, path, query, body.into(), auth)
+            .await
+    }
+
+    /// One authenticated request to this hub with any body, under the retry rules.
+    pub(crate) async fn execute_body(
+        &self,
+        method: Method,
+        path: &str,
+        body: Body<'_>,
+    ) -> Result<reqwest::Response> {
+        self.execute_at(&self.inner.base, method, path, &[], body, Auth::Session)
             .await
     }
 
@@ -519,7 +530,7 @@ impl Client {
         method: Method,
         path: &str,
         query: &[(&str, String)],
-        body: Option<&Value>,
+        body: Body<'_>,
         auth: Auth<'_>,
     ) -> Result<reqwest::Response> {
         let authed = matches!(auth, Auth::Session);
@@ -540,8 +551,18 @@ impl Client {
                     }
                 }
             }
-            if let Some(b) = body {
-                req = req.json(b);
+            match body {
+                Body::None => {}
+                Body::Json(b) => req = req.json(b),
+                Body::Raw {
+                    content_type,
+                    bytes,
+                } => {
+                    req = req
+                        .header(reqwest::header::CONTENT_TYPE, content_type)
+                        .timeout(UNBOUNDED)
+                        .body(bytes.to_vec());
+                }
             }
             match req.send().await {
                 Err(e) if e.is_builder() => return Err(Error::Request(e.to_string())),
@@ -718,7 +739,7 @@ impl Client {
         let mut last = Error::Request(format!("cannot learn the public key of {auth_base}"));
         for path in ["/info", "/farm/info"] {
             let resp = self
-                .execute_at(auth_base, Method::GET, path, &[], None, Auth::None)
+                .execute_at(auth_base, Method::GET, path, &[], Body::None, Auth::None)
                 .await?;
             if !resp.status().is_success() {
                 last = Error::Status {
@@ -746,7 +767,14 @@ impl Client {
     async fn admit_farm_token(&self, token: &str) -> Result<()> {
         let base = &self.inner.base;
         let probe = self
-            .execute_at(base, Method::GET, "/me", &[], None, Auth::Bearer(token))
+            .execute_at(
+                base,
+                Method::GET,
+                "/me",
+                &[],
+                Body::None,
+                Auth::Bearer(token),
+            )
             .await?;
         if probe.status().is_success() {
             return Ok(());
@@ -765,7 +793,7 @@ impl Client {
                 Method::POST,
                 &format!("/join/{}", encode(code)),
                 &[],
-                None,
+                Body::None,
                 Auth::Bearer(token),
             )
             .await?;
@@ -796,7 +824,7 @@ impl Client {
                     Method::POST,
                     "/auth/challenge",
                     &[],
-                    Some(&json!({ "public_key": pubkey })),
+                    Body::Json(&json!({ "public_key": pubkey })),
                     Auth::None,
                 )
                 .await?;
@@ -843,7 +871,7 @@ impl Client {
                     Method::POST,
                     "/auth/verify",
                     &[],
-                    Some(&body),
+                    Body::Json(&body),
                     Auth::None,
                 )
                 .await?;
@@ -1283,6 +1311,23 @@ pub(crate) async fn ok_or_status(resp: reqwest::Response) -> Result<reqwest::Res
         status,
         body: resp.text().await.unwrap_or_default(),
     })
+}
+
+/// A request body. A raw one is held in memory, so it can be sent again.
+#[derive(Clone, Copy)]
+pub(crate) enum Body<'a> {
+    None,
+    Json(&'a Value),
+    Raw {
+        content_type: &'a str,
+        bytes: &'a [u8],
+    },
+}
+
+impl<'a> From<Option<&'a Value>> for Body<'a> {
+    fn from(body: Option<&'a Value>) -> Self {
+        body.map_or(Body::None, Body::Json)
+    }
 }
 
 /// Longer than any upload; reqwest has no "no timeout" per request, only the

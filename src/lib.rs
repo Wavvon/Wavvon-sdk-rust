@@ -38,6 +38,7 @@ pub mod retry;
 pub mod rotation;
 pub mod session;
 pub mod store;
+pub mod uploads;
 #[cfg(feature = "voice")]
 pub mod voice;
 pub mod webhooks;
@@ -61,3 +62,4 @@ pub use pow::SecurityProof;
 pub use rotation::HubKeyRotation;
 pub use session::AuthSession;
 pub use store::{MemoryStore, StateStore};
+pub use uploads::FilePart;
