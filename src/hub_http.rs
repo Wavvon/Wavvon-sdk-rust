@@ -167,6 +167,24 @@ impl PublicClient {
     }
 }
 
+impl PublicClient {
+    /// [`PublicClient::call`], with the 2xx answer as the hub sent it; see
+    /// [`Client::call_json`](crate::Client::call_json).
+    pub async fn call_json<T, E, F, Fut>(&self, f: F) -> Result<serde_json::Value>
+    where
+        F: Fn(crate::generated::Client) -> Fut,
+        Fut: std::future::Future<
+            Output = std::result::Result<
+                crate::generated::ResponseValue<T>,
+                crate::generated::Error<E>,
+            >,
+        >,
+        E: std::fmt::Debug,
+    {
+        crate::client::call_json_generated(&self.retry, &self.api, None, f).await
+    }
+}
+
 /// `GET /info`, read afresh: a hub's name, key and capabilities before joining it.
 pub async fn hub_info(
     hub: &str,

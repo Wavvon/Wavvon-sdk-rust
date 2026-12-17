@@ -496,6 +496,19 @@ impl Client {
         tokio::time::sleep(self.inner.retry.delay(attempt)).await;
     }
 
+    /// [`Client::call`], with the 2xx answer as the hub sent it: every field
+    /// kept, and no refusal when it does not match the generated type (an
+    /// older hub missing a field, a newer one with an enum value the spec does
+    /// not list). For a program that relays answers rather than reads them.
+    pub async fn call_json<T, E, F, Fut>(&self, f: F) -> Result<Value>
+    where
+        F: Fn(generated::Client) -> Fut,
+        Fut: Future<Output = std::result::Result<generated::ResponseValue<T>, generated::Error<E>>>,
+        E: std::fmt::Debug,
+    {
+        call_json_generated(self.retry_policy(), &self.inner.api, Some(self), f).await
+    }
+
     /// One request with the retry rules. A 429 or 5xx never comes back as an
     /// answer; a 401 on an authenticated call re-authenticates once.
     pub(crate) async fn execute(
@@ -1373,6 +1386,33 @@ impl HubResponse {
             });
         }
         serde_json::from_slice(&self.body).map_err(|e| Error::Decode(e.to_string()))
+    }
+}
+
+/// [`call_generated`] keeping the 2xx body as sent; see [`Client::call_json`].
+pub(crate) async fn call_json_generated<T, E, F, Fut>(
+    policy: &RetryPolicy,
+    api: &generated::Client,
+    session: Option<&Client>,
+    f: F,
+) -> Result<Value>
+where
+    F: Fn(generated::Client) -> Fut,
+    Fut: Future<Output = std::result::Result<generated::ResponseValue<T>, generated::Error<E>>>,
+    E: std::fmt::Debug,
+{
+    let sink = Arc::new(std::sync::Mutex::new(None));
+    let typed = crate::session::RAW_ANSWER
+        .scope(sink.clone(), call_generated(policy, api, session, f))
+        .await;
+    let raw = sink.lock().unwrap_or_else(|e| e.into_inner()).take();
+    match (typed, raw) {
+        (Ok(_) | Err(Error::Decode(_)), Some((_, body))) if body.is_empty() => Ok(Value::Null),
+        (Ok(_) | Err(Error::Decode(_)), Some((_, body))) => {
+            serde_json::from_slice(&body).map_err(|e| Error::Decode(e.to_string()))
+        }
+        (Ok(_), None) => Ok(Value::Null),
+        (Err(e), _) => Err(e),
     }
 }
 
