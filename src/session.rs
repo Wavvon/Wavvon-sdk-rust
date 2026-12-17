@@ -59,3 +59,38 @@ pub struct AuthSession {
     /// device this is the master's key, not the device's.
     pub canonical_pubkey: String,
 }
+
+tokio::task_local! {
+    /// Set by `call_json` around one attempt: the 2xx answer's status and body,
+    /// as the hub sent them.
+    pub(crate) static RAW_ANSWER: std::sync::Arc<std::sync::Mutex<Option<(u16, Vec<u8>)>>>;
+}
+
+impl progenitor_client::ClientHooks<Session> for crate::generated::Client {
+    /// Sends the request; when a raw answer is wanted, keeps the body and
+    /// hands the generated code an identical response rebuilt from it.
+    async fn exec(
+        &self,
+        request: reqwest::Request,
+        _info: &progenitor_client::OperationInfo,
+    ) -> reqwest::Result<reqwest::Response> {
+        use progenitor_client::ClientInfo;
+        let resp = self.client().execute(request).await?;
+        let Ok(sink) = RAW_ANSWER.try_with(std::sync::Arc::clone) else {
+            return Ok(resp);
+        };
+        let status = resp.status();
+        let version = resp.version();
+        let headers = resp.headers().clone();
+        let body = resp.bytes().await?;
+        if status.is_success() {
+            *sink.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((status.as_u16(), body.to_vec()));
+        }
+        let mut rebuilt = http::Response::new(body);
+        *rebuilt.status_mut() = status;
+        *rebuilt.version_mut() = version;
+        *rebuilt.headers_mut() = headers;
+        Ok(reqwest::Response::from(rebuilt))
+    }
+}

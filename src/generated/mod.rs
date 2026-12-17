@@ -54133,7 +54133,13 @@ impl ClientInfo<crate::session::Session> for Client {
         &self.inner
     }
 }
-impl ClientHooks<crate::session::Session> for &Client {}
+const _: () = {
+    #[allow(dead_code)]
+    fn assert_client_hooks()
+    where
+        Client: ClientHooks<crate::session::Session>,
+    {}
+};
 impl Client {
     /**Realtime WebSocket endpoint
 

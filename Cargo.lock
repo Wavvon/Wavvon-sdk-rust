@@ -2956,6 +2956,7 @@ dependencies = [
  "futures",
  "hex",
  "hmac 0.13.0",
+ "http",
  "ogg",
  "progenitor-client",
  "rand 0.10.3",

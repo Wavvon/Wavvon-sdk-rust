@@ -122,3 +122,53 @@ fn a_url_that_is_not_http_is_refused() {
         Err(Error::Url(_))
     ));
 }
+
+async fn spawn_old_hub() -> String {
+    let app = Router::new().route(
+        "/info",
+        get(|| async {
+            Json(json!({
+                "name": "Old", "public_key": "cd".repeat(32), "capabilities": [],
+                "challenge_mode": "captcha", "something_new": { "a": 1 }
+            }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    url
+}
+
+#[tokio::test]
+async fn an_answer_outside_the_spec_is_refused_typed_and_kept_whole_as_json() {
+    let url = spawn_old_hub().await;
+    assert!(matches!(
+        hub_info(&url, &opts(1)).await,
+        Err(Error::Decode(_))
+    ));
+    let client = PublicClient::new(&url, &opts(1)).unwrap();
+    let info = client
+        .call_json(|api| async move { api.get_info().send().await })
+        .await
+        .unwrap();
+    assert_eq!(info["name"], "Old");
+    assert_eq!(info["challenge_mode"], "captcha");
+    assert_eq!(info["something_new"]["a"], 1);
+}
+
+#[tokio::test]
+async fn call_json_keeps_the_typed_errors() {
+    let (url, mock) = spawn(0).await;
+    let client = PublicClient::new(&url, &opts(3)).unwrap();
+    let err = client
+        .call_json(|api| async move { api.list_channels().send().await })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Status { status: 401, .. }), "{err:?}");
+    assert_eq!(mock.logins.load(Ordering::SeqCst), 0);
+    let info = client
+        .call_json(|api| async move { api.get_info().send().await })
+        .await
+        .unwrap();
+    assert_eq!(info["a_field_from_a_newer_hub"], 1);
+}

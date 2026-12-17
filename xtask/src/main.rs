@@ -8,7 +8,7 @@ use std::process::Command;
 
 use quote::quote;
 
-use progenitor::{GenerationSettings, Generator, InterfaceStyle};
+use progenitor::{GenerationSettings, Generator, HooksMode, InterfaceStyle};
 
 fn git(docs: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -59,7 +59,8 @@ fn main() {
     settings
         .with_interface(InterfaceStyle::Builder)
         .with_inner_type(quote!(crate::session::Session))
-        .with_pre_hook_async(quote!(crate::session::attach_bearer));
+        .with_pre_hook_async(quote!(crate::session::attach_bearer))
+        .with_hooks(HooksMode::Expected);
     let mut generator = Generator::new(&settings);
     let tokens = generator.generate_tokens(&spec).expect("progenitor");
     let ast = syn::parse2(tokens).expect("generated code parses");
