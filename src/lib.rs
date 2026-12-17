@@ -56,7 +56,7 @@ pub use dm::{DmMessage, DmPlaintext, Dms, DmsOptions, Via};
 pub use dm_import::{import_desktop_state, DesktopDmState, ImportReport};
 pub use error::{BackupError, DmError, Error, PairingError, Result};
 pub use events::{ClientMessage, Event, HubEvent};
-pub use hub_http::HubCallOptions;
+pub use hub_http::{hub_info, HubCallOptions, PublicClient};
 pub use pow::SecurityProof;
 pub use rotation::HubKeyRotation;
 pub use session::AuthSession;

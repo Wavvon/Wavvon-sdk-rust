@@ -39,7 +39,7 @@ async fn join(hub: &str, owner: &Client) -> Result<Client, Box<dyn std::error::E
         .await?
         .into_inner();
     let opts = ConnectOptions {
-        invite_code: invite.code,
+        invite_code: Some(invite.code),
         ..Default::default()
     };
     Ok(Client::connect(hub, identity, opts).await?)

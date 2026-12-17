@@ -120,3 +120,61 @@ pub(crate) async fn hub_json<T: DeserializeOwned>(
         .await
         .map_err(|e| Error::Decode(e.to_string()))
 }
+
+/// A hub's REST routes with no session: what anyone may read (`/info`,
+/// `/join/{code}`, `/certs/types`, `/hub/languages`) and the admission
+/// challenge of a hub not joined yet. It never logs in, so a route that needs
+/// a member answers 401, as `Error::Status`.
+#[derive(Clone)]
+pub struct PublicClient {
+    api: crate::generated::Client,
+    retry: RetryPolicy,
+}
+
+impl PublicClient {
+    pub fn new(hub: &str, opts: &HubCallOptions) -> Result<Self> {
+        let api = crate::generated::Client::new_with_client(
+            &hub_base(hub)?,
+            opts.client()?,
+            crate::session::Session::default(),
+        );
+        Ok(Self {
+            api,
+            retry: opts.retry.clone(),
+        })
+    }
+
+    /// The generated client. Calls made directly have no retry; wrap them in
+    /// [`PublicClient::call`].
+    pub fn rest(&self) -> crate::generated::Client {
+        self.api.clone()
+    }
+
+    /// Runs a generated call with the SDK's retry rules, as
+    /// [`Client::call`](crate::Client::call) does, without the re-login.
+    pub async fn call<T, E, F, Fut>(&self, f: F) -> Result<crate::generated::ResponseValue<T>>
+    where
+        F: Fn(crate::generated::Client) -> Fut,
+        Fut: std::future::Future<
+            Output = std::result::Result<
+                crate::generated::ResponseValue<T>,
+                crate::generated::Error<E>,
+            >,
+        >,
+        E: std::fmt::Debug,
+    {
+        crate::client::call_generated(&self.retry, &self.api, None, f).await
+    }
+}
+
+/// `GET /info`, read afresh: a hub's name, key and capabilities before joining it.
+pub async fn hub_info(
+    hub: &str,
+    opts: &HubCallOptions,
+) -> Result<crate::generated::types::HubInfo> {
+    let client = PublicClient::new(hub, opts)?;
+    Ok(client
+        .call(|api| async move { api.get_info().send().await })
+        .await?
+        .into_inner())
+}
