@@ -1,7 +1,7 @@
 //! An echo program over end-to-end encrypted DMs: whoever writes to it gets
 //! their own text back, encrypted. Shows the three things a DM program does:
-//! publish its DH key, learn of new messages from `dm` events, read them with
-//! `poll`.
+//! publish its device key (and keep the device's lists fresh), learn of new
+//! messages from `dm` events, read them with `poll`.
 //!
 //!   WAVVON_HUB=http://localhost:3000 WAVVON_SEED=<64 hex> [WAVVON_INVITE=code] \
 //!   cargo run --example dm_echo
@@ -17,8 +17,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let client = Client::connect(&std::env::var("WAVVON_HUB")?, identity, opts).await?;
     let dms = client.dms();
-    // Without a published key nobody can encrypt to this program.
-    client.publish_dh_key().await?;
+    // Without a published device key nobody can encrypt to this program.
+    // `start` also reports the device seen now and every 24 hours.
+    let devices = client.devices();
+    devices.start().await?;
     println!("echoing DMs as {}", client.public_key());
 
     // Start from now: whatever is already there is not echoed.
@@ -29,7 +31,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let me = client.public_key();
     let mut events = client.events(EventsOptions::default());
     loop {
-        let conv = match events.next().await.ok_or("event stream ended")?? {
+        let event = events.next().await.ok_or("event stream ended")??;
+        // `dm_devices_changed` drops the cached device list of that master.
+        devices.handle_event(&event).await;
+        let conv = match event {
             Event::Dm {
                 conversation_id, ..
             } => conversation_id,

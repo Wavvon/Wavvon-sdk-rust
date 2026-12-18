@@ -72,11 +72,14 @@ async fn main() -> Out {
         c.public_key()
     );
 
-    a.publish_dh_key().await?;
-    b.publish_dh_key().await?;
-    assert!(
-        !b.publish_dh_key().await?,
-        "a second publish must be a no-op"
+    a.devices().start().await?;
+    b.devices().start().await?;
+    let first = b.devices().own_key()?.device_id;
+    b.devices().ensure_published().await?;
+    assert_eq!(
+        b.devices().own_key()?.device_id,
+        first,
+        "a second publish keeps the device"
     );
 
     let mut b_events = b.events(EventsOptions::default());
@@ -89,11 +92,11 @@ async fn main() -> Out {
     })
     .await?;
 
-    // No key published by C: encrypting to it is refused, never downgraded.
+    // No device published by C: encrypting to it is refused, never downgraded.
     let to_c = a.dms().create_conversation(&c.public_key()).await?;
     match a.dms().send_text(&to_c.id, "secret").await {
-        Err(Error::RecipientHasNoKey { .. }) => println!("no DH key: refused, nothing sent"),
-        other => return Err(format!("expected RecipientHasNoKey, got {other:?}").into()),
+        Err(Error::RecipientHasNoDevices { .. }) => println!("no device: refused, nothing sent"),
+        other => return Err(format!("expected RecipientHasNoDevices, got {other:?}").into()),
     }
     assert!(
         a.dms()

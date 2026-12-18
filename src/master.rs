@@ -2,7 +2,6 @@
 //! off it (the DM DH scalar, the prefs blob key).
 
 use ed25519_dalek::SigningKey;
-use sha2::{Digest, Sha512};
 
 use crate::error::{Error, Result};
 
@@ -26,27 +25,6 @@ pub fn master_public_key(entropy: &[u8; 32]) -> Result<String> {
 /// The Ed25519 public key (hex) of a signing seed.
 pub fn public_key_of(seed: &[u8; 32]) -> String {
     hex::encode(SigningKey::from_bytes(seed).verifying_key().to_bytes())
-}
-
-/// The X25519 scalar of a seed (SHA-512, clamped): what an identity uses for
-/// DMs and voice. For the canonical identity this is what pairing hands to a
-/// new device, wrapped.
-pub fn dh_scalar_from_seed(seed: &[u8; 32]) -> [u8; 32] {
-    let hash = Sha512::digest(seed);
-    let mut scalar = [0u8; 32];
-    scalar.copy_from_slice(&hash[..32]);
-    scalar[0] &= 248;
-    scalar[31] &= 127;
-    scalar[31] |= 64;
-    scalar
-}
-
-/// The X25519 public key (hex) for a DH scalar.
-pub fn dh_public_key_of(scalar: &[u8; 32]) -> String {
-    hex::encode(x25519_dalek::x25519(
-        *scalar,
-        x25519_dalek::X25519_BASEPOINT_BYTES,
-    ))
 }
 
 /// HKDF-SHA256 with no salt (an all-zero one of the hash length) and a single

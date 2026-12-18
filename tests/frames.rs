@@ -165,12 +165,16 @@ fn fixtures() -> Vec<(Value, &'static str)> {
             "VoiceRtcAnswer",
         ),
         (
-            json!({"type":"voice_key_received","channel_id":CH,"from_sender_id":2,"from_pubkey":PK,"ciphertext_hex":"00","nonce_hex":"11"}),
+            json!({"type":"voice_key_received","channel_id":CH,"from_sender_id":2,"from_pubkey":PK,"sender_device_id":"aa","recipient_device_id":"bb","ciphertext_hex":"00","nonce_hex":"11"}),
             "VoiceKeyReceived",
         ),
         (
-            json!({"type":"voice_key_request","channel_id":CH,"new_sender_id":4,"new_pubkey":PK}),
+            json!({"type":"voice_key_request","channel_id":CH,"new_sender_id":4,"new_pubkey":PK,"new_device_id":"aa"}),
             "VoiceKeyRequest",
+        ),
+        (
+            json!({"type":"dm_devices_changed","master":PK}),
+            "DmDevicesChanged",
         ),
         (
             json!({"type":"voice_move","target_channel_id":"t","target_channel_name":"Lounge","source_channel_id":null,"event_id":null,"auto":false}),
@@ -282,7 +286,7 @@ fn fixtures() -> Vec<(Value, &'static str)> {
 #[test]
 fn every_frame_decodes_to_its_own_variant() {
     let all = fixtures();
-    assert!(all.len() >= 66, "one fixture per frame type");
+    assert!(all.len() >= 67, "one fixture per frame type");
     let mut types = std::collections::BTreeSet::new();
     for (frame, variant) in all {
         types.insert(frame["type"].as_str().unwrap().to_string());
@@ -295,7 +299,7 @@ fn every_frame_decodes_to_its_own_variant() {
             "{frame} decoded as {dbg}, wanted {variant}"
         );
     }
-    assert_eq!(types.len(), 66);
+    assert_eq!(types.len(), 67);
 }
 
 #[test]
@@ -470,7 +474,10 @@ fn client_messages_serialize_as_the_hub_reads_them() {
             json!({"type":"mini_app_message","app_id":"a","channel_id":"c","payload":"{}","to_pubkey":"p"}),
         ),
         (
-            ClientMessage::VoiceJoin { channel_id: s("c") },
+            ClientMessage::VoiceJoin {
+                channel_id: s("c"),
+                device_record: None,
+            },
             json!({"type":"voice_join","channel_id":"c"}),
         ),
         (
@@ -509,11 +516,12 @@ fn client_messages_serialize_as_the_hub_reads_them() {
                 channel_id: s("c"),
                 bundles: vec![wavvon_sdk::events::VoiceKeyBundle {
                     recipient_pubkey: s("r"),
+                    recipient_device_id: s("d"),
                     ciphertext_hex: s("00"),
                     nonce_hex: s("11"),
                 }],
             },
-            json!({"type":"voice_key_offer","channel_id":"c","bundles":[{"recipient_pubkey":"r","ciphertext_hex":"00","nonce_hex":"11"}]}),
+            json!({"type":"voice_key_offer","channel_id":"c","bundles":[{"recipient_pubkey":"r","recipient_device_id":"d","ciphertext_hex":"00","nonce_hex":"11"}]}),
         ),
         (
             ClientMessage::VoiceWhisperStart {

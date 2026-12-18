@@ -19,6 +19,7 @@ use wavvon_sdk::devices::{
     ensure_self_device_cert, list_device_certs, list_device_revocations, post_device_revocation,
     register_device_cert, revoke_device, EnsureSelfDeviceCert,
 };
+use wavvon_sdk::history::HistoryMessage;
 use wavvon_sdk::home_hub::{
     build_home_hub_list, ensure_home_hub_designation, get_home_hub_designation,
     put_home_hub_designation,
@@ -28,8 +29,7 @@ use wavvon_sdk::identity_wire::{
     PairingStatus, RevocationEntry, SubkeyCert, SubkeyCertSpec,
 };
 use wavvon_sdk::master::{
-    derive_prefs_blob_key, dh_scalar_from_seed, master_public_key, master_seed_from_entropy,
-    public_key_of,
+    derive_prefs_blob_key, master_public_key, master_seed_from_entropy, public_key_of,
 };
 use wavvon_sdk::pairing::{
     approve_pairing, await_pairing_claim, await_pairing_complete, claim_pairing,
@@ -59,6 +59,7 @@ struct Hub {
     offers: HashMap<String, PairingOffer>,
     claims: HashMap<String, PairingClaim>,
     completes: HashMap<String, PairingComplete>,
+    histories: HashMap<String, Vec<u8>>,
     contacts: HashMap<String, (u32, Vec<String>)>,
     requests: Vec<Value>,
     attestations: Vec<(String, String)>,
@@ -321,7 +322,8 @@ async fn pairing_status(
         return Ok(Json(PairingStatus::Complete {
             cert: c.cert.clone(),
             wrapped_blob_key_hex: c.wrapped_blob_key_hex.clone(),
-            wrapped_dh_seed_hex: c.wrapped_dh_seed_hex.clone(),
+            wrapped_history_key_hex: c.wrapped_history_key_hex.clone(),
+            history_sha256: c.history_sha256.clone(),
         }));
     }
     Ok(Json(match hub.claims.get(&token) {
@@ -331,6 +333,27 @@ async fn pairing_status(
         },
         None => PairingStatus::Pending,
     }))
+}
+
+async fn put_history(
+    State(h): State<Shared>,
+    Path(token): Path<String>,
+    body: axum::body::Bytes,
+) -> StatusCode {
+    h.lock().unwrap().histories.insert(token, body.to_vec());
+    StatusCode::OK
+}
+
+// Deleted on read, as the hub does.
+async fn get_history(
+    State(h): State<Shared>,
+    Path(token): Path<String>,
+) -> Result<Vec<u8>, StatusCode> {
+    h.lock()
+        .unwrap()
+        .histories
+        .remove(&token)
+        .ok_or(StatusCode::NOT_FOUND)
 }
 
 async fn put_contacts(
@@ -503,6 +526,10 @@ async fn spawn(caps: &[&str]) -> (String, Shared) {
         .route("/identity/pairing/claim", post(pairing_claim))
         .route("/identity/pairing/complete", post(pairing_complete))
         .route("/identity/pairing/status/{token}", get(pairing_status))
+        .route(
+            "/identity/pairing/history/{token}",
+            post(put_history).get(get_history),
+        )
         .route("/recovery/contacts", put(put_contacts).get(get_contacts))
         .route(
             "/recovery/contacts/{pubkey}",
@@ -743,6 +770,15 @@ async fn pairing_hands_a_new_device_its_cert_dh_key_and_blob_key() {
         ApprovePairing {
             now: 1_700_000_200,
             blob_key: Some(blob_key),
+            history: Some(vec![HistoryMessage {
+                conv_id: "c1".into(),
+                message_id: "m1".into(),
+                sender: "ab".repeat(32),
+                created_at: 5,
+                content: "before you came".into(),
+                attachments: vec![],
+            }]),
+            include_attachments: true,
         },
         &call(),
     )
@@ -753,16 +789,14 @@ async fn pairing_hands_a_new_device_its_cert_dh_key_and_blob_key() {
     let paired = await_pairing_complete(&claimed, &poll()).await.unwrap();
     assert_eq!(paired.cert.signature, cert.signature);
     assert_eq!(paired.blob_key, Some(blob_key));
-    assert_eq!(paired.dh_scalar, Some(dh_scalar_from_seed(&ENTROPY)));
+    let history = paired.history.as_ref().unwrap();
+    assert_eq!(history[0].content, "before you came");
+    assert_eq!(paired.history_error, None);
 
     let device = paired.identity().unwrap();
     assert_eq!(device.public_key_hex(), claimed.subkey_pubkey);
     assert_eq!(device.master_public_key_hex(), cert.master_pubkey);
-    assert_eq!(
-        device.dh_public_key_hex(),
-        Identity::from_seed(ENTROPY).dh_public_key_hex(),
-        "the device agrees on DM keys as the canonical identity"
-    );
+    assert!(!device.holds_master());
 }
 
 #[tokio::test]
@@ -783,7 +817,7 @@ async fn a_pairing_without_a_blob_key_leaves_the_device_to_start_fresh() {
         .unwrap();
     let paired = await_pairing_complete(&claimed, &poll()).await.unwrap();
     assert_eq!(paired.blob_key, None);
-    assert!(paired.dh_scalar.is_some());
+    assert!(paired.history.is_none());
 }
 
 #[test]
@@ -844,7 +878,8 @@ async fn a_hub_cannot_pick_which_identity_a_device_joins() {
             pairing_token: host.offer.pairing_token.clone(),
             cert,
             wrapped_blob_key_hex: String::new(),
-            wrapped_dh_seed_hex: None,
+            wrapped_history_key_hex: None,
+            history_sha256: None,
         },
         &call(),
     )

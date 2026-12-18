@@ -4,20 +4,20 @@
 //   WAVVON_SMOKE_HUB, WAVVON_SMOKE_TS_SDK (path to @wavvon/sdk dist/index.js),
 //   PEER_SEED (this peer's seed, hex), PEER_OTHER (the Rust side's public key)
 //
-// Prints READY once its DH key is published, waits for the Rust side's
+// Prints READY once its device key is published, waits for the Rust side's
 // conversation, reads it and answers, then opens a conversation of its own.
 
 import { pathToFileURL } from "node:url";
 
 const sdk = await import(pathToFileURL(process.env.WAVVON_SMOKE_TS_SDK).href);
-const { WavvonClient, Dms, publishDhKey } = sdk;
+const { WavvonClient } = sdk;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const text = (m) => m.content?.content ?? `ERR(${m.error?.kind ?? ""} ${m.error?.message})`;
 
 const client = new WavvonClient({ hubUrl: process.env.WAVVON_SMOKE_HUB, seed: process.env.PEER_SEED });
 await client.login();
-await publishDhKey(client);
-const dms = new Dms(client);
+await client.devices().start();
+const dms = client.dms();
 const other = process.env.PEER_OTHER;
 console.log("READY");
 

@@ -22,7 +22,7 @@ pub struct HubCallOptions {
 }
 
 impl HubCallOptions {
-    fn client(&self) -> Result<reqwest::Client> {
+    pub(crate) fn client(&self) -> Result<reqwest::Client> {
         match &self.http {
             Some(http) => Ok(http.clone()),
             None => reqwest::Client::builder()
