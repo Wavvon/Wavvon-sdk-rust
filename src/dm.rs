@@ -25,6 +25,7 @@ use crate::store::{get_json, put_json, StateStore};
 const MAX_SKIP: usize = 1000;
 const PLAIN_CACHE: usize = 2048;
 const SEEN_CAP: usize = 4096;
+const ALT_CAP: usize = 3;
 
 /// State shared by every [`Dms`] over one store: one lock so a ratchet is
 /// never advanced by two tasks at once, a cache of what was already
@@ -132,7 +133,7 @@ pub struct Via {
 /// What [`Client::dms`] leaves to the program; see [`Dms::new`].
 #[derive(Clone, Default)]
 pub struct DmsOptions {
-    /// Where ratchet sessions (`dr/<conv>`), pinned DH keys (`dh-pin/<pubkey>`),
+    /// Where ratchet sessions (`dr/<conv>`, `dr-alt/<conv>`), pinned DH keys (`dh-pin/<pubkey>`),
     /// each conversation's pinned peer (`peer/<conv>`) and the program's own
     /// sent plaintext (`own/<message id>`) live. Default: the client's store.
     pub store: Option<Arc<dyn StateStore>>,
@@ -187,6 +188,29 @@ pub(crate) struct DrSession {
     dhs_pub: String,
     dhr: Option<String>,
     mkskipped: HashMap<String, String>,
+}
+
+/// What a conversation keeps besides its current session (`dr/<conv>`), under
+/// `dr-alt/<conv>`. Ratchet state is per device while a person's devices share
+/// the conversation and the static DH key, so a device that joins later starts
+/// its own session. The receiver keeps the sessions it has seen, opens with
+/// whichever one a message came on and replies on the one the newest message
+/// came on; a device that sees it is no longer on the peer's newest session
+/// sets its own aside, so its next send starts one the peer can follow.
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct DrMeta {
+    /// `created_at` of the newest message the current session sent or opened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last: Option<i64>,
+    /// Earlier sessions, most recent first, still readable when a device writes on one.
+    #[serde(default)]
+    alts: Vec<DrSession>,
+}
+
+impl DrMeta {
+    fn is_newer(&self, at: i64) -> bool {
+        self.last.is_none_or(|last| at > last)
+    }
 }
 
 fn h32(s: &str) -> std::result::Result<[u8; 32], DmError> {
@@ -582,6 +606,10 @@ impl Dms {
             self.seal_dr(&c, &me, &plaintext).await?
         };
         let mut sent = self.post_message(conv, &body).await?;
+        {
+            let _guard = self.shared.lock.lock().await;
+            self.touch(conv, sent.created_at)?;
+        }
         // A ratchet cannot read its own output: keep what we sent.
         sent.stashed = put_json(self.store(), &format!("own/{}", sent.id), message).is_ok();
         Ok(sent)
@@ -687,6 +715,11 @@ impl Dms {
             }
             None => {
                 let their = dh::peer_dh_key(&self.key_client, self.store(), &peer).await?;
+                // A new session has carried nothing yet: the send sets when it did.
+                let alts = get_json::<DrMeta>(self.store(), &format!("dr-alt/{}", c.id))?
+                    .map(|m| m.alts)
+                    .unwrap_or_default();
+                self.save_meta(&c.id, &DrMeta { last: None, alts })?;
                 DrSession::initiator(&id.dh_secret(), &their, &c.id, random32())
             }
         };
@@ -843,8 +876,16 @@ impl Dms {
             return Ok(hit.clone());
         }
         if row.sender == me {
-            return get_json::<DmPlaintext>(self.store(), &format!("own/{}", row.id))?
-                .ok_or_else(|| DmError::OwnMessage.into());
+            if let Some(own) = get_json::<DmPlaintext>(self.store(), &format!("own/{}", row.id))? {
+                return Ok(own);
+            }
+            if let Some(env) = row.encrypted_envelope.as_ref() {
+                if env["v"].as_u64() == Some(2) {
+                    let _guard = self.shared.lock.lock().await;
+                    self.other_device_wrote(conv, env, row.created_at)?;
+                }
+            }
+            return Err(DmError::OwnMessage.into());
         }
         let env = row.encrypted_envelope.as_ref().ok_or_else(|| {
             DmError::Malformed("the hub sent an encrypted message without its envelope".into())
@@ -863,7 +904,7 @@ impl Dms {
         let plain = {
             let _guard = self.shared.lock.lock().await;
             let bytes = if env["v"].as_u64() == Some(2) {
-                self.open_dr(conv, env, &row.sender).await?
+                self.open_dr(conv, env, &row.sender, row.created_at).await?
             } else {
                 self.open_v1(conv, env)?
             };
@@ -893,32 +934,163 @@ impl Dms {
         .map_err(|_| DmError::DecryptionFailed.into())
     }
 
-    async fn open_dr(&self, conv: &str, env: &Value, sender: &str) -> Result<Vec<u8>> {
+    fn dr_meta(&self, conv: &str, has_current: bool) -> Result<DrMeta> {
+        if let Some(meta) = get_json::<DrMeta>(self.store(), &format!("dr-alt/{conv}"))? {
+            return Ok(meta);
+        }
+        if !has_current {
+            return Ok(DrMeta::default());
+        }
+        // A session from before this record existed: when it last carried a
+        // message is unknown, so it counts as now and nothing older displaces it.
+        let meta = DrMeta {
+            last: Some(unix_now() as i64),
+            alts: Vec::new(),
+        };
+        self.save_meta(conv, &meta)?;
+        Ok(meta)
+    }
+
+    fn save_meta(&self, conv: &str, meta: &DrMeta) -> Result<()> {
+        put_json(self.store(), &format!("dr-alt/{conv}"), meta)
+    }
+
+    /// Our message at `at` went out on the current session.
+    fn touch(&self, conv: &str, at: i64) -> Result<()> {
+        let mut meta = self.dr_meta(conv, true)?;
+        if meta.is_newer(at) {
+            meta.last = Some(at);
+            self.save_meta(conv, &meta)?;
+        }
+        Ok(())
+    }
+
+    /// `session` carried the newest message: it becomes the one we reply on.
+    fn adopt(
+        &self,
+        conv: &str,
+        session: &DrSession,
+        current: Option<DrSession>,
+        mut alts: Vec<DrSession>,
+        at: i64,
+    ) -> Result<()> {
+        put_json(self.store(), &format!("dr/{conv}"), session)?;
+        if let Some(c) = current {
+            alts.insert(0, c);
+        }
+        alts.truncate(ALT_CAP);
+        self.save_meta(
+            conv,
+            &DrMeta {
+                last: Some(at),
+                alts,
+            },
+        )
+    }
+
+    /// The peer has moved on from the current session (another of our
+    /// devices wrote, or they wrote on a session we do not hold): keep it
+    /// readable but stop sending on it, so the next send starts a session
+    /// they can open.
+    fn set_aside(&self, conv: &str, current: DrSession, mut meta: DrMeta) -> Result<()> {
+        meta.alts.insert(0, current);
+        meta.alts.truncate(ALT_CAP);
+        self.save_meta(conv, &meta)?;
+        Ok(self.store().delete(&format!("dr/{conv}"))?)
+    }
+
+    fn other_device_wrote(&self, conv: &str, env: &Value, at: i64) -> Result<()> {
+        let Some(current) = get_json::<DrSession>(self.store(), &format!("dr/{conv}"))? else {
+            return Ok(());
+        };
+        // Our own chain carries our current ratchet key: that is this device.
+        if env["dh_pubkey_hex"].as_str() == Some(current.dhs_pub.as_str()) {
+            return Ok(());
+        }
+        let meta = self.dr_meta(conv, true)?;
+        if meta.is_newer(at) {
+            self.set_aside(conv, current, meta)?;
+        }
+        Ok(())
+    }
+
+    async fn open_dr(&self, conv: &str, env: &Value, sender: &str, at: i64) -> Result<Vec<u8>> {
         let key = format!("dr/{conv}");
+        let current = get_json::<DrSession>(self.store(), &key)?;
+        let mut meta = self.dr_meta(conv, current.is_some())?;
+        let newer = meta.is_newer(at);
         let dh_pub = env["dh_pubkey_hex"].as_str().unwrap_or_default();
-        let mut session = match get_json::<DrSession>(self.store(), &key)? {
-            Some(s) => s,
-            None => {
-                // First inbound message of a conversation this side never
-                // sent in: responder-init from the sender's published key.
-                let their = dh::peer_dh_key(&self.key_client, self.store(), sender).await?;
-                DrSession::responder(
-                    &self.client.identity().dh_secret(),
-                    &their,
-                    conv,
-                    dh_pub,
-                    random32(),
-                )?
+        let index = u32_field(env, "message_index")?;
+        let prev = env["prev_count"].as_u64().unwrap_or(0) as u32;
+        let ct = hex_field(env, "ciphertext_hex")?;
+        let mut failure: Option<DmError> = None;
+        let mut attempt = |mut s: DrSession| match s.open(dh_pub, index, prev, &ct) {
+            Ok(plain) => Some((s, plain)),
+            Err(e) => {
+                failure.get_or_insert(e);
+                None
             }
         };
-        let plain = session.open(
-            dh_pub,
-            u32_field(env, "message_index")?,
-            env["prev_count"].as_u64().unwrap_or(0) as u32,
-            &hex_field(env, "ciphertext_hex")?,
-        )?;
-        put_json(self.store(), &key, &session)?;
-        Ok(plain)
+
+        if let Some(c) = &current {
+            if let Some((s, plain)) = attempt(c.clone()) {
+                put_json(self.store(), &key, &s)?;
+                if newer {
+                    meta.last = Some(at);
+                    self.save_meta(conv, &meta)?;
+                }
+                return Ok(plain);
+            }
+        }
+        for i in 0..meta.alts.len() {
+            let Some((s, plain)) = attempt(meta.alts[i].clone()) else {
+                continue;
+            };
+            if newer {
+                let mut rest = meta.alts.clone();
+                rest.remove(i);
+                self.adopt(conv, &s, current, rest, at)?;
+            } else {
+                meta.alts[i] = s;
+                self.save_meta(conv, &meta)?;
+            }
+            return Ok(plain);
+        }
+        // A chain that never took a DH ratchet step may be a fresh start from
+        // the static keys: the first message of a conversation, or of a device
+        // of the peer's that has no session yet. A key we already ratcheted
+        // onto is not.
+        let known = current
+            .iter()
+            .chain(meta.alts.iter())
+            .any(|s| s.dhr.as_deref() == Some(dh_pub));
+        if prev == 0 && !known {
+            let their = dh::peer_dh_key(&self.key_client, self.store(), sender).await?;
+            match DrSession::responder(
+                &self.client.identity().dh_secret(),
+                &their,
+                conv,
+                dh_pub,
+                random32(),
+            ) {
+                Ok(fresh) => {
+                    if let Some((s, plain)) = attempt(fresh) {
+                        if newer {
+                            self.adopt(conv, &s, current, meta.alts, at)?;
+                        }
+                        return Ok(plain);
+                    }
+                }
+                Err(e) => {
+                    failure.get_or_insert(e);
+                }
+            }
+        }
+        // A newer message we cannot open was written on a session we do not hold.
+        if let (Some(c), true) = (current, newer) {
+            self.set_aside(conv, c, meta)?;
+        }
+        Err(failure.unwrap_or(DmError::DecryptionFailed).into())
     }
 }
 
