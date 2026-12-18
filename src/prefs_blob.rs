@@ -17,14 +17,22 @@ use crate::master::{derive_prefs_blob_key, master_seed_from_entropy, public_key_
 
 pub use wavvon_identity::SignedPrefsBlob;
 
-/// One saved sticker (stickers.md section 2): a reference, never bytes.
+/// One saved sticker (stickers.md section 2): a reference, never bytes. Only
+/// the hash and the hub to fetch it from are required; a field this version
+/// does not know lands in `extra` and is written back untouched, as on
+/// [`PrefsBlobContents`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedSticker {
     pub sha256: String,
-    pub name: String,
     pub origin_hub_url: String,
-    pub origin_hub_name: String,
-    pub saved_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_hub_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_at: Option<u64>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 /// What the blob holds once decrypted. A field this version does not know
@@ -348,5 +356,35 @@ impl PrefsBlobSync {
             Ok(_) | Err(Error::Transient { .. }) => Ok(false),
             Err(e) => Err(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_sticker_keeps_fields_it_does_not_know_and_reads_without_the_optional_ones() {
+        let key = [7u8; 32];
+        let written = json!({
+            "blocked_users": [],
+            "voice_settings": {},
+            "stickers": [
+                { "sha256": "aa", "origin_hub_url": "https://a", "name": "wave",
+                  "origin_hub_name": "A", "saved_at": 5, "pinned": true, "tags": ["x"] },
+                { "sha256": "bb", "origin_hub_url": "https://b" }
+            ]
+        });
+        let contents: PrefsBlobContents = serde_json::from_value(written.clone()).unwrap();
+        let stickers = contents.stickers.as_ref().unwrap();
+        assert_eq!(stickers[0].name.as_deref(), Some("wave"));
+        assert_eq!(stickers[0].saved_at, Some(5));
+        assert_eq!(stickers[0].extra["pinned"], json!(true));
+        assert_eq!(stickers[1].name, None);
+
+        let hex = encrypt_prefs_blob(&contents, &key).unwrap();
+        let back = decrypt_prefs_blob(&hex, &key).unwrap();
+        assert_eq!(serde_json::to_value(&back).unwrap(), written);
     }
 }

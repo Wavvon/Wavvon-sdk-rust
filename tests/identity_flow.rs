@@ -1193,10 +1193,11 @@ async fn a_blob_is_pushed_to_every_home_hub_and_pulled_at_its_highest_version() 
             c.hide_birthdays = Some(true);
             c.stickers = Some(vec![SavedSticker {
                 sha256: "s".into(),
-                name: "n".into(),
                 origin_hub_url: "u".into(),
-                origin_hub_name: "h".into(),
-                saved_at: 5,
+                name: Some("n".into()),
+                origin_hub_name: Some("h".into()),
+                saved_at: Some(5),
+                extra: Default::default(),
             }]);
         })
         .await

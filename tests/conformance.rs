@@ -484,7 +484,7 @@ fn a_blob_the_typescript_sdk_encrypted_opens() {
     assert_eq!(opened.blocked_users, vec!["aa".to_string()]);
     assert_eq!(opened.voice_settings, serde_json::json!({ "gain": 2 }));
     assert_eq!(opened.settings.unwrap()["a"], "b");
-    assert_eq!(opened.stickers.unwrap()[0].saved_at, 5);
+    assert_eq!(opened.stickers.unwrap()[0].saved_at, Some(5));
     assert_eq!(opened.extra["future_field"], serde_json::json!({ "x": 1 }));
 }
 
