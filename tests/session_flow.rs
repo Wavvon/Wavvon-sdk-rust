@@ -31,6 +31,9 @@ struct Mock {
     refuse_logins: AtomicBool,
     refused_logins: AtomicU32,
     profile: Mutex<Option<Value>>,
+    ticket_503s: AtomicU32,
+    /// Socket URLs that carried the session token instead of a ticket.
+    token_urls: AtomicU32,
 }
 
 type Shared = Arc<Mock>;
@@ -133,6 +136,9 @@ async fn ws_ticket(State(m): State<Shared>, h: HeaderMap) -> Response {
     if !authed(&m, &h) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    if take_one(&m.ticket_503s) {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     Json(json!({ "ticket": "t1", "expires_in": 30 })).into_response()
 }
 
@@ -163,7 +169,12 @@ async fn ws(
     Query(q): Query<HashMap<String, String>>,
     up: WebSocketUpgrade,
 ) -> Response {
-    if q.get("token") != Some(&*m.valid_token.lock().unwrap()) {
+    if q.contains_key("token") {
+        m.token_urls.fetch_add(1, Ordering::SeqCst);
+    }
+    let ticketed =
+        m.caps.contains(&"ws.ticket") && q.get("ticket").map(String::as_str) == Some("t1");
+    if !ticketed && q.get("token") != Some(&*m.valid_token.lock().unwrap()) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     up.on_upgrade(move |socket| serve_ws(m, socket))
@@ -236,6 +247,8 @@ async fn spawn(caps: &[&'static str], challenge_429s: u32, me_app_503s: u32) -> 
         refuse_logins: AtomicBool::new(false),
         refused_logins: AtomicU32::new(0),
         profile: Mutex::new(None),
+        ticket_503s: AtomicU32::new(0),
+        token_urls: AtomicU32::new(0),
     });
     let app = Router::new()
         .route("/info", get(info))
@@ -587,10 +600,44 @@ async fn the_socket_url_carries_a_ticket_where_the_hub_offers_one() {
     let (url, _) = spawn(&["ws.ticket"], 0, 0).await;
     let client = connect(&url).await;
     let ws = url.replacen("http", "ws", 1);
-    assert_eq!(client.socket_url().await, format!("{ws}/ws?ticket=t1"));
+    assert_eq!(
+        client.socket_url().await.unwrap(),
+        format!("{ws}/ws?ticket=t1")
+    );
 
     let (url, _) = spawn(&["apps.register"], 0, 0).await;
     let client = connect(&url).await;
     let ws = url.replacen("http", "ws", 1);
-    assert_eq!(client.socket_url().await, format!("{ws}/ws?token=tok-1"));
+    assert_eq!(
+        client.socket_url().await.unwrap(),
+        format!("{ws}/ws?token=tok-1")
+    );
+}
+
+#[tokio::test]
+async fn a_failed_ticket_request_never_puts_the_token_in_the_url() {
+    let (url, mock) = spawn(&["ws.ticket", "apps.register"], 0, 0).await;
+    let client = connect(&url).await;
+    mock.ticket_503s.store(1, Ordering::SeqCst);
+    let err = client.socket_url().await.unwrap_err();
+    assert!(matches!(err, Error::Transient { .. }), "{err:?}");
+
+    mock.ticket_503s.store(2, Ordering::SeqCst);
+    let mut events = client.events(EventsOptions::default());
+    let first = tokio::time::timeout(Duration::from_secs(10), events.next())
+        .await
+        .expect("event in time")
+        .expect("stream open")
+        .expect("no fatal error");
+    assert!(matches!(first, Event::Hello { .. }));
+    assert_eq!(
+        mock.ticket_503s.load(Ordering::SeqCst),
+        0,
+        "both refusals were met"
+    );
+    assert_eq!(
+        mock.token_urls.load(Ordering::SeqCst),
+        0,
+        "the token never reached a URL"
+    );
 }
