@@ -275,6 +275,42 @@ async fn a_changed_pinned_key_refuses_the_send() {
     assert_eq!(hub.posts.lock().unwrap().len(), before);
 }
 
+#[tokio::test]
+async fn a_changed_key_refuses_the_send_on_a_conversation_with_a_session() {
+    let (url, hub) = spawn(vec![]).await;
+    let alice = peer(&url, 1).await;
+    let _bob = peer(&url, 2).await;
+    conv_of(&hub, &pk(1), &pk(2));
+    let dms = alice.dms();
+    dms.send_text("conv1", "starts the session").await.unwrap();
+    let before = hub.posts.lock().unwrap().len();
+    let new_dh = hex::encode([9u8; 32]);
+    let key = SigningKey::from_bytes(&[2; 32]);
+    let sig = key.sign(&DhKeyRecord::signing_bytes(&pk(2), &new_dh));
+    hub.dh.lock().unwrap().insert(
+        pk(2),
+        json!({ "dh_pubkey_hex": new_dh, "signature_hex": hex::encode(sig.to_bytes()) }),
+    );
+    let e = dms.send_text("conv1", "x").await.unwrap_err();
+    assert!(matches!(e, Error::DhKeyChanged { .. }), "{e:?}");
+    assert_eq!(hub.posts.lock().unwrap().len(), before);
+    dms.accept_dh_key(&pk(2)).await.unwrap();
+    dms.send_text("conv1", "accepted").await.unwrap();
+    assert_eq!(hub.posts.lock().unwrap().len(), before + 1);
+}
+
+#[tokio::test]
+async fn a_session_keeps_sending_when_the_peer_key_record_is_gone() {
+    let (url, hub) = spawn(vec![]).await;
+    let alice = peer(&url, 1).await;
+    let _bob = peer(&url, 2).await;
+    conv_of(&hub, &pk(1), &pk(2));
+    let dms = alice.dms();
+    dms.send_text("conv1", "starts the session").await.unwrap();
+    hub.dh.lock().unwrap().remove(&pk(2));
+    dms.send_text("conv1", "still").await.unwrap();
+}
+
 fn wavvon_dh(seed: u8) -> [u8; 32] {
     hex::decode(Identity::from_seed([seed; 32]).dh_public_key_hex())
         .unwrap()

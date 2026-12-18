@@ -675,7 +675,16 @@ impl Dms {
         }
         let key = format!("dr/{}", c.id);
         let mut session = match get_json::<DrSession>(self.store(), &key)? {
-            Some(s) => s,
+            Some(s) => {
+                // The session no longer needs the key, but the pin still
+                // decides whether anything may be sent: a changed key refuses
+                // here as on the first send. A key that is gone is not a change.
+                match dh::peer_dh_key(&self.key_client, self.store(), &peer).await {
+                    Ok(_) | Err(Error::RecipientHasNoKey { .. }) => {}
+                    Err(e) => return Err(e),
+                }
+                s
+            }
             None => {
                 let their = dh::peer_dh_key(&self.key_client, self.store(), &peer).await?;
                 DrSession::initiator(&id.dh_secret(), &their, &c.id, random32())
