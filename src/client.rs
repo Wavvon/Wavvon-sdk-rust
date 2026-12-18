@@ -1125,6 +1125,15 @@ impl Client {
 
     // ---- websocket ----
 
+    /// The hub WebSocket URL [`Client::events`] itself opens: a single-use
+    /// ticket when the hub offers `ws.ticket`, else the session token. For a
+    /// program that hands the socket to another process (a webview) and keeps
+    /// the session here. A ticket is good for one connection: ask again for
+    /// each.
+    pub async fn socket_url(&self) -> String {
+        crate::ws::socket_url(self).await
+    }
+
     /// Opens the event loop on a background task. It reconnects on its own,
     /// re-authenticating when the token is refused and sending `resume` from
     /// the last `seq` it saw. Progress is visible on [`Client::state`].

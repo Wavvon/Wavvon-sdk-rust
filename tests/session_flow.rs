@@ -129,6 +129,13 @@ async fn post_message(State(m): State<Shared>, h: HeaderMap, Json(b): Json<Value
     .into_response()
 }
 
+async fn ws_ticket(State(m): State<Shared>, h: HeaderMap) -> Response {
+    if !authed(&m, &h) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    Json(json!({ "ticket": "t1", "expires_in": 30 })).into_response()
+}
+
 async fn users(
     State(m): State<Shared>,
     h: HeaderMap,
@@ -240,6 +247,7 @@ async fn spawn(caps: &[&'static str], challenge_429s: u32, me_app_503s: u32) -> 
         .route("/channels/{id}/messages", post(post_message))
         .route("/users", get(users))
         .route("/ws", get(ws))
+        .route("/ws/ticket", post(ws_ticket))
         .with_state(mock.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -572,4 +580,17 @@ async fn a_rest_relogin_does_not_move_the_socket_state() {
         "the session logged in again"
     );
     assert!(!socket.has_changed().unwrap(), "the socket never closed");
+}
+
+#[tokio::test]
+async fn the_socket_url_carries_a_ticket_where_the_hub_offers_one() {
+    let (url, _) = spawn(&["ws.ticket"], 0, 0).await;
+    let client = connect(&url).await;
+    let ws = url.replacen("http", "ws", 1);
+    assert_eq!(client.socket_url().await, format!("{ws}/ws?ticket=t1"));
+
+    let (url, _) = spawn(&["apps.register"], 0, 0).await;
+    let client = connect(&url).await;
+    let ws = url.replacen("http", "ws", 1);
+    assert_eq!(client.socket_url().await, format!("{ws}/ws?token=tok-1"));
 }

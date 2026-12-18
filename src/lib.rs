@@ -29,6 +29,7 @@ pub mod home_hub;
 pub mod hub_http;
 pub mod identity_wire;
 pub mod master;
+pub mod media;
 pub mod pager;
 pub mod pairing;
 pub mod phrase;

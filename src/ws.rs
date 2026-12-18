@@ -87,6 +87,16 @@ async fn socket_query(client: &Client, token: Option<&str>) -> String {
     format!("token={}", token.unwrap_or_default())
 }
 
+/// The socket URL with its credential, as [`run_loop`] connects with it.
+pub(crate) async fn socket_url(client: &Client) -> String {
+    let token = client.token();
+    format!(
+        "{}/ws?{}",
+        client.base().replacen("http", "ws", 1),
+        socket_query(client, token.as_deref()).await
+    )
+}
+
 pub(crate) async fn run(
     client: Client,
     out: mpsc::Sender<Result<Event>>,
@@ -111,11 +121,7 @@ async fn run_loop(
     let mut pending: Option<Value> = None;
     loop {
         let token = client.token();
-        let url = format!(
-            "{}/ws?{}",
-            client.base().replacen("http", "ws", 1),
-            socket_query(client, token.as_deref()).await
-        );
+        let url = socket_url(client).await;
         match tokio_tungstenite::connect_async(url).await {
             Ok((ws, _)) => {
                 client.set_state(ConnectionState::Connected);
