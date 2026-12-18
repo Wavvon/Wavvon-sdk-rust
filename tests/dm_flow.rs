@@ -269,21 +269,31 @@ async fn post_msg(State(h): State<S>, hd: HeaderMap, body: Bytes) -> Response {
         }
         let mut out = serde_json::Map::new();
         let mut missing = false;
+        let left_out: Vec<Value> = b["left_out_devices"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let slotted = |id: &Value| {
+            env["slots"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["device_id"] == *id)
+        };
+        let mut live: Vec<Value> = Vec::new();
         for m in masters {
             let l = h.list(&m);
             for d in l["devices"].as_array().unwrap() {
                 let id = &d["record"]["device_id"];
-                if *id != env["sender_device_id"]
-                    && !env["slots"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|s| s["device_id"] == *id)
-                {
+                live.push(id.clone());
+                if *id != env["sender_device_id"] && !slotted(id) && !left_out.contains(id) {
                     missing = true;
                 }
             }
             out.insert(m, l);
+        }
+        if left_out.iter().any(|id| !live.contains(id) || slotted(id)) {
+            return (StatusCode::BAD_REQUEST, "left_out_devices").into_response();
         }
         if missing {
             return (
@@ -591,6 +601,48 @@ async fn a_known_device_with_another_key_is_left_out_until_accepted() {
         alice.dms().send_text("conv1", "y").await.unwrap().devices,
         1
     );
+}
+
+#[tokio::test]
+async fn a_blocked_device_of_two_is_named_and_the_other_still_reads() {
+    let (url, hub, alice, _bob) = setup().await;
+    let bob_phone = started(&url, paired(2, 4)).await;
+    alice.dms().send_text("conv1", "hello").await.unwrap();
+    let bob_master = master_of(2);
+    let blocked = {
+        let mut all = hub.devices.lock().unwrap();
+        let row = all
+            .get_mut(&bob_master)
+            .unwrap()
+            .iter_mut()
+            .find(|d| d.record.signer_pubkey == pk(2))
+            .unwrap();
+        let r = row.record.clone();
+        row.record = wavvon_sdk::device_keys::build_device_key_record(
+            &SigningKey::from_bytes(&[2; 32]),
+            r.signer_cert.clone(),
+            &r.device_id,
+            &"11".repeat(32),
+            &r.label,
+            r.issued_at,
+        );
+        r.device_id
+    };
+    alice.devices().invalidate(&bob_master);
+    let sent = alice
+        .dms()
+        .send_text("conv1", "to the phone")
+        .await
+        .unwrap();
+    assert_eq!(sent.devices, 1);
+    let last = hub.posts.lock().unwrap().last().unwrap().clone();
+    assert_eq!(last["left_out_devices"], json!([blocked]));
+    assert!(!last["encrypted_envelope"]["slots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["device_id"] == blocked));
+    assert_eq!(texts(&bob_phone).await, s(&["hello", "to the phone"]));
 }
 
 #[tokio::test]

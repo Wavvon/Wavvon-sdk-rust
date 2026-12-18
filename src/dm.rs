@@ -611,7 +611,17 @@ impl Dms {
             };
             env.signer_cert = Some(cert.clone());
             env.signature_hex = self.client.identity().sign_hex(&env.to_signing_bytes());
-            let body = json!({ "encrypted_envelope": env });
+            // A blocked device has no slot; naming it lets the hub accept the
+            // send for the others instead of answering devices_changed.
+            let own_id = self.devices.own_key()?.device_id;
+            let left_out: Vec<&str> = theirs
+                .devices
+                .iter()
+                .chain(mine.devices.iter().filter(|d| d.record.device_id != own_id))
+                .filter(|d| d.blocked)
+                .map(|d| d.record.device_id.as_str())
+                .collect();
+            let body = json!({ "encrypted_envelope": env, "left_out_devices": left_out });
             let resp = self
                 .client
                 .request(
