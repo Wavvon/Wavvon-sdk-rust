@@ -85,16 +85,17 @@ async fn post_msg(State(h): State<S>, hd: HeaderMap, Json(b): Json<Value>) -> Js
     h.posts.lock().unwrap().push(b.clone());
     let mut rows = h.rows.lock().unwrap();
     let id = format!("m{}", rows.len() + 1);
+    let created_at = 5 + rows.len() as i64;
     let mut row = json!({
         "id": id, "conversation_id": "conv1", "sender": sender(&hd), "content": b["content"],
-        "created_at": 5, "attachments": b.get("attachments").cloned().unwrap_or(json!([])),
+        "created_at": created_at, "attachments": b.get("attachments").cloned().unwrap_or(json!([])),
     });
     if !b["encrypted_envelope"].is_null() {
         row["is_encrypted"] = json!(true);
         row["encrypted_envelope"] = b["encrypted_envelope"].clone();
     }
     rows.push(row);
-    Json(json!({ "id": id, "created_at": 5 }))
+    Json(json!({ "id": id, "created_at": created_at }))
 }
 
 async fn spawn(caps: Vec<&'static str>) -> (String, S) {
@@ -548,4 +549,193 @@ fn a_dh_signer_crosses_threads_and_awaits() {
         spawnable(async move { client.publish_dh_key_as(signer.as_ref()).await });
     }
     let _ = publish_on_any_thread;
+}
+
+// A person's laptop (canonical key pk(3)) and bob talk; then a phone is linked:
+// its own store, the laptop's static DH key, seated as pk(3).
+async fn linked_after_start(bob_starts: bool) -> (S, Client, Client, Client) {
+    let (url, hub) = spawn(vec![]).await;
+    let laptop = peer(&url, 3).await;
+    let bob = peer(&url, 2).await;
+    conv_of(&hub, &pk(3), &pk(2));
+    let (first, second) = if bob_starts {
+        (&bob, &laptop)
+    } else {
+        (&laptop, &bob)
+    };
+    first.dms().send_text("conv1", "hello").await.unwrap();
+    second
+        .dms()
+        .messages("conv1", &Default::default())
+        .await
+        .unwrap();
+    second.dms().send_text("conv1", "hi back").await.unwrap();
+    first
+        .dms()
+        .messages("conv1", &Default::default())
+        .await
+        .unwrap();
+    first.dms().send_text("conv1", "how are you").await.unwrap();
+    second
+        .dms()
+        .messages("conv1", &Default::default())
+        .await
+        .unwrap();
+
+    let (_, cert) = paired_device_of(7, 8);
+    let id = Identity::device([8; 32], cert, Some(sha_scalar([3; 32]))).unwrap();
+    hub.canonical
+        .lock()
+        .unwrap()
+        .insert(id.public_key_hex(), pk(3));
+    let phone = Client::connect(&url, id, fast()).await.unwrap();
+    (hub, laptop, bob, phone)
+}
+
+async fn text_of(dms: &Dms, id: &str) -> Option<String> {
+    dms.messages("conv1", &Default::default())
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|m| m.id == id)
+        .and_then(|m| m.content.ok())
+        .map(|p| p.content)
+}
+
+fn last_id(hub: &Hub) -> String {
+    format!("m{}", hub.rows.lock().unwrap().len())
+}
+
+async fn both_ways_from_a_linked_device(bob_starts: bool) {
+    let (hub, laptop, bob, phone) = linked_after_start(bob_starts).await;
+    phone
+        .dms()
+        .messages("conv1", &Default::default())
+        .await
+        .unwrap();
+    phone
+        .dms()
+        .send_text("conv1", "from the phone")
+        .await
+        .unwrap();
+    assert_eq!(
+        text_of(&bob.dms(), &last_id(&hub)).await.as_deref(),
+        Some("from the phone")
+    );
+    bob.dms().send_text("conv1", "to the phone").await.unwrap();
+    assert_eq!(
+        text_of(&phone.dms(), &last_id(&hub)).await.as_deref(),
+        Some("to the phone")
+    );
+    phone.dms().send_text("conv1", "phone again").await.unwrap();
+    assert_eq!(
+        text_of(&bob.dms(), &last_id(&hub)).await.as_deref(),
+        Some("phone again")
+    );
+
+    laptop
+        .dms()
+        .messages("conv1", &Default::default())
+        .await
+        .unwrap();
+    laptop
+        .dms()
+        .send_text("conv1", "from the laptop")
+        .await
+        .unwrap();
+    assert_eq!(
+        text_of(&bob.dms(), &last_id(&hub)).await.as_deref(),
+        Some("from the laptop")
+    );
+    bob.dms().send_text("conv1", "to the laptop").await.unwrap();
+    assert_eq!(
+        text_of(&laptop.dms(), &last_id(&hub)).await.as_deref(),
+        Some("to the laptop")
+    );
+}
+
+#[tokio::test]
+async fn a_device_linked_after_we_started_reads_and_is_read() {
+    both_ways_from_a_linked_device(false).await;
+}
+
+#[tokio::test]
+async fn a_device_linked_after_the_peer_started_reads_and_is_read() {
+    both_ways_from_a_linked_device(true).await;
+}
+
+fn copy_of(store: &dyn wavvon_sdk::StateStore, keys: &[String]) -> Arc<dyn wavvon_sdk::StateStore> {
+    let out: Arc<dyn wavvon_sdk::StateStore> = Arc::new(wavvon_sdk::MemoryStore::default());
+    for k in keys {
+        if let Some(v) = store.get(k).unwrap() {
+            out.put(k, &v).unwrap();
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn a_peer_reading_all_history_again_keeps_working() {
+    let (url, hub) = spawn(vec![]).await;
+    let laptop = peer(&url, 3).await;
+    let bob = peer(&url, 2).await;
+    conv_of(&hub, &pk(3), &pk(2));
+    let store: Arc<dyn wavvon_sdk::StateStore> = Arc::new(wavvon_sdk::MemoryStore::default());
+    let bob_dms = Dms::new(
+        &bob,
+        DmsOptions {
+            store: Some(store.clone()),
+            ..Default::default()
+        },
+    );
+    laptop.dms().send_text("conv1", "hello").await.unwrap();
+    bob_dms
+        .messages("conv1", &Default::default())
+        .await
+        .unwrap();
+    bob_dms.send_text("conv1", "hi back").await.unwrap();
+    laptop
+        .dms()
+        .messages("conv1", &Default::default())
+        .await
+        .unwrap();
+
+    let (_, cert) = paired_device_of(7, 8);
+    let id = Identity::device([8; 32], cert, Some(sha_scalar([3; 32]))).unwrap();
+    hub.canonical
+        .lock()
+        .unwrap()
+        .insert(id.public_key_hex(), pk(3));
+    let phone = Client::connect(&url, id, fast()).await.unwrap();
+    phone
+        .dms()
+        .send_text("conv1", "from the phone")
+        .await
+        .unwrap();
+    bob_dms
+        .messages("conv1", &Default::default())
+        .await
+        .unwrap();
+
+    // A restart: the in-memory plaintext cache is gone, the store is not.
+    let mut keys = vec![
+        "dr/conv1".to_string(),
+        "dr-alt/conv1".to_string(),
+        "peer/conv1".to_string(),
+        format!("dh-pin/{}", pk(3)),
+    ];
+    keys.extend((1..=10).map(|n| format!("own/m{n}")));
+    let again = Dms::new(
+        &bob,
+        DmsOptions {
+            store: Some(copy_of(store.as_ref(), &keys)),
+            ..Default::default()
+        },
+    );
+    again.messages("conv1", &Default::default()).await.unwrap();
+    again.send_text("conv1", "to the phone").await.unwrap();
+    assert_eq!(
+        text_of(&phone.dms(), &last_id(&hub)).await.as_deref(),
+        Some("to the phone")
+    );
 }
