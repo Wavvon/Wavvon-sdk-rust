@@ -1129,8 +1129,9 @@ impl Client {
     /// ticket when the hub offers `ws.ticket`, else the session token. For a
     /// program that hands the socket to another process (a webview) and keeps
     /// the session here. A ticket is good for one connection: ask again for
-    /// each.
-    pub async fn socket_url(&self) -> String {
+    /// each. On a hub that offers tickets a failed ticket request is an error
+    /// ([`Error::Transient`] while the hub is unreachable), never the token.
+    pub async fn socket_url(&self) -> Result<String> {
         crate::ws::socket_url(self).await
     }
 

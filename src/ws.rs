@@ -75,26 +75,26 @@ enum Ended {
 }
 
 /// A single-use ticket keeps the session token out of URLs, and so out of
-/// proxy logs. An older hub only takes the token, and a ticket request that
-/// fails falls back to it: the socket then answers 401 and the stream
-/// re-authenticates as before.
-async fn socket_query(client: &Client, token: Option<&str>) -> String {
+/// proxy logs. Only an older hub, without tickets, gets the token: on a hub
+/// that offers them a failed ticket request is an error, never the token.
+async fn socket_query(client: &Client, token: Option<&str>) -> Result<String> {
     if client.capabilities().has("ws.ticket") {
-        if let Ok(res) = client.rest().create_ws_ticket().send().await {
-            return format!("ticket={}", res.into_inner().ticket);
-        }
+        let res = client
+            .call(|api| async move { api.create_ws_ticket().send().await })
+            .await?;
+        return Ok(format!("ticket={}", res.into_inner().ticket));
     }
-    format!("token={}", token.unwrap_or_default())
+    Ok(format!("token={}", token.unwrap_or_default()))
 }
 
 /// The socket URL with its credential, as [`run_loop`] connects with it.
-pub(crate) async fn socket_url(client: &Client) -> String {
+pub(crate) async fn socket_url(client: &Client) -> Result<String> {
     let token = client.token();
-    format!(
+    Ok(format!(
         "{}/ws?{}",
         client.base().replacen("http", "ws", 1),
-        socket_query(client, token.as_deref()).await
-    )
+        socket_query(client, token.as_deref()).await?
+    ))
 }
 
 pub(crate) async fn run(
@@ -121,51 +121,62 @@ async fn run_loop(
     let mut pending: Option<Value> = None;
     loop {
         let token = client.token();
-        let url = socket_url(client).await;
-        match tokio_tungstenite::connect_async(url).await {
-            Ok((ws, _)) => {
-                client.set_state(ConnectionState::Connected);
-                attempt = 0;
-                match pump(
-                    ws,
-                    out,
-                    &mut cmds,
-                    last_seq,
-                    &mut pending,
-                    shared,
-                    ping_every,
-                )
-                .await
-                {
-                    Ended::Dropped => return,
-                    Ended::Lost => {}
-                }
+        let url = match socket_url(client).await {
+            Ok(url) => Some(url),
+            // No ticket this time (a hub restarting): back off and ask again.
+            Err(Error::Transient { .. }) => None,
+            Err(e) => {
+                client.set_state(ConnectionState::Closed);
+                let _ = out.send(Err(e)).await;
+                return;
             }
-            Err(tungstenite::Error::Http(resp)) => {
-                let status = resp.status().as_u16();
-                match classify(status) {
-                    Verdict::Reauth => {
-                        if let Err(e) = client.reauth(token).await {
-                            if !matches!(e, Error::Transient { .. }) {
-                                let _ = out.send(Err(e)).await;
-                                return;
+        };
+        if let Some(url) = url {
+            match tokio_tungstenite::connect_async(url).await {
+                Ok((ws, _)) => {
+                    client.set_state(ConnectionState::Connected);
+                    attempt = 0;
+                    match pump(
+                        ws,
+                        out,
+                        &mut cmds,
+                        last_seq,
+                        &mut pending,
+                        shared,
+                        ping_every,
+                    )
+                    .await
+                    {
+                        Ended::Dropped => return,
+                        Ended::Lost => {}
+                    }
+                }
+                Err(tungstenite::Error::Http(resp)) => {
+                    let status = resp.status().as_u16();
+                    match classify(status) {
+                        Verdict::Reauth => {
+                            if let Err(e) = client.reauth(token).await {
+                                if !matches!(e, Error::Transient { .. }) {
+                                    let _ = out.send(Err(e)).await;
+                                    return;
+                                }
                             }
                         }
-                    }
-                    Verdict::Retry => {}
-                    Verdict::Answer => {
-                        client.set_state(ConnectionState::Closed);
-                        let _ = out
-                            .send(Err(Error::Status {
-                                status,
-                                body: "websocket upgrade refused".into(),
-                            }))
-                            .await;
-                        return;
+                        Verdict::Retry => {}
+                        Verdict::Answer => {
+                            client.set_state(ConnectionState::Closed);
+                            let _ = out
+                                .send(Err(Error::Status {
+                                    status,
+                                    body: "websocket upgrade refused".into(),
+                                }))
+                                .await;
+                            return;
+                        }
                     }
                 }
+                Err(_) => {}
             }
-            Err(_) => {}
         }
         attempt += 1;
         client.set_state(ConnectionState::Reconnecting { attempt });
