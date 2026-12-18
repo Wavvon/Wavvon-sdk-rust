@@ -74,6 +74,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
+name = "argon2"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c3610892ee6e0cbce8ae2700349fcf8f98adb0dbfbee85aec3c9179d29cc072"
+dependencies = [
+ "base64ct",
+ "blake2",
+ "cpufeatures 0.2.17",
+ "password-hash",
+]
+
+[[package]]
 name = "arrayvec"
 version = "0.7.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -287,6 +299,15 @@ name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
+
+[[package]]
+name = "blake2"
+version = "0.10.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "46502ad458c9a52b69d4d4d32775c788b7a1b85e8bc9d482d92250fc0e3f8efe"
+dependencies = [
+ "digest 0.10.7",
+]
 
 [[package]]
 name = "block-buffer"
@@ -1459,6 +1480,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7c87def4c32ab89d880effc9e097653c8da5d6ef28e6b539d313baaacfbafcbe"
 
 [[package]]
+name = "password-hash"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "346f04948ba92c43e8469c1ee6736c7563d71012b17d40745260fe106aac2166"
+dependencies = [
+ "base64ct",
+ "rand_core 0.6.4",
+ "subtle",
+]
+
+[[package]]
 name = "pem-rfc7468"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2515,6 +2547,7 @@ dependencies = [
  "futures-util",
  "log",
  "rustls",
+ "rustls-native-certs",
  "rustls-pki-types",
  "tokio",
  "tokio-rustls",
@@ -2889,8 +2922,8 @@ dependencies = [
 
 [[package]]
 name = "wavvon-identity"
-version = "0.8.0"
-source = "git+https://github.com/Wavvon/Wavvon-server?rev=42b4741840760d98080c461b6fadfd80b67047ca#42b4741840760d98080c461b6fadfd80b67047ca"
+version = "0.9.0"
+source = "git+https://github.com/Wavvon/Wavvon-server?rev=2580feae4e94b2dfaef2323ca60f757a930dbc50#2580feae4e94b2dfaef2323ca60f757a930dbc50"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -2910,16 +2943,20 @@ dependencies = [
 
 [[package]]
 name = "wavvon-sdk"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
+ "aes-gcm",
+ "argon2",
  "audiopus",
  "axum",
  "base64 0.23.1",
+ "bip39",
  "chrono",
  "ed25519-dalek",
  "futures",
  "hex",
  "hmac 0.13.0",
+ "http",
  "ogg",
  "progenitor-client",
  "rand 0.10.3",

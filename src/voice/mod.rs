@@ -9,7 +9,11 @@
 //! events and calls.
 
 mod opus;
+mod room;
 mod transport;
+
+pub use crate::events::WhisperTarget;
+pub use room::VoicePins;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -19,12 +23,17 @@ use rand::RngExt;
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
-use wavvon_identity::{voice_key_unwrap, voice_key_wrap, voice_packet_open, voice_packet_seal};
+use wavvon_identity::{
+    voice_key_unwrap_with_scalar, voice_key_wrap_with_scalar, voice_packet_open, voice_packet_seal,
+};
 
-use crate::client::{Client, EventSender, EventStream, EventsOptions};
+use crate::client::{Client, EventSender, EventStream, EventsOptions, SocketState};
+use crate::dh::DhSigner;
 use crate::dm::per_message;
 use crate::error::{Error, Result, VoiceError};
-use crate::events::{ClientMessage, Event, VoiceKeyBundle};
+use crate::events::{
+    ClientMessage, Event, VoiceKeyBundle, VoiceParticipantInfo, VoiceZoneSnapshot,
+};
 
 const FRAME: Duration = Duration::from_millis(20);
 const FRAME_SAMPLES: u32 = 960;
@@ -114,18 +123,44 @@ pub enum VoiceEvent {
     /// not rejoined; joining again is allowed at once.
     Kicked,
     /// The socket dropped, which ended the room on the hub; the SDK is
-    /// joining again with a fresh key.
+    /// joining again with a fresh key. If that fails, the error is reported
+    /// and the room closes.
     Rejoining,
+    /// The room is joined again. Its roster, sender ids and `may_speak` are
+    /// new, and the hub forgot what it held with the old session: an open
+    /// camera, the mute and deafen state. Comes ahead of what the hub sends
+    /// right after the join.
+    Rejoined,
     /// A participant could not be given this program's key (no DH key
     /// published, or a changed one), so it cannot hear the program.
     KeySkipped {
         public_key: String,
         reason: String,
     },
-    /// A `voice_*` message this SDK does not model.
-    Unknown {
-        raw: Value,
+    /// The raised hands of the room (the floor in a room with a talk-power
+    /// threshold), after any change.
+    Hands {
+        public_keys: Vec<String>,
     },
+    /// The room's stage pins, after any change.
+    Pins {
+        public_keys: Vec<String>,
+    },
+    /// A participant reported its own mute and deafen.
+    SelfState {
+        public_key: String,
+        muted: bool,
+        deafened: bool,
+    },
+    /// Someone started or stopped whispering to this program.
+    Whisper {
+        public_key: String,
+        active: bool,
+    },
+    /// A `voice_*` frame this module does not act on (a type newer than the
+    /// SDK is [`Event::Unknown`]); with a lent stream, also every event that
+    /// is not about the room, so the program's own loop keeps seeing them.
+    Other(Box<Event>),
 }
 
 struct OwnKey {
@@ -169,9 +204,14 @@ enum Cmd {
     Leave,
 }
 
+type Reclaim = tokio::sync::oneshot::Sender<EventStream>;
+
 struct Core {
     client: Client,
     sender: EventSender,
+    /// Voice rides a stream the program lent: its other events are forwarded
+    /// and `leave` leaves the socket open.
+    lent: bool,
     state: Mutex<State>,
     out: mpsc::UnboundedSender<Result<VoiceEvent>>,
     cmd: mpsc::UnboundedSender<Cmd>,
@@ -186,6 +226,7 @@ struct Core {
 pub struct Voice {
     core: Arc<Core>,
     events: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<Result<VoiceEvent>>>>,
+    reclaim: Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<EventStream>>>>,
 }
 
 impl Client {
@@ -197,24 +238,94 @@ impl Client {
     }
 
     pub async fn join_voice_with(&self, channel_id: &str, opts: VoiceOptions) -> Result<Voice> {
+        self.join_voice_inner(channel_id, opts, None, None).await
+    }
+
+    /// [`Client::join_voice_with`] for an identity the hub seats under another
+    /// key than the one the client signs with: a program that signs in with a
+    /// self-signed device cert is seated as its master, and the hub accepts a
+    /// DH record only for the seated key. The DH key is published under
+    /// `signer`'s name, signed by it ([`Client::publish_dh_key_as`]); voice
+    /// keys are wrapped and unwrapped with the client identity's own DH key, so
+    /// that is the key peers find under `signer`. A paired device
+    /// ([`Identity::device`](crate::Identity::device)) holds the master's DH
+    /// scalar and wraps and unwraps with it; the client's identity is the
+    /// override.
+    pub async fn join_voice_as(
+        &self,
+        channel_id: &str,
+        signer: &dyn DhSigner,
+        opts: VoiceOptions,
+    ) -> Result<Voice> {
+        self.join_voice_inner(channel_id, opts, None, Some(signer))
+            .await
+    }
+
+    /// [`Client::join_voice_with`] riding `events`, the program's main
+    /// stream, instead of opening a socket of its own. The room takes the
+    /// stream: events that are not about the room come back as
+    /// [`VoiceEvent::Other`], and [`Voice::reclaim_stream`] hands the stream
+    /// back after `leave` or a kick. A socket that drops ends the room on the
+    /// hub, and the room joins again on the next `hello`. Pass a stream whose
+    /// `hello` you already read, or one that has not opened yet. A failed join
+    /// drops the stream with the error: open another with
+    /// [`Client::events`].
+    pub async fn join_voice_on(
+        &self,
+        channel_id: &str,
+        events: EventStream,
+        opts: VoiceOptions,
+    ) -> Result<Voice> {
+        self.join_voice_inner(channel_id, opts, Some(events), None)
+            .await
+    }
+
+    /// [`Client::join_voice_on`] with the DH key published as `signer`; see
+    /// [`Client::join_voice_as`].
+    pub async fn join_voice_on_as(
+        &self,
+        channel_id: &str,
+        events: EventStream,
+        signer: &dyn DhSigner,
+        opts: VoiceOptions,
+    ) -> Result<Voice> {
+        self.join_voice_inner(channel_id, opts, Some(events), Some(signer))
+            .await
+    }
+
+    async fn join_voice_inner(
+        &self,
+        channel_id: &str,
+        opts: VoiceOptions,
+        lent: Option<EventStream>,
+        signer: Option<&dyn DhSigner>,
+    ) -> Result<Voice> {
         self.require("channels.voice")?;
         // Voice transport v3: a hub without it speaks only WebTransport, which
         // this SDK no longer carries.
         self.require("voice.webrtc")?;
         // Without a published key nobody wraps a voice key to this program and
         // it cannot unwrap theirs: it would be deaf and mute.
-        self.publish_dh_key().await?;
+        match signer {
+            Some(signer) => self.publish_dh_key_as(signer).await?,
+            None => self.publish_dh_key().await?,
+        };
         // A socket of its own: the hub ties the room to the connection, so
         // this one carries voice and nothing else the program reads.
-        let mut events = self.events(EventsOptions::default());
+        let was_lent = lent.is_some();
+        let mut events = lent.unwrap_or_else(|| self.events(EventsOptions::default()));
         let sender = events.sender();
-        step(wait_hello(&mut events)).await??;
+        // A lent socket that is already open said hello before this room listened.
+        if !was_lent || events.socket_state() != SocketState::Open {
+            step(wait_hello(&mut events)).await??;
+        }
 
         let (out, out_rx) = mpsc::unbounded_channel();
         let (cmd, cmd_rx) = mpsc::unbounded_channel();
         let core = Arc::new(Core {
             client: self.clone(),
             sender,
+            lent: was_lent,
             state: Mutex::new(State::new(channel_id)),
             out,
             cmd,
@@ -223,11 +334,13 @@ impl Client {
             encoder: Mutex::new(new_encoder(&opts)?),
         });
         let _ = &opts;
-        establish(&core, &mut events, channel_id).await?;
-        tokio::spawn(run(core.clone(), events, cmd_rx));
+        establish(&core, &mut events, channel_id, false).await?;
+        let (give_back, reclaim) = tokio::sync::oneshot::channel();
+        tokio::spawn(run(core.clone(), events, cmd_rx, give_back));
         Ok(Voice {
             core,
             events: Arc::new(tokio::sync::Mutex::new(out_rx)),
+            reclaim: Arc::new(tokio::sync::Mutex::new(Some(reclaim))),
         })
     }
 }
@@ -278,41 +391,59 @@ async fn wait_hello(events: &mut EventStream) -> Result<()> {
     }
 }
 
-fn str_of<'a>(v: &'a Value, k: &str) -> &'a str {
-    v[k].as_str().unwrap_or_default()
-}
-
-fn participant(v: &Value) -> Option<Participant> {
+fn participant(p: &VoiceParticipantInfo) -> Option<Participant> {
     Some(Participant {
-        public_key: v["public_key"].as_str()?.to_string(),
-        sender_id: u16::try_from(v["sender_id"].as_u64()?).ok()?,
-        display_name: v["display_name"].as_str().map(str::to_string),
+        public_key: p.public_key.clone(),
+        sender_id: p.sender_id?,
+        display_name: p.display_name.clone(),
     })
 }
 
-fn zone(v: &Value) -> Option<Zone> {
-    Some(Zone {
-        zone_id: v["zone_id"].as_str()?.to_string(),
-        name: str_of(v, "name").to_string(),
-        coordinate_system: str_of(v, "coordinate_system").to_string(),
-        attenuation: v["attenuation"].clone(),
-        positions: v["positions"]
-            .as_object()
-            .map(|m| {
-                m.iter()
-                    .filter_map(|(k, p)| {
-                        let p: Vec<f64> = p.as_array()?.iter().filter_map(Value::as_f64).collect();
-                        Some((k.clone(), p))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default(),
-    })
+fn zone(
+    zone_id: &str,
+    name: &str,
+    coordinate_system: &str,
+    attenuation: &crate::events::AttenuationConfig,
+    positions: HashMap<String, Vec<f64>>,
+) -> Zone {
+    Zone {
+        zone_id: zone_id.to_string(),
+        name: name.to_string(),
+        coordinate_system: coordinate_system.to_string(),
+        attenuation: serde_json::to_value(attenuation).unwrap_or_default(),
+        positions,
+    }
+}
+
+fn snapshot(z: &VoiceZoneSnapshot) -> Zone {
+    zone(
+        &z.zone_id,
+        &z.name,
+        &z.coordinate_system,
+        &z.attenuation,
+        z.positions.clone(),
+    )
+}
+
+/// The fields of `voice_joined` the session is built from.
+struct Joined {
+    channel_id: String,
+    sender_id: u16,
+    participants: Vec<VoiceParticipantInfo>,
+    voice_token: String,
+    may_speak: Option<bool>,
 }
 
 /// `voice_join` to an open session: joined, audio connected, key offered.
 /// Used for the first join and again after every dropped socket.
-async fn establish(core: &Arc<Core>, events: &mut EventStream, channel_id: &str) -> Result<()> {
+/// `voice_join` to an open session. False when, on a rejoin, the socket
+/// dropped once more: what was asked went with it, so ask again.
+async fn establish(
+    core: &Arc<Core>,
+    events: &mut EventStream,
+    channel_id: &str,
+    again: bool,
+) -> Result<bool> {
     core.sender
         .send(ClientMessage::VoiceJoin {
             channel_id: channel_id.to_string(),
@@ -321,12 +452,25 @@ async fn establish(core: &Arc<Core>, events: &mut EventStream, channel_id: &str)
     let joined = step(async {
         loop {
             match events.next().await {
-                Some(Ok(Event::Unknown { raw })) if raw["type"] == "voice_joined" => {
-                    return Ok(raw)
+                Some(Ok(Event::VoiceJoined {
+                    channel_id,
+                    sender_id,
+                    participants,
+                    voice_token,
+                    may_speak,
+                })) => {
+                    return Ok(Some(Joined {
+                        channel_id,
+                        sender_id,
+                        participants,
+                        voice_token,
+                        may_speak,
+                    }))
                 }
                 Some(Ok(Event::Error { context, message })) if context == "voice_join" => {
                     return Err(VoiceError::Refused(message).into())
                 }
+                Some(Ok(Event::Hello { .. })) if again => return Ok(None),
                 Some(Err(e)) => return Err(e),
                 None => return Err(Error::Closed),
                 Some(Ok(_)) => {}
@@ -334,16 +478,19 @@ async fn establish(core: &Arc<Core>, events: &mut EventStream, channel_id: &str)
         }
     })
     .await??;
+    let Some(joined) = joined else {
+        return Ok(false);
+    };
 
-    let token = str_of(&joined, "voice_token").to_string();
-    let (link, deferred) = connect_transport(core, events, &token).await?;
+    let token = joined.voice_token.clone();
+    let Some((link, deferred)) = connect_transport(core, events, &token, again).await? else {
+        return Ok(false);
+    };
     let conn = Arc::new(link);
 
-    let participants: Vec<Participant> = joined["participants"]
-        .as_array()
-        .map(|a| a.iter().filter_map(participant).collect())
-        .unwrap_or_default();
-    let me = core.client.public_key();
+    let participants: Vec<Participant> =
+        joined.participants.iter().filter_map(participant).collect();
+    let me = core.me();
     let mut key = [0u8; 32];
     let mut salt = [0u8; 4];
     rand::rng().fill(&mut key);
@@ -358,9 +505,8 @@ async fn establish(core: &Arc<Core>, events: &mut EventStream, channel_id: &str)
         // The key id never goes back: a rejoin must not reuse a (sender,
         // key_id) pair whose replay watermark listeners still hold.
         let key_id = st.own.key_id + 1;
-        st.channel_id = str_of(&joined, "channel_id").to_string();
-        st.sender_id = u16::try_from(joined["sender_id"].as_u64().unwrap_or_default())
-            .map_err(|_| Error::Decode("sender_id out of range".into()))?;
+        st.channel_id = joined.channel_id.clone();
+        st.sender_id = joined.sender_id;
         st.own = OwnKey {
             key,
             salt,
@@ -368,7 +514,7 @@ async fn establish(core: &Arc<Core>, events: &mut EventStream, channel_id: &str)
             ctr: 0,
         };
         // A hub without `voice.talk` omits the field; absence is not "muted".
-        st.may_speak = joined["may_speak"].as_bool().unwrap_or(true);
+        st.may_speak = joined.may_speak.unwrap_or(true);
         st.roster = participants.into_iter().map(|p| (p.sender_id, p)).collect();
         st.remote.clear();
         st.marks.clear();
@@ -377,13 +523,16 @@ async fn establish(core: &Arc<Core>, events: &mut EventStream, channel_id: &str)
         st.conn = Some(conn);
         st.in_room = true;
     }
+    if again {
+        core.emit(VoiceEvent::Rejoined);
+    }
     spawn_offer(core, others);
     // What arrived while the answer was awaited, a key bundle above all:
     // dropping it would leave this room unable to open that speaker.
     for ev in deferred {
         handle_event(core, ev);
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Offers a WebRTC session bound by the voice token and waits for the hub's
@@ -392,7 +541,8 @@ async fn connect_transport(
     core: &Arc<Core>,
     events: &mut EventStream,
     token: &str,
-) -> Result<(transport::Link, Vec<Event>)> {
+    again: bool,
+) -> Result<Option<(transport::Link, Vec<Event>)>> {
     let bad = |e: String| -> Error { VoiceError::Transport(e).into() };
     let host = url::Url::parse(core.client.base())
         .ok()
@@ -409,12 +559,11 @@ async fn connect_transport(
     let answer = step(async {
         loop {
             match events.next().await {
-                Some(Ok(Event::Unknown { raw })) if raw["type"] == "voice_rtc_answer" => {
-                    return Ok(str_of(&raw, "sdp").to_string())
-                }
+                Some(Ok(Event::VoiceRtcAnswer { sdp })) => return Ok(Some(sdp)),
                 Some(Ok(Event::Error { context, message })) if context == "voice_rtc_offer" => {
                     return Err(VoiceError::Refused(message).into())
                 }
+                Some(Ok(Event::Hello { .. })) if again => return Ok(None),
                 Some(Err(e)) => return Err(e),
                 None => return Err(Error::Closed),
                 Some(Ok(ev)) => deferred.push(ev),
@@ -422,7 +571,10 @@ async fn connect_transport(
         }
     })
     .await??;
-    Ok((offer.accept(&answer).map_err(bad)?, deferred))
+    let Some(answer) = answer else {
+        return Ok(None);
+    };
+    Ok(Some((offer.accept(&answer).map_err(bad)?, deferred)))
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -432,6 +584,14 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 impl Core {
     fn emit(&self, ev: VoiceEvent) {
         let _ = self.out.send(Ok(ev));
+    }
+
+    /// The room identity: the canonical key the hub attributes the session
+    /// to (a paired device's master), which is what the roster names.
+    fn me(&self) -> String {
+        self.client
+            .canonical_pubkey()
+            .unwrap_or_else(|| self.client.public_key())
     }
 
     fn fail(&self, e: Error) {
@@ -467,7 +627,7 @@ fn spawn_offer(core: &Arc<Core>, to: Vec<String>) {
                 st.own.key_id,
             )
         };
-        let seed = core.client.identity().seed();
+        let dh_secret = core.client.identity().dh_secret();
         let mut bundles = Vec::new();
         for pubkey in to {
             let dh = match core.dh_for(&pubkey).await {
@@ -484,7 +644,7 @@ fn spawn_offer(core: &Arc<Core>, to: Vec<String>) {
                     return;
                 }
             };
-            match voice_key_wrap(&seed, &dh, &channel, &key, &salt, key_id) {
+            match voice_key_wrap_with_scalar(&dh_secret, &dh, &channel, &key, &salt, key_id) {
                 Ok((ct, nonce)) => bundles.push(VoiceKeyBundle {
                     recipient_pubkey: pubkey,
                     ciphertext_hex: hex::encode(ct),
@@ -506,15 +666,11 @@ fn spawn_offer(core: &Arc<Core>, to: Vec<String>) {
     });
 }
 
-fn spawn_unwrap(core: &Arc<Core>, raw: Value) {
+fn spawn_unwrap(core: &Arc<Core>, from: String, ciphertext_hex: String, nonce_hex: String) {
     let core = core.clone();
     tokio::spawn(async move {
-        let from = str_of(&raw, "from_pubkey").to_string();
         let channel = lock(&core.state).channel_id.clone();
-        let (Ok(ct), Ok(nonce)) = (
-            hex::decode(str_of(&raw, "ciphertext_hex")),
-            hex::decode(str_of(&raw, "nonce_hex")),
-        ) else {
+        let (Ok(ct), Ok(nonce)) = (hex::decode(&ciphertext_hex), hex::decode(&nonce_hex)) else {
             return;
         };
         let Ok(nonce) = <[u8; 12]>::try_from(nonce) else {
@@ -535,9 +691,13 @@ fn spawn_unwrap(core: &Arc<Core>, raw: Value) {
             }
         };
         // A bundle that does not open is dropped: there is no key to use.
-        let Ok((key, salt, key_id)) =
-            voice_key_unwrap(&core.client.identity().seed(), &dh, &channel, &ct, &nonce)
-        else {
+        let Ok((key, salt, key_id)) = voice_key_unwrap_with_scalar(
+            &core.client.identity().dh_secret(),
+            &dh,
+            &channel,
+            &ct,
+            &nonce,
+        ) else {
             return;
         };
         let mut st = lock(&core.state);
@@ -555,7 +715,12 @@ fn spawn_unwrap(core: &Arc<Core>, raw: Value) {
     });
 }
 
-async fn run(core: Arc<Core>, mut events: EventStream, mut cmds: mpsc::UnboundedReceiver<Cmd>) {
+async fn run(
+    core: Arc<Core>,
+    mut events: EventStream,
+    mut cmds: mpsc::UnboundedReceiver<Cmd>,
+    give_back: Reclaim,
+) {
     let mut tick = tokio::time::interval(Duration::from_millis(25));
     #[cfg_attr(not(feature = "voice-pcm"), allow(clippy::let_unit_value))]
     let mut decoders = Decoders::default();
@@ -568,7 +733,11 @@ async fn run(core: Arc<Core>, mut events: EventStream, mut cmds: mpsc::Unbounded
             ev = events.next() => match ev {
                 None => break,
                 Some(Err(e)) => core.fail(e),
-                Some(Ok(Event::Hello { .. })) => rejoin(&core, &mut events).await,
+                Some(Ok(Event::Hello { .. })) => {
+                    if !rejoin(&core, &mut events).await {
+                        break;
+                    }
+                }
                 Some(Ok(ev)) => handle_event(&core, ev),
             },
             dg = receive(&conn) => match dg {
@@ -586,6 +755,10 @@ async fn run(core: Arc<Core>, mut events: EventStream, mut cmds: mpsc::Unbounded
             _ = tick.tick() => housekeeping(&core),
         }
     }
+    // A lent stream goes back to its owner; an own one closes with the room.
+    if core.lent {
+        let _ = give_back.send(events);
+    }
 }
 
 async fn receive(conn: &Option<Arc<transport::Link>>) -> std::result::Result<Vec<u8>, String> {
@@ -596,8 +769,9 @@ async fn receive(conn: &Option<Arc<transport::Link>>) -> std::result::Result<Vec
 }
 
 /// A second `hello` means the socket dropped and came back: the hub already
-/// ran `leave_voice`, so the old session is dead. Join again.
-async fn rejoin(core: &Arc<Core>, events: &mut EventStream) {
+/// ran `leave_voice`, so the old session is dead. Join again. False when that
+/// failed: there is no room any more.
+async fn rejoin(core: &Arc<Core>, events: &mut EventStream) -> bool {
     let channel = {
         let mut st = lock(&core.state);
         st.in_room = false;
@@ -606,13 +780,22 @@ async fn rejoin(core: &Arc<Core>, events: &mut EventStream) {
         st.channel_id.clone()
     };
     core.emit(VoiceEvent::Rejoining);
-    if let Err(e) = establish(core, events, &channel).await {
-        core.fail(e);
+    loop {
+        match establish(core, events, &channel, true).await {
+            Ok(true) => return true,
+            Ok(false) => {}
+            Err(e) => {
+                core.fail(e);
+                return false;
+            }
+        }
     }
 }
 
 fn handle_event(core: &Arc<Core>, ev: Event) {
-    let me = core.client.public_key();
+    let me = core.me();
+    // Messages about another room are not this session's.
+    let ours = |channel_id: &str| lock(&core.state).channel_id == channel_id;
     match ev {
         Event::Error { context, message } if context == "voice_position_update" => {
             core.emit(VoiceEvent::PositionRefused { reason: message });
@@ -620,195 +803,243 @@ fn handle_event(core: &Arc<Core>, ev: Event) {
         Event::Error { context, message } if context.starts_with("voice") => {
             core.fail(VoiceError::Refused(format!("{context}: {message}")).into());
         }
-        Event::Unknown { raw } => {
-            let Some(kind) = raw["type"].as_str() else {
-                return;
-            };
-            if !kind.starts_with("voice_") {
-                return;
-            }
-            let ours = {
-                let st = lock(&core.state);
-                // Messages about another room are not this session's.
-                raw["channel_id"]
-                    .as_str()
-                    .is_none_or(|c| c == st.channel_id)
-            };
-            if !ours {
-                return;
-            }
-            match kind {
-                "voice_participant_joined" => {
-                    if let Some(p) = participant(&raw["participant"]) {
-                        let mut st = lock(&core.state);
-                        st.roster.insert(p.sender_id, p);
-                        let list = roster_list(&st);
-                        drop(st);
-                        core.emit(VoiceEvent::Roster(list));
-                    }
-                }
-                "voice_participant_left" => {
-                    let left = str_of(&raw, "public_key").to_string();
-                    let (list, remaining) = {
-                        let mut st = lock(&core.state);
-                        let ids: Vec<u16> = st
-                            .roster
-                            .values()
-                            .filter(|p| p.public_key == left)
-                            .map(|p| p.sender_id)
-                            .collect();
-                        for id in ids {
-                            st.roster.remove(&id);
-                            st.marks.retain(|(s, _), _| *s != id);
-                        }
-                        st.remote.retain(|(pk, _), _| *pk != left);
-                        // Whoever left kept the key: a new one for the rest.
-                        let mut key = [0u8; 32];
-                        let mut salt = [0u8; 4];
-                        rand::rng().fill(&mut key);
-                        rand::rng().fill(&mut salt);
-                        st.own = OwnKey {
-                            key,
-                            salt,
-                            key_id: st.own.key_id + 1,
-                            ctr: 0,
-                        };
-                        let remaining: Vec<String> = st
-                            .roster
-                            .values()
-                            .filter(|p| p.public_key != me)
-                            .map(|p| p.public_key.clone())
-                            .collect();
-                        (roster_list(&st), remaining)
-                    };
-                    core.emit(VoiceEvent::Roster(list));
-                    spawn_offer(core, remaining);
-                }
-                "voice_roster_update" => {
-                    let entries: Vec<Participant> = raw["participants"]
-                        .as_array()
-                        .map(|a| a.iter().filter_map(participant).collect())
-                        .unwrap_or_default();
-                    let mut st = lock(&core.state);
-                    st.roster = entries.into_iter().map(|p| (p.sender_id, p)).collect();
-                    let list = roster_list(&st);
-                    drop(st);
-                    core.emit(VoiceEvent::Roster(list));
-                }
-                "voice_participant_speaking" => core.emit(VoiceEvent::Speaking {
-                    public_key: str_of(&raw, "public_key").to_string(),
-                    speaking: raw["speaking"].as_bool().unwrap_or(false),
-                }),
-                "voice_key_request" => {
-                    let newcomer = str_of(&raw, "new_pubkey").to_string();
-                    if let Some(id) = raw["new_sender_id"]
-                        .as_u64()
-                        .and_then(|v| u16::try_from(v).ok())
-                    {
-                        lock(&core.state)
-                            .roster
-                            .entry(id)
-                            .or_insert_with(|| Participant {
-                                public_key: newcomer.clone(),
-                                sender_id: id,
-                                display_name: None,
-                            });
-                    }
-                    if newcomer != me {
-                        spawn_offer(core, vec![newcomer]);
-                    }
-                }
-                "voice_key_received" => {
-                    if let Some(id) = raw["from_sender_id"]
-                        .as_u64()
-                        .and_then(|v| u16::try_from(v).ok())
-                    {
-                        lock(&core.state)
-                            .roster
-                            .entry(id)
-                            .or_insert_with(|| Participant {
-                                public_key: str_of(&raw, "from_pubkey").to_string(),
-                                sender_id: id,
-                                display_name: None,
-                            });
-                    }
-                    spawn_unwrap(core, raw);
-                }
-                "voice_talk_granted" if str_of(&raw, "public_key") == me => {
-                    lock(&core.state).may_speak = true;
-                    core.emit(VoiceEvent::TalkGranted);
-                }
-                // The hub already dropped us: no voice_leave, and no rejoin.
-                "voice_kicked" => {
-                    let mut st = lock(&core.state);
-                    if raw["channel_id"].as_str() != Some(st.channel_id.as_str()) {
-                        return;
-                    }
-                    st.in_room = false;
-                    st.conn = None;
-                    drop(st);
-                    core.emit(VoiceEvent::Kicked);
-                    let _ = core.cmd.send(Cmd::Leave);
-                }
-                "voice_move" => core.emit(VoiceEvent::MoveRequested {
-                    target_channel_id: str_of(&raw, "target_channel_id").to_string(),
-                    target_channel_name: str_of(&raw, "target_channel_name").to_string(),
-                    source_channel_id: raw["source_channel_id"].as_str().map(str::to_string),
-                    event_id: raw["event_id"].as_str().map(str::to_string),
-                    auto: raw["auto"].as_bool().unwrap_or(false),
-                }),
-                "voice_zone_state" => {
-                    let zones: Vec<Zone> = raw["zones"]
-                        .as_array()
-                        .map(|a| a.iter().filter_map(zone).collect())
-                        .unwrap_or_default();
-                    lock(&core.state).zones = zones.clone();
-                    core.emit(VoiceEvent::Zones(zones));
-                }
-                "voice_zone_created" => {
-                    if let Some(z) = zone(&raw) {
-                        let mut st = lock(&core.state);
-                        st.zones.retain(|x| x.zone_id != z.zone_id);
-                        st.zones.push(z);
-                        let zones = st.zones.clone();
-                        drop(st);
-                        core.emit(VoiceEvent::Zones(zones));
-                    }
-                }
-                "voice_zone_destroyed" => {
-                    let mut st = lock(&core.state);
-                    st.zones.retain(|z| z.zone_id != str_of(&raw, "zone_id"));
-                    let zones = st.zones.clone();
-                    drop(st);
-                    core.emit(VoiceEvent::Zones(zones));
-                }
-                "voice_position_updated" => {
-                    let position: Vec<f64> = raw["position"]
-                        .as_array()
-                        .map(|a| a.iter().filter_map(Value::as_f64).collect())
-                        .unwrap_or_default();
-                    let (zone_id, who) = (
-                        str_of(&raw, "zone_id").to_string(),
-                        str_of(&raw, "pubkey").to_string(),
-                    );
-                    if let Some(z) = lock(&core.state)
-                        .zones
-                        .iter_mut()
-                        .find(|z| z.zone_id == zone_id)
-                    {
-                        z.positions.insert(who.clone(), position.clone());
-                    }
-                    core.emit(VoiceEvent::Position {
-                        zone_id,
-                        public_key: who,
-                        position,
-                    });
-                }
-                "voice_joined" => {}
-                _ => core.emit(VoiceEvent::Unknown { raw }),
+        Event::VoiceParticipantJoined {
+            channel_id,
+            participant: info,
+        } if ours(&channel_id) => {
+            if let Some(p) = participant(&info) {
+                let mut st = lock(&core.state);
+                st.roster.insert(p.sender_id, p);
+                let list = roster_list(&st);
+                drop(st);
+                core.emit(VoiceEvent::Roster(list));
             }
         }
-        _ => {}
+        Event::VoiceParticipantLeft {
+            channel_id,
+            public_key: left,
+        } if ours(&channel_id) => {
+            let (list, remaining) = {
+                let mut st = lock(&core.state);
+                let ids: Vec<u16> = st
+                    .roster
+                    .values()
+                    .filter(|p| p.public_key == left)
+                    .map(|p| p.sender_id)
+                    .collect();
+                for id in ids {
+                    st.roster.remove(&id);
+                    st.marks.retain(|(s, _), _| *s != id);
+                }
+                st.remote.retain(|(pk, _), _| *pk != left);
+                // Whoever left kept the key: a new one for the rest.
+                let mut key = [0u8; 32];
+                let mut salt = [0u8; 4];
+                rand::rng().fill(&mut key);
+                rand::rng().fill(&mut salt);
+                st.own = OwnKey {
+                    key,
+                    salt,
+                    key_id: st.own.key_id + 1,
+                    ctr: 0,
+                };
+                let remaining: Vec<String> = st
+                    .roster
+                    .values()
+                    .filter(|p| p.public_key != me)
+                    .map(|p| p.public_key.clone())
+                    .collect();
+                (roster_list(&st), remaining)
+            };
+            core.emit(VoiceEvent::Roster(list));
+            spawn_offer(core, remaining);
+        }
+        Event::VoiceRosterUpdate {
+            channel_id,
+            participants,
+        } if ours(&channel_id) => {
+            let mut st = lock(&core.state);
+            st.roster = participants
+                .into_iter()
+                .map(|e| {
+                    (
+                        e.sender_id,
+                        Participant {
+                            public_key: e.public_key,
+                            sender_id: e.sender_id,
+                            display_name: e.display_name,
+                        },
+                    )
+                })
+                .collect();
+            let list = roster_list(&st);
+            drop(st);
+            core.emit(VoiceEvent::Roster(list));
+        }
+        Event::VoiceParticipantSpeaking {
+            channel_id,
+            public_key,
+            speaking,
+        } if ours(&channel_id) => core.emit(VoiceEvent::Speaking {
+            public_key,
+            speaking,
+        }),
+        Event::VoiceKeyRequest {
+            channel_id,
+            new_sender_id,
+            new_pubkey: newcomer,
+        } if ours(&channel_id) => {
+            lock(&core.state)
+                .roster
+                .entry(new_sender_id)
+                .or_insert_with(|| Participant {
+                    public_key: newcomer.clone(),
+                    sender_id: new_sender_id,
+                    display_name: None,
+                });
+            if newcomer != me {
+                spawn_offer(core, vec![newcomer]);
+            }
+        }
+        Event::VoiceKeyReceived {
+            channel_id,
+            from_sender_id,
+            from_pubkey,
+            ciphertext_hex,
+            nonce_hex,
+        } if ours(&channel_id) => {
+            lock(&core.state)
+                .roster
+                .entry(from_sender_id)
+                .or_insert_with(|| Participant {
+                    public_key: from_pubkey.clone(),
+                    sender_id: from_sender_id,
+                    display_name: None,
+                });
+            spawn_unwrap(core, from_pubkey, ciphertext_hex, nonce_hex);
+        }
+        Event::VoiceTalkGranted {
+            channel_id,
+            public_key,
+        } if ours(&channel_id) && public_key == me => {
+            lock(&core.state).may_speak = true;
+            core.emit(VoiceEvent::TalkGranted);
+        }
+        // The hub already dropped us: no voice_leave, and no rejoin.
+        Event::VoiceKicked { channel_id } => {
+            let mut st = lock(&core.state);
+            if channel_id != st.channel_id {
+                return;
+            }
+            st.in_room = false;
+            st.conn = None;
+            drop(st);
+            core.emit(VoiceEvent::Kicked);
+            let _ = core.cmd.send(Cmd::Leave);
+        }
+        Event::VoiceMove {
+            target_channel_id,
+            target_channel_name,
+            source_channel_id,
+            event_id,
+            auto,
+        } => core.emit(VoiceEvent::MoveRequested {
+            target_channel_id,
+            target_channel_name,
+            source_channel_id,
+            event_id,
+            auto,
+        }),
+        Event::VoiceZoneState { channel_id, zones } if ours(&channel_id) => {
+            let zones: Vec<Zone> = zones.iter().map(snapshot).collect();
+            lock(&core.state).zones = zones.clone();
+            core.emit(VoiceEvent::Zones(zones));
+        }
+        Event::VoiceZoneCreated {
+            channel_id,
+            zone_id,
+            name,
+            coordinate_system,
+            attenuation,
+        } if ours(&channel_id) => {
+            let z = zone(
+                &zone_id,
+                &name,
+                &coordinate_system,
+                &attenuation,
+                HashMap::new(),
+            );
+            let mut st = lock(&core.state);
+            st.zones.retain(|x| x.zone_id != z.zone_id);
+            st.zones.push(z);
+            let zones = st.zones.clone();
+            drop(st);
+            core.emit(VoiceEvent::Zones(zones));
+        }
+        Event::VoiceZoneDestroyed {
+            channel_id,
+            zone_id,
+        } if ours(&channel_id) => {
+            let mut st = lock(&core.state);
+            st.zones.retain(|z| z.zone_id != zone_id);
+            let zones = st.zones.clone();
+            drop(st);
+            core.emit(VoiceEvent::Zones(zones));
+        }
+        Event::VoicePositionUpdated {
+            channel_id,
+            zone_id,
+            pubkey,
+            position,
+        } if ours(&channel_id) => {
+            if let Some(z) = lock(&core.state)
+                .zones
+                .iter_mut()
+                .find(|z| z.zone_id == zone_id)
+            {
+                z.positions.insert(pubkey.clone(), position.clone());
+            }
+            core.emit(VoiceEvent::Position {
+                zone_id,
+                public_key: pubkey,
+                position,
+            });
+        }
+        // Answered during establish; a stray copy is not news.
+        Event::VoiceJoined { .. } => {}
+        Event::VoiceHands {
+            channel_id,
+            public_keys,
+        } if ours(&channel_id) => core.emit(VoiceEvent::Hands { public_keys }),
+        Event::VoicePins {
+            channel_id,
+            public_keys,
+        } if ours(&channel_id) => core.emit(VoiceEvent::Pins { public_keys }),
+        Event::VoiceParticipantSelfState {
+            channel_id,
+            public_key,
+            muted,
+            deafened,
+        } if ours(&channel_id) => core.emit(VoiceEvent::SelfState {
+            public_key,
+            muted,
+            deafened,
+        }),
+        Event::VoiceWhisperStarted { sender_pubkey } => core.emit(VoiceEvent::Whisper {
+            public_key: sender_pubkey,
+            active: true,
+        }),
+        Event::VoiceWhisperStopped { sender_pubkey } => core.emit(VoiceEvent::Whisper {
+            public_key: sender_pubkey,
+            active: false,
+        }),
+        ev => {
+            let surfaced = core.lent
+                || matches!(&ev, Event::Unknown { kind, .. } if kind.starts_with("voice_"));
+            if surfaced {
+                core.emit(VoiceEvent::Other(Box::new(ev)));
+            }
+        }
     }
 }
 
@@ -1108,6 +1339,124 @@ impl Voice {
         Ok(())
     }
 
+    /// Reports this program's own mute and deafen to the room
+    /// (`voice_self_state`) and applies them locally as [`Voice::set_muted`]
+    /// and [`Voice::set_deafened`] do.
+    pub async fn set_self_state(&self, muted: bool, deafened: bool) -> Result<()> {
+        self.set_muted(muted);
+        self.set_deafened(deafened);
+        let channel_id = self.channel_id();
+        self.core
+            .sender
+            .send(ClientMessage::VoiceSelfState {
+                channel_id,
+                muted,
+                deafened,
+            })
+            .await
+    }
+
+    /// Whispers to `targets` until [`Voice::stop_whisper`]; frames sent
+    /// meanwhile reach only them. The hub resolves users, channels and roles.
+    pub async fn start_whisper(&self, targets: &[WhisperTarget]) -> Result<()> {
+        self.core
+            .sender
+            .send(ClientMessage::VoiceWhisperStart {
+                targets: targets.to_vec(),
+            })
+            .await
+    }
+
+    pub async fn stop_whisper(&self) -> Result<()> {
+        self.core.sender.send(ClientMessage::VoiceWhisperStop).await
+    }
+
+    /// Refuses incoming whispers. Held by the hub per connection, so it
+    /// outlives the room.
+    pub async fn set_whisper_optout(&self, enabled: bool) -> Result<()> {
+        self.core
+            .sender
+            .send(ClientMessage::VoiceWhisperOptout { enabled })
+            .await
+    }
+
+    /// Asks the floor in a room with a talk-power threshold.
+    pub async fn raise_hand(&self) -> Result<()> {
+        self.core.client.raise_hand(&self.channel_id()).await
+    }
+
+    pub async fn lower_hand(&self, public_key: &str) -> Result<()> {
+        self.core
+            .client
+            .lower_hand(&self.channel_id(), public_key)
+            .await
+    }
+
+    pub async fn raised_hands(&self) -> Result<Vec<String>> {
+        self.core.client.raised_hands(&self.channel_id()).await
+    }
+
+    /// Needs the moderator's talk-grant permission; see [`Client::grant_talk`].
+    pub async fn grant_talk(&self, public_key: &str) -> Result<()> {
+        self.core
+            .client
+            .grant_talk(&self.channel_id(), public_key)
+            .await
+    }
+
+    pub async fn list_pins(&self) -> Result<VoicePins> {
+        self.core.client.list_voice_pins(&self.channel_id()).await
+    }
+
+    pub async fn pin(&self, public_key: &str) -> Result<()> {
+        self.core
+            .client
+            .pin_voice(&self.channel_id(), public_key)
+            .await
+    }
+
+    pub async fn unpin(&self, public_key: &str) -> Result<()> {
+        self.core
+            .client
+            .unpin_voice(&self.channel_id(), public_key)
+            .await
+    }
+
+    /// Removes `public_key` from the room only (`voice.kick`).
+    pub async fn kick(&self, public_key: &str) -> Result<()> {
+        self.core
+            .client
+            .kick_voice(&self.channel_id(), public_key)
+            .await
+    }
+
+    /// Asks `public_key` to move to another channel (they get
+    /// [`VoiceEvent::MoveRequested`]); the hub moves no one.
+    pub async fn request_move(
+        &self,
+        public_key: &str,
+        target_channel_id: &str,
+        event_id: Option<&str>,
+    ) -> Result<()> {
+        self.core
+            .sender
+            .send(ClientMessage::VoiceMove {
+                target_pubkey: public_key.into(),
+                target_channel_id: target_channel_id.into(),
+                event_id: event_id.map(str::to_string),
+            })
+            .await
+    }
+
+    /// The stream lent to [`Client::join_voice_on`], once the room has ended
+    /// (after `leave` or a kick). `None` for a room on its own socket, when
+    /// already taken, or if the stream ended with the room. Waits for the
+    /// room to end.
+    pub async fn reclaim_stream(&self) -> Option<EventStream> {
+        let rx = self.reclaim.lock().await.take()?;
+        rx.await.ok()
+    }
+
     /// Needs `channels.manage` on the channel. `attenuation` is the hub's
     /// `{model, max_radius, ref_dist, rolloff}` object; `{}` takes the
     /// defaults. `auth_mode` is `creator_only` or `any_channel_member`.
@@ -1127,6 +1476,7 @@ impl Voice {
                 coordinate_system: coordinate_system.into(),
                 attenuation,
                 auth_mode: auth_mode.into(),
+                session_id: None,
             })
             .await
     }
@@ -1167,7 +1517,9 @@ impl Voice {
             .await?;
         drop(conn);
         // Lets the hub read voice_leave before the socket closes.
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        if !self.core.lent {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         let _ = self.core.cmd.send(Cmd::Leave);
         Ok(())
     }

@@ -3,12 +3,13 @@
 //! Regenerates `src/generated/mod.rs` from a Wavvon-docs checkout and records
 //! the docs commit in `src/generated/SPEC_COMMIT`.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use quote::quote;
+use quote::{quote, ToTokens};
 
-use progenitor::{GenerationSettings, Generator, InterfaceStyle};
+use progenitor::{GenerationSettings, Generator, HooksMode, InterfaceStyle};
 
 fn git(docs: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -53,16 +54,21 @@ fn main() {
     for n in &notes {
         eprintln!("spec fix: {n}");
     }
+    let tri_state = tri_state_fields(&value);
     let spec: openapiv3::OpenAPI = serde_yaml::from_value(value).expect("openapi 3.0 shape");
 
     let mut settings = GenerationSettings::default();
     settings
         .with_interface(InterfaceStyle::Builder)
         .with_inner_type(quote!(crate::session::Session))
-        .with_pre_hook_async(quote!(crate::session::attach_bearer));
+        .with_pre_hook_async(quote!(crate::session::attach_bearer))
+        .with_hooks(HooksMode::Expected);
     let mut generator = Generator::new(&settings);
     let tokens = generator.generate_tokens(&spec).expect("progenitor");
-    let ast = syn::parse2(tokens).expect("generated code parses");
+    let mut ast: syn::File = syn::parse2(tokens).expect("generated code parses");
+    for line in make_tri_state(&mut ast, &tri_state) {
+        eprintln!("tri-state: {line}");
+    }
     let code = prettyplease::unparse(&ast);
     let out = root.join("src/generated");
     std::fs::create_dir_all(&out).unwrap();
@@ -116,4 +122,258 @@ fn has_unsupported_body(op: &Mapping) -> bool {
     content
         .keys()
         .any(|k| k.as_str() != Some("application/json"))
+}
+
+/// Optional `nullable: true` properties of request bodies, as (generated type, field) pairs. Typify gives an inline
+/// body the name `<OperationId>Body`; component schemas are followed through every `$ref` below a body.
+fn tri_state_fields(spec: &Value) -> BTreeSet<(String, String)> {
+    let mut found = BTreeSet::new();
+    let schemas = spec.get("components").and_then(|c| c.get("schemas"));
+    let mut seen = BTreeSet::new();
+    let Some(Value::Mapping(paths)) = spec.get("paths") else {
+        return found;
+    };
+    for item in paths.values() {
+        let Value::Mapping(item) = item else { continue };
+        for op in item.values() {
+            let Some(body) = op
+                .get("requestBody")
+                .and_then(|b| b.get("content"))
+                .and_then(|c| c.get("application/json"))
+                .and_then(|j| j.get("schema"))
+            else {
+                continue;
+            };
+            let name = match body.get("$ref").and_then(Value::as_str) {
+                Some(r) => ref_name(r),
+                None => {
+                    let id = op.get("operationId").and_then(Value::as_str);
+                    format!("{}Body", pascal(id.expect("operationId on an inline body")))
+                }
+            };
+            collect_tri_state(&name, body, schemas, &mut seen, &mut found);
+        }
+    }
+    found
+}
+
+fn ref_name(r: &str) -> String {
+    r.rsplit('/').next().unwrap_or(r).to_string()
+}
+
+fn pascal(s: &str) -> String {
+    s.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| w[..1].to_uppercase() + &w[1..])
+        .collect()
+}
+
+fn collect_tri_state(
+    name: &str,
+    schema: &Value,
+    schemas: Option<&Value>,
+    seen: &mut BTreeSet<String>,
+    found: &mut BTreeSet<(String, String)>,
+) {
+    if let Some(r) = schema.get("$ref").and_then(Value::as_str) {
+        let target = ref_name(r);
+        if let Some(s) = schemas.and_then(|s| s.get(target.as_str())) {
+            if seen.insert(target.clone()) {
+                collect_tri_state(&target, s, schemas, seen, found);
+            }
+        }
+        return;
+    }
+    let required: Vec<&str> = schema
+        .get("required")
+        .and_then(Value::as_sequence)
+        .map(|r| r.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    if let Some(Value::Mapping(props)) = schema.get("properties") {
+        for (field, prop) in props {
+            let Some(field) = field.as_str() else {
+                continue;
+            };
+            if prop.get("nullable").and_then(Value::as_bool) == Some(true)
+                && !required.contains(&field)
+            {
+                found.insert((name.to_string(), field.to_string()));
+            }
+            collect_tri_state("", prop, schemas, seen, found);
+        }
+    }
+    if let Some(items) = schema.get("items") {
+        collect_tri_state("", items, schemas, seen, found);
+    }
+    for key in ["allOf", "oneOf", "anyOf"] {
+        if let Some(Value::Sequence(parts)) = schema.get(key) {
+            for part in parts {
+                collect_tri_state(name, part, schemas, seen, found);
+            }
+        }
+    }
+}
+
+/// Turns each listed `Option<T>` field into `Option<Option<T>>` (serde via `crate::double_option`) in `types::X` and
+/// in `types::builder::X`, so a typed request can send an explicit `null`. Panics when a pair is not found: a spec or
+/// generator naming change must not silently drop the distinction.
+fn make_tri_state(ast: &mut syn::File, pairs: &BTreeSet<(String, String)>) -> Vec<String> {
+    let mut done = BTreeSet::new();
+    for item in &mut ast.items {
+        let syn::Item::Mod(types) = item else {
+            continue;
+        };
+        if types.ident != "types" {
+            continue;
+        }
+        let Some((_, items)) = &mut types.content else {
+            continue;
+        };
+        for item in items.iter_mut() {
+            match item {
+                syn::Item::Struct(s) => patch_struct(s, pairs, &mut done, false),
+                syn::Item::Mod(m) if m.ident == "builder" => {
+                    let Some((_, items)) = &mut m.content else {
+                        continue;
+                    };
+                    for item in items.iter_mut() {
+                        match item {
+                            syn::Item::Struct(s) => patch_struct(s, pairs, &mut done, true),
+                            syn::Item::Impl(i) => patch_builder_setters(i, pairs),
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for (ty, field) in pairs {
+        for builder in [false, true] {
+            assert!(
+                done.contains(&(ty.clone(), field.clone(), builder)),
+                "tri-state field {ty}.{field} (builder: {builder}) not found in the generated code"
+            );
+        }
+    }
+    pairs.iter().map(|(t, f)| format!("{t}.{f}")).collect()
+}
+
+fn field_name(f: &syn::Field) -> Option<String> {
+    let id = f.ident.as_ref()?.to_string();
+    Some(
+        id.trim_start_matches("r#")
+            .trim_end_matches('_')
+            .to_string(),
+    )
+}
+
+fn patch_struct(
+    s: &mut syn::ItemStruct,
+    pairs: &BTreeSet<(String, String)>,
+    done: &mut BTreeSet<(String, String, bool)>,
+    builder: bool,
+) {
+    let ty = s.ident.to_string();
+    let syn::Fields::Named(fields) = &mut s.fields else {
+        return;
+    };
+    for f in &mut fields.named {
+        let Some(name) = field_name(f) else { continue };
+        if !pairs.contains(&(ty.clone(), name.clone())) {
+            continue;
+        }
+        if builder {
+            let Some(opt) = result_ok_arg(&mut f.ty) else {
+                continue;
+            };
+            wrap_option(opt);
+        } else {
+            wrap_option(&mut f.ty);
+            let rename: Vec<_> = f
+                .attrs
+                .iter()
+                .filter(|a| {
+                    a.path().is_ident("serde") && a.to_token_stream().to_string().contains("rename")
+                })
+                .cloned()
+                .collect();
+            f.attrs.retain(|a| !a.path().is_ident("serde"));
+            f.attrs.extend(rename);
+            f.attrs.push(syn::parse_quote!(
+                #[serde(
+                    default,
+                    skip_serializing_if = "::std::option::Option::is_none",
+                    with = "crate::double_option"
+                )]
+            ));
+        }
+        done.insert((ty.clone(), name, builder));
+    }
+}
+
+fn result_ok_arg(ty: &mut syn::Type) -> Option<&mut syn::Type> {
+    let syn::Type::Path(p) = ty else { return None };
+    let seg = p.path.segments.last_mut()?;
+    if seg.ident != "Result" {
+        return None;
+    }
+    let syn::PathArguments::AngleBracketed(a) = &mut seg.arguments else {
+        return None;
+    };
+    match a.args.first_mut()? {
+        syn::GenericArgument::Type(t) => Some(t),
+        _ => None,
+    }
+}
+
+fn wrap_option(ty: &mut syn::Type) {
+    let inner = ty.clone();
+    *ty = syn::parse_quote!(::std::option::Option<#inner>);
+}
+
+/// The setter `fn field<T>(self, value: T) where T: TryInto<Option<X>>` takes `TryInto<Option<Option<X>>>`.
+fn patch_builder_setters(i: &mut syn::ItemImpl, pairs: &BTreeSet<(String, String)>) {
+    if i.trait_.is_some() {
+        return;
+    }
+    let syn::Type::Path(p) = &*i.self_ty else {
+        return;
+    };
+    let Some(seg) = p.path.segments.last() else {
+        return;
+    };
+    let ty = seg.ident.to_string();
+    for item in &mut i.items {
+        let syn::ImplItem::Fn(f) = item else { continue };
+        let name = f.sig.ident.to_string();
+        let name = name.trim_start_matches("r#").trim_end_matches('_');
+        if !pairs.contains(&(ty.clone(), name.to_string())) {
+            continue;
+        }
+        let Some(w) = &mut f.sig.generics.where_clause else {
+            continue;
+        };
+        for pred in &mut w.predicates {
+            let syn::WherePredicate::Type(pt) = pred else {
+                continue;
+            };
+            for b in &mut pt.bounds {
+                let syn::TypeParamBound::Trait(t) = b else {
+                    continue;
+                };
+                let Some(last) = t.path.segments.last_mut() else {
+                    continue;
+                };
+                if last.ident != "TryInto" {
+                    continue;
+                }
+                if let syn::PathArguments::AngleBracketed(a) = &mut last.arguments {
+                    if let Some(syn::GenericArgument::Type(t)) = a.args.first_mut() {
+                        wrap_option(t);
+                    }
+                }
+            }
+        }
+    }
 }

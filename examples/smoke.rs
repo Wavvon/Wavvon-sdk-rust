@@ -45,8 +45,8 @@ async fn main() -> Out {
         Ok::<_, wavvon_sdk::Error>(
             channels
                 .iter()
-                .find(|c| c.is_category != Some(true))
-                .and_then(|c| c.id.clone()),
+                .find(|c| !c.is_category)
+                .map(|c| c.id.clone()),
         )
     };
     let channel = match find_channel().await? {

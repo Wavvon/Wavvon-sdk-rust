@@ -27,6 +27,11 @@ data channel through `str0m`, on hubs with `voice.webrtc`; Opus passthrough; DTL
 builds C code); `voice-pcm` adds `send_pcm` and decoded PCM on receive (links libopus through `audiopus`, which needs
 a C compiler and cmake).
 
+TLS roots: REST (reqwest) always verifies through the platform verifier, so a hub behind a corporate CA installed in the
+OS store works. The WebSocket trusts the bundled Mozilla roots by default (feature `webpki-roots`); feature
+`native-roots` also loads the platform's root certificates for it (`rustls-native-certs`). For the OS store only,
+use `default-features = false, features = ["native-roots"]`.
+
 ## Quick start
 
 ```rust
@@ -73,9 +78,10 @@ A fuller bot with a slash command is `examples/echo_bot.rs`.
 | Auth: `tagged-v2` signing bound to the hub key from `/info` (`tagged-v1` for older hubs); a missing or unknown scheme is refused | `auth` |
 | Retry: capped exponential backoff with jitter on 429/5xx/408/network; transient is `Error::Transient`, never an answer | `retry`, `Client` |
 | Re-auth on 401, observable `ConnectionState` | `Client::state` |
+| Any hub route the generated client lacks, under the same session, retry and re-auth rules: `request(method, path, query, json)`; `request_raw(.., content_type, body)` for uploads and multipart (one attempt, no per-attempt timeout, since the body cannot be repeated) | `Client::request`, `Client::request_raw`, `HubResponse` |
 | Capabilities from `GET /info`, typed `Error::UnsupportedByHub` | `caps`, `Client::require` |
 | Keyset pager as a `Stream` (`Client::users`) | `pager` |
-| WebSocket loop: seq tracking, `resume`, `replay_unavailable` surfaced, `Event::Unknown { raw }` | `Client::events` |
+| WebSocket loop: seq tracking, `resume`, `replay_unavailable` surfaced, `Event::Unknown { kind, raw }`, every hub frame typed | `Client::events` |
 | HTTP polling `GET /me/events` | `Client::poll_events` (cursor = last `seq`) |
 | App registration | `Client::put_app_profile`, `put_app_commands`, `put_app_subscriptions`, `app_registration` |
 | Declared permission needs, read back with `held` per entry | `AppProfile::needs`, `AppRegistration::needs` |
@@ -84,6 +90,7 @@ A fuller bot with a slash command is `examples/echo_bot.rs`.
 | Invite-directory listing: publish and remove this program's signed `wavvon.identity` listing | `publish_listing`, `unpublish_listing`, `directory` |
 | Mini-app host side | `EventSender::announce_mini_app`, `send_to_player`, `Event::MiniAppMessage` |
 | Voice: join, 20 ms-paced `send_opus` / `send_pcm`, mute, deafen, proximity, key rotation, rejoin on a dropped socket (features `voice`, `voice-pcm`) | `Client::join_voice`, `voice::Voice` |
+| Voice room: whisper, self state, floor (raise/lower hand, grant talk), stage pins, kick, move request; also from a program that only moderates; alliance voice; voice on the program's own stream | `Voice::start_whisper` .. `request_move`, `Client::raise_hand` .. `kick_voice`, `Client::join_alliance_voice`, `Client::join_voice_on` |
 | E2E DMs: publish the DH key, send double-ratchet v2, read v2 and v1 (1:1 only), signature checks incl. `signer_cert`; never a silent plaintext fallback | `Client::publish_dh_key`, `Client::dms()` |
 | DH pins and ratchet sessions behind a store trait (in-memory default) | `StateStore`, `ConnectOptions::store` |
 
@@ -95,7 +102,8 @@ A fuller bot with a slash command is `examples/echo_bot.rs`.
 | `needs` in `put_app_profile` (left out, not refused, on a hub without it) | `apps.needs` |
 | `Client::users` paging | `list.cursor` |
 | Other `limit` + `cursor` lists (via the generated client) | `list.cursor.lists` |
-| `join_voice` | `channels.voice` (and a `voice_wt_url` in `voice_joined`) |
+| `join_voice` | `channels.voice`, `voice.webrtc` |
+| `join_alliance_voice` | `voice.alliance` on both hubs |
 | v2 signed plaintext in `Dms::send_plaintext` | `dms.plaintext.v2` |
 | A hub that sends `X-Wavvon-Signature-V1` (the verifiers require it) | `webhooks.signedtimestamp` |
 
@@ -142,7 +150,10 @@ voice.leave().await?;
 The SDK carries audio and judges none of it. Refusals are interop facts: a packet that is not exactly 20 ms (desktop
 cannot decode it), `MayNotSpeak` while talk power is missing. Mute and deafen are local; `VoiceEvent::MoveRequested` is
 a request the program may ignore. The room lives on a WebSocket of its own, so `client.events()` does not repeat voice
-messages. Examples: `examples/voice_ogg.rs` (play an Ogg Opus file), `examples/smoke_voice.rs` (real hub).
+messages. Pass your own stream with `join_voice_on(channel, events, opts)` to ride it instead: events that are not about
+the room come back as `VoiceEvent::Other`, and `voice.reclaim_stream()` returns the stream after `leave` or a kick.
+`join_alliance_voice(alliance_id, channel_id)` mints a grant on this hub and joins the owning hub as a voice-only visitor;
+the returned `Voice`'s floor, pin and DH calls go to the owning hub. A paired device (an identity with a DH override) joins like any other: voice keys are wrapped with its scalar. Examples: `examples/voice_ogg.rs` (play an Ogg Opus file), `examples/smoke_voice.rs` (real hub).
 
 ## Encrypted DMs
 
@@ -175,6 +186,23 @@ verify_dispatch(&client.hub_public_key(), &headers, raw_body_bytes, unix_now())?
 Pass the hub key *you* trust (`Client::hub_public_key`), not the one in the request: a signature checked against a key
 the sender names proves nothing. Verify the raw bytes before parsing. The 300 s window is enforced.
 
+## Devices, pairing, recovery, backup (tier 2)
+
+On top of `wavvon-identity`, mirroring the TypeScript SDK. Calls that carry no session take an explicit hub URL and a
+`HubCallOptions`; the one that needs a session (`devices::register_device_cert`, `ensure_self_device_cert`) takes the
+`Client`, and the hub accepts a cert only for the session's own key.
+
+- `master`: master seed and pubkey from entropy, DH scalar, prefs-blob key.
+- `identity_wire`: build and verify subkey certs, revocations, pairing offers and claims, recovery proofs.
+- `devices`: list and register certs, list, post and sign revocations.
+- `pairing`: both sides of a pairing. The new device ends in a `PairedDevice` whose `identity()` is
+  `Identity::device(seed, cert, Some(dh_scalar))`.
+- `recovery`: contacts (session), rotation requests and attestations (no session).
+- `home_hub`: build, sign, read and publish the home hub designation; `ensure_home_hub_designation` makes the first hub home and never overrides a choice.
+- `prefs_blob`: derive, encrypt, sign, push and pull the prefs blob. `PrefsBlobSync` pulls the highest verified version from any home hub, pushes to all of them and recovers from a lost version race; a paired device reads with the handed-over key (`PrefsBlobSync::read_only`) and cannot write. `pull` returns `Ok(None)` only when at least one target answered without a readable blob; when none answered it is `Error::Transient`. Fields the SDK does not know are carried forward.
+- `backup`, `archive`, `phrase`, `ecies`: the `.wavvon-backup` and archive envelopes (Argon2id is heavy: call from
+  `spawn_blocking`), the 24-word phrase, the key wrap.
+
 ## Conformance
 
 `tests/conformance.rs` asserts the tier-1 vectors (`auth_challenge`, `webhook_delivery_hub`,
@@ -205,5 +233,5 @@ invocation.
 
 ## Not here
 
-Tier 2 (multi-device, home hubs) is a later layer. `/auth/*` always goes to the hub itself, not to a
+Tier 2 is in (above). `/auth/*` always goes to the hub itself, not to a
 farm in front of it.

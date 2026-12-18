@@ -17,7 +17,7 @@ use futures::StreamExt;
 use serde_json::{json, Value};
 use wavvon_sdk::apps::{AppNeed, AppNeedStatus, AppProfile};
 use wavvon_sdk::retry::RetryPolicy;
-use wavvon_sdk::{Client, ConnectOptions, Error, Event, EventsOptions, Identity};
+use wavvon_sdk::{Client, ConnectOptions, Error, Event, EventsOptions, Identity, SocketState};
 
 struct Mock {
     caps: Vec<&'static str>,
@@ -29,7 +29,11 @@ struct Mock {
     resumes: Mutex<Vec<i64>>,
     /// A kick, ban or leave: the hub refuses every new login.
     refuse_logins: AtomicBool,
+    refused_logins: AtomicU32,
     profile: Mutex<Option<Value>>,
+    ticket_503s: AtomicU32,
+    /// Socket URLs that carried the session token instead of a ticket.
+    token_urls: AtomicU32,
 }
 
 type Shared = Arc<Mock>;
@@ -70,6 +74,7 @@ async fn verify(State(m): State<Shared>, Json(body): Json<Value>) -> Response {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     if m.refuse_logins.load(Ordering::SeqCst) {
+        m.refused_logins.fetch_add(1, Ordering::SeqCst);
         return (StatusCode::FORBIDDEN, "banned").into_response();
     }
     let n = m.logins.fetch_add(1, Ordering::SeqCst) + 1;
@@ -127,6 +132,16 @@ async fn post_message(State(m): State<Shared>, h: HeaderMap, Json(b): Json<Value
     .into_response()
 }
 
+async fn ws_ticket(State(m): State<Shared>, h: HeaderMap) -> Response {
+    if !authed(&m, &h) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if take_one(&m.ticket_503s) {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    Json(json!({ "ticket": "t1", "expires_in": 30 })).into_response()
+}
+
 async fn users(
     State(m): State<Shared>,
     h: HeaderMap,
@@ -154,7 +169,12 @@ async fn ws(
     Query(q): Query<HashMap<String, String>>,
     up: WebSocketUpgrade,
 ) -> Response {
-    if q.get("token") != Some(&*m.valid_token.lock().unwrap()) {
+    if q.contains_key("token") {
+        m.token_urls.fetch_add(1, Ordering::SeqCst);
+    }
+    let ticketed =
+        m.caps.contains(&"ws.ticket") && q.get("ticket").map(String::as_str) == Some("t1");
+    if !ticketed && q.get("token") != Some(&*m.valid_token.lock().unwrap()) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     up.on_upgrade(move |socket| serve_ws(m, socket))
@@ -180,14 +200,25 @@ async fn serve_ws(m: Shared, mut socket: WebSocket) {
         let _ = socket.send(hub_event(2)).await;
         let _ = socket
             .send(Message::text(
-                json!({ "type": "voice_joined", "channel_id": "c" }).to_string(),
+                json!({ "type": "future_frame", "channel_id": "c" }).to_string(),
             ))
             .await;
         tokio::time::sleep(Duration::from_millis(150)).await;
         return;
     }
-    while let Some(Ok(Message::Text(t))) = socket.recv().await {
+    // The client sends a WebSocket ping frame right after connecting; only a close or an
+    // error ends the loop, not a frame that is not text.
+    while let Some(Ok(frame)) = socket.recv().await {
+        let Message::Text(t) = frame else { continue };
         let v: Value = serde_json::from_str(t.as_str()).unwrap();
+        if v["type"] == "ping" {
+            let _ = socket
+                .send(Message::text(
+                    json!({ "type": "pong", "nonce": v["nonce"], "outbound_loss_pct": 2.0 })
+                        .to_string(),
+                ))
+                .await;
+        }
         if v["type"] == "resume" {
             m.resumes
                 .lock()
@@ -214,7 +245,10 @@ async fn spawn(caps: &[&'static str], challenge_429s: u32, me_app_503s: u32) -> 
         ws_conns: AtomicU32::new(0),
         resumes: Mutex::new(Vec::new()),
         refuse_logins: AtomicBool::new(false),
+        refused_logins: AtomicU32::new(0),
         profile: Mutex::new(None),
+        ticket_503s: AtomicU32::new(0),
+        token_urls: AtomicU32::new(0),
     });
     let app = Router::new()
         .route("/info", get(info))
@@ -226,6 +260,7 @@ async fn spawn(caps: &[&'static str], challenge_429s: u32, me_app_503s: u32) -> 
         .route("/channels/{id}/messages", post(post_message))
         .route("/users", get(users))
         .route("/ws", get(ws))
+        .route("/ws/ticket", post(ws_ticket))
         .with_state(mock.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -243,6 +278,7 @@ fn fast() -> ConnectOptions {
             cap: Duration::from_millis(20),
         },
         store: None,
+        ..Default::default()
     }
 }
 
@@ -364,6 +400,22 @@ async fn a_dead_session_reauthenticates_by_itself() {
 }
 
 #[tokio::test]
+async fn a_refused_login_is_not_repeated_by_every_request() {
+    let (url, mock) = spawn(&["apps.register"], 0, 0).await;
+    let client = connect(&url).await;
+    *mock.valid_token.lock().unwrap() = "revoked".into();
+    mock.refuse_logins.store(true, Ordering::SeqCst);
+    for _ in 0..5 {
+        let refused = client.send_message("chan", "hi", None).await;
+        assert!(
+            matches!(&refused, Err(Error::Status { status: 403, body }) if body == "banned"),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(mock.refused_logins.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn users_pager_walks_every_page_through_the_generated_client() {
     let (url, _) = spawn(&["list.cursor"], 0, 0).await;
     let client = connect(&url).await;
@@ -394,7 +446,9 @@ async fn websocket_reconnects_and_resumes_from_the_last_seq() {
     assert!(matches!(seen[0], Event::Hello { .. }));
     assert!(matches!(&seen[1], Event::Hub(h) if h.seq == 1));
     assert!(matches!(&seen[2], Event::Hub(h) if h.seq == 2));
-    assert!(matches!(&seen[3], Event::Unknown { raw } if raw["type"] == "voice_joined"));
+    assert!(
+        matches!(&seen[3], Event::Unknown { kind, raw } if kind == "future_frame" && raw["channel_id"] == "c")
+    );
     assert!(matches!(seen[4], Event::Hello { .. }), "second connection");
     assert!(matches!(&seen[5], Event::Hub(h) if h.seq == 3));
     assert!(
@@ -444,4 +498,146 @@ async fn websocket_stops_for_good_when_the_hub_refuses_a_fresh_login() {
         wavvon_sdk::ConnectionState::Closed
     );
     assert_eq!(mock.ws_conns.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn pings_feed_connection_stats_and_when_open_resolves() {
+    let (url, _mock) = spawn(&["apps.register"], 0, 0).await;
+    let client = connect(&url).await;
+    let mut events = client.events(EventsOptions {
+        ping_interval: Some(Duration::from_millis(20)),
+        ..Default::default()
+    });
+    assert_eq!(events.connection_stats().samples, 0);
+    assert_eq!(events.outbound_loss_percent(), None);
+    events.when_open(Duration::from_secs(10)).await.unwrap();
+    // The first connection drops on its own; the probes run on the second.
+    let mut pongs = 0;
+    while pongs < 2 {
+        let ev = tokio::time::timeout(Duration::from_secs(10), events.next())
+            .await
+            .expect("event in time")
+            .expect("stream open")
+            .expect("no fatal error");
+        if matches!(ev, Event::Pong { .. }) {
+            pongs += 1;
+        }
+    }
+    let stats = events.connection_stats();
+    assert!(stats.samples >= 1 && stats.rtt_ms.is_some());
+    assert_eq!(events.outbound_loss_percent(), Some(2.0));
+    events.reconnect_now();
+}
+
+#[tokio::test]
+async fn send_raw_reaches_the_hub_untouched() {
+    let (url, _mock) = spawn(&["apps.register"], 0, 0).await;
+    let client = connect(&url).await;
+    let mut events = client.events(EventsOptions::default());
+    // The first connection of the mock drops by itself; use the second.
+    let mut hellos = 0;
+    while hellos < 2 {
+        let ev = tokio::time::timeout(Duration::from_secs(10), events.next())
+            .await
+            .expect("event in time")
+            .expect("stream open")
+            .expect("no fatal error");
+        if matches!(ev, Event::Hello { .. }) {
+            hellos += 1;
+        }
+    }
+    events
+        .sender()
+        .send_raw(json!({ "type": "ping", "nonce": 1 }))
+        .await
+        .unwrap();
+    let mut got = false;
+    for _ in 0..8 {
+        match tokio::time::timeout(Duration::from_secs(10), events.next()).await {
+            Ok(Some(Ok(Event::Pong { nonce: 1, .. }))) => {
+                got = true;
+                break;
+            }
+            Ok(Some(Ok(_))) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(got, "the raw ping was answered");
+}
+
+#[tokio::test]
+async fn a_rest_relogin_does_not_move_the_socket_state() {
+    let (url, mock) = spawn(&["apps.register"], 0, 0).await;
+    let client = connect(&url).await;
+    let mut events = client.events(EventsOptions::default());
+    let mut hellos = 0;
+    // The fake hub drops its first socket; the second one stays.
+    while hellos < 2 {
+        let ev = tokio::time::timeout(Duration::from_secs(10), events.next())
+            .await
+            .expect("event in time")
+            .expect("stream open")
+            .expect("no fatal error");
+        hellos += u32::from(matches!(ev, Event::Hello { .. }));
+    }
+    let mut socket = events.socket_states();
+    assert_eq!(*socket.borrow_and_update(), SocketState::Open);
+    let mut session = client.state();
+    session.borrow_and_update();
+
+    *mock.valid_token.lock().unwrap() = "revoked-elsewhere".into();
+    client.send_message("chan", "hi", None).await.unwrap();
+
+    assert!(
+        session.has_changed().unwrap(),
+        "the session logged in again"
+    );
+    assert!(!socket.has_changed().unwrap(), "the socket never closed");
+}
+
+#[tokio::test]
+async fn the_socket_url_carries_a_ticket_where_the_hub_offers_one() {
+    let (url, _) = spawn(&["ws.ticket"], 0, 0).await;
+    let client = connect(&url).await;
+    let ws = url.replacen("http", "ws", 1);
+    assert_eq!(
+        client.socket_url().await.unwrap(),
+        format!("{ws}/ws?ticket=t1")
+    );
+
+    let (url, _) = spawn(&["apps.register"], 0, 0).await;
+    let client = connect(&url).await;
+    let ws = url.replacen("http", "ws", 1);
+    assert_eq!(
+        client.socket_url().await.unwrap(),
+        format!("{ws}/ws?token=tok-1")
+    );
+}
+
+#[tokio::test]
+async fn a_failed_ticket_request_never_puts_the_token_in_the_url() {
+    let (url, mock) = spawn(&["ws.ticket", "apps.register"], 0, 0).await;
+    let client = connect(&url).await;
+    mock.ticket_503s.store(1, Ordering::SeqCst);
+    let err = client.socket_url().await.unwrap_err();
+    assert!(matches!(err, Error::Transient { .. }), "{err:?}");
+
+    mock.ticket_503s.store(2, Ordering::SeqCst);
+    let mut events = client.events(EventsOptions::default());
+    let first = tokio::time::timeout(Duration::from_secs(10), events.next())
+        .await
+        .expect("event in time")
+        .expect("stream open")
+        .expect("no fatal error");
+    assert!(matches!(first, Event::Hello { .. }));
+    assert_eq!(
+        mock.ticket_503s.load(Ordering::SeqCst),
+        0,
+        "both refusals were met"
+    );
+    assert_eq!(
+        mock.token_urls.load(Ordering::SeqCst),
+        0,
+        "the token never reached a URL"
+    );
 }

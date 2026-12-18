@@ -2,7 +2,7 @@ use ed25519_dalek::{Signer, SigningKey};
 
 use crate::error::AuthError;
 
-pub use wavvon_identity::AUTH_CHALLENGE_SCHEME;
+pub use wavvon_identity::{SubkeyCert, AUTH_CHALLENGE_SCHEME};
 
 /// The scheme a current hub or farm names: the answer is bound to its key.
 pub const BOUND_AUTH_CHALLENGE_SCHEME: &str = "tagged-v2";
@@ -14,13 +14,68 @@ pub const AUTH_CHALLENGE_LEN: usize = 32;
 /// it anywhere.
 pub struct Identity {
     key: SigningKey,
+    cert: Option<SubkeyCert>,
+    dh_scalar: Option<[u8; 32]>,
 }
 
 impl Identity {
+    /// Another handle on the same keys, for a second session of the same
+    /// program (an alliance visitor session). The seed stays in this process.
+    #[cfg(feature = "voice")]
+    pub(crate) fn duplicate(&self) -> Self {
+        Self {
+            key: self.key.clone(),
+            cert: self.cert.clone(),
+            dh_scalar: self.dh_scalar,
+        }
+    }
+
     pub fn from_seed(seed: [u8; 32]) -> Self {
         Self {
             key: SigningKey::from_bytes(&seed),
+            cert: None,
+            dh_scalar: None,
         }
+    }
+
+    /// An identity for a paired device: signs with the device subkey `seed`
+    /// and presents `cert` (signed by the master) at every login, so the hub
+    /// resolves the key to the canonical identity. The cert must name this
+    /// seed's key and carry a valid master signature; anything else is
+    /// refused here rather than left for the hub to turn into a different
+    /// user.
+    ///
+    /// `dh_scalar` is the X25519 secret a paired device holds in place of one
+    /// derived from its own seed: the master's, which pairing hands over.
+    /// `None` falls back to the scalar derived from `seed`, which is a valid
+    /// key for the device but not the canonical identity's. Voice wraps and
+    /// unwraps with the override.
+    pub fn device(
+        seed: [u8; 32],
+        cert: SubkeyCert,
+        dh_scalar: Option<[u8; 32]>,
+    ) -> Result<Self, AuthError> {
+        let mut id = Self::from_seed(seed);
+        if cert.subkey_pubkey != id.public_key_hex() {
+            return Err(AuthError::CertNotForThisKey);
+        }
+        cert.verify().map_err(|_| AuthError::CertSignatureInvalid)?;
+        id.cert = Some(cert);
+        id.dh_scalar = dh_scalar;
+        Ok(id)
+    }
+
+    /// The cert a paired device presents; `None` for a plain seed identity.
+    pub fn subkey_cert(&self) -> Option<&SubkeyCert> {
+        self.cert.as_ref()
+    }
+
+    /// The master a paired device belongs to, else this key itself: who a
+    /// certification is issued to.
+    pub fn master_public_key_hex(&self) -> String {
+        self.cert
+            .as_ref()
+            .map_or_else(|| self.public_key_hex(), |c| c.master_pubkey.clone())
     }
 
     pub fn from_seed_hex(seed_hex: &str) -> Result<Self, AuthError> {
@@ -49,17 +104,13 @@ impl Identity {
         hex::encode(self.key.sign(message).to_bytes())
     }
 
-    /// The X25519 scalar derived from the seed: SHA-512(seed)[0..32], clamped
-    /// (vector `master_dh_pubkey`).
+    /// The DH override if there is one, else the X25519 scalar derived from the
+    /// seed: SHA-512(seed)[0..32], clamped (vector `master_dh_pubkey`).
     pub(crate) fn dh_secret(&self) -> [u8; 32] {
-        use sha2::{Digest, Sha512};
-        let hash = Sha512::digest(self.seed());
-        let mut scalar = [0u8; 32];
-        scalar.copy_from_slice(&hash[..32]);
-        scalar[0] &= 248;
-        scalar[31] &= 127;
-        scalar[31] |= 64;
-        scalar
+        if let Some(scalar) = self.dh_scalar {
+            return scalar;
+        }
+        crate::master::dh_scalar_from_seed(&self.seed())
     }
 
     /// The X25519 public key peers wrap voice keys and DMs to.

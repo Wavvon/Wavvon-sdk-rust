@@ -7,6 +7,7 @@ pub const APPS_REGISTER: &str = "apps.register";
 pub const APPS_NEEDS: &str = "apps.needs";
 pub const LIST_CURSOR: &str = "list.cursor";
 pub const LIST_CURSOR_LISTS: &str = "list.cursor.lists";
+pub const RECOVERY_ATTEST_REQUESTS: &str = "recovery.attest.requests";
 pub const WEBHOOKS_SIGNEDTIMESTAMP: &str = "webhooks.signedtimestamp";
 
 /// What `GET /info` said the hub can do. Membership only, never a version.

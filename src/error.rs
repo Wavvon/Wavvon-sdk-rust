@@ -10,12 +10,22 @@ pub enum Error {
     /// A definitive refusal from a directory, with the reason it gave.
     #[error("directory answered {status}: {reason}")]
     Directory { status: u16, reason: String },
+    /// `answer` is the last 408, 429 or 5xx in full when there was one (a
+    /// slowmode refusal says how long to wait), `None` when nothing answered.
     #[error("no answer from the hub after {attempts} attempts (last: {last})")]
-    Transient { attempts: u32, last: String },
+    Transient {
+        attempts: u32,
+        last: String,
+        answer: Option<crate::client::HubResponse>,
+    },
     #[error("this hub does not advertise the `{0}` capability")]
     UnsupportedByHub(String),
     #[error(transparent)]
     Auth(#[from] AuthError),
+    /// The hub at this address presents a key the one held never endorsed: a
+    /// different hub, or a reinstall. Never adopted silently.
+    #[error("the hub now presents {presented} with no verifiable endorsement from {known}")]
+    HubIdentityChanged { known: String, presented: String },
     #[error("bad hub url: {0}")]
     Url(String),
     #[error("could not build the request: {0}")]
@@ -46,6 +56,19 @@ pub enum Error {
     Store(#[from] crate::store::StoreError),
     #[error(transparent)]
     Voice(#[from] VoiceError),
+    #[error(transparent)]
+    Pairing(#[from] PairingError),
+    #[error(transparent)]
+    Backup(#[from] BackupError),
+    /// A key, phrase or wrapped secret that does not decode or open.
+    #[error("identity crypto: {0}")]
+    Crypto(String),
+    /// A paged list ran past the page cap the caller set. The rows already
+    /// yielded are real but the list is not complete.
+    #[error(
+        "the list is longer than {max_pages} pages; stopped rather than return a truncated list"
+    )]
+    PageCapReached { max_pages: usize },
     /// A poll cursor is older than the hub's 72-hour window: events after it
     /// were missed. Resynchronise from REST, then poll without a cursor.
     #[error("events before seq {earliest_seq} are outside the hub's replay window")]
@@ -69,6 +92,12 @@ pub enum DmError {
     Malformed(String),
     #[error("decryption failed")]
     DecryptionFailed,
+    #[error("the conversation does not name exactly one other member")]
+    NoPeer,
+    #[error("the conversation's other member changed since it was first seen")]
+    PeerChanged,
+    #[error("the signing key is not the canonical key and the identity has no subkey cert for it")]
+    NotCanonicalSigner,
     #[error("no ratchet session for this conversation")]
     NoSession,
     #[error("more than 1000 skipped messages")]
@@ -104,7 +133,7 @@ pub enum VoiceError {
     Codec(String),
 }
 
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 pub enum AuthError {
     /// The hub named no scheme, or one this SDK does not sign. Never answered raw.
     #[error("hub named no supported challenge scheme (got {0:?})")]
@@ -115,6 +144,10 @@ pub enum AuthError {
     BadChallengeLength(usize),
     #[error("seed must be 32 bytes of hex")]
     BadSeed,
+    #[error("the subkey cert names a different device key")]
+    CertNotForThisKey,
+    #[error("the subkey cert's master signature does not verify")]
+    CertSignatureInvalid,
 }
 
 /// Why a webhook delivery was not accepted.
@@ -132,4 +165,36 @@ pub enum VerifyError {
     Stale { skew: u64 },
     #[error("webhook secret must be base64url (no padding) of 32 bytes")]
     BadSecret,
+}
+
+/// Why a device pairing stopped. Mirrors the TypeScript SDK's `PairingError` kinds.
+#[derive(Debug, thiserror::Error, PartialEq, Eq, Clone, Copy)]
+pub enum PairingError {
+    /// The code is not JSON, lacks a field, or its master signature does not verify.
+    #[error("invalid code")]
+    InvalidCode,
+    #[error("expired")]
+    Expired,
+    /// No home hub in the offer took the claim.
+    #[error("unreachable")]
+    Unreachable,
+    /// The hub answered with a cert for a different master or device, or a bad signature.
+    #[error("wrong identity")]
+    WrongIdentity,
+    #[error("timeout")]
+    Timeout,
+}
+
+/// Why a `.wavvon-backup` file or an archive did not open.
+#[derive(Debug, thiserror::Error, PartialEq, Eq, Clone, Copy)]
+pub enum BackupError {
+    #[error("unsupported backup format")]
+    UnsupportedBackupFormat,
+    #[error("unsupported archive format")]
+    UnsupportedArchiveFormat,
+    #[error("archive too new")]
+    ArchiveTooNew,
+    /// A wrong passphrase or damaged ciphertext.
+    #[error("decrypt failed")]
+    DecryptFailed,
 }

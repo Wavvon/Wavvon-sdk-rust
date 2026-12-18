@@ -19,19 +19,29 @@ same. Run `rustup update stable` first; toolchain skew breaks clippy.
 - `xtask/` is the generator. The only in-memory spec change left drops the operations with a non-JSON body
   (`POST /channels/{id}/upload`, `POST /stickers/packs/{id}/stickers`, `POST /soundboard`, `POST /hub/themes`,
   `PUT /hub/themes/{id}`, `PUT /hub/languages`), which progenitor cannot generate; it prints what it dropped.
-  A spec gap belongs in Wavvon-docs, not in a new patch here.
-- `src/session.rs`: the bearer token shared with the generated client (its pre-hook).
-- `src/client.rs`, `src/ws.rs`: session, retry, re-auth, paging, registration, the WebSocket task.
+  The generator also rewrites the progenitor output (syn AST): each optional `nullable: true` property of a request body (inline or via `$ref`) becomes `Option<Option<T>>` with `crate::double_option` (absent `None`, `null` `Some(None)`), in `types` and `types::builder`, because the hub reads null and absent differently on PATCH; the builder setter takes `Some(v)` or `None::<T>`. It panics if a spec pair is not found in the output.
+  A spec gap belongs in Wavvon-docs, not in a new patch here. `src/uploads.rs` carries those six by hand as typed
+  `Client` methods (body held in memory, so a 401 or 429 resends it); `tests/uploads_flow.rs`.
+- `src/session.rs`: the bearer token shared with the generated client (its pre-hook), and its `ClientHooks::exec`
+  (generated with `HooksMode::Expected`), which keeps each answer's status and body for the length of a call:
+  `call_json` returns a 2xx answer as the hub sent it, `call_raw` any answer as status and bytes, and `call` puts a
+  declared refusal's own words in `Error::Status`. For relaying clients that must not refuse a hub older or newer than
+  the spec, nor change what it said.
+- `src/client.rs`, `src/ws.rs`: session, retry, re-auth, paging, registration, the WebSocket task. `call_generated` is the one retry loop behind `Client::call` and `PublicClient::call`.
 - `src/auth.rs`, `src/webhooks.rs`: thin wrappers over `wavvon-identity` (Wavvon-server `crates/identity`,
   Apache-2.0 since 2026-10-18, a git dependency pinned by rev until it is on crates.io) for the signing bytes, the
   webhook key and HMAC, and the header names. Bump the rev to pick up a wire-format change.
+- `src/farm.rs`, `src/pow.rs`, `src/rotation.rs`: farm auth origin, the security-level solver, hub key rotation endorsements. `Identity::device` presents a handed-over `SubkeyCert` with an optional DH scalar override; `ConnectOptions::session` adopts a stored session and `on_session` reports each new one. `tests/device_session_flow.rs` covers them.
+- `src/master.rs`, `identity_wire.rs`, `ecies.rs`, `devices.rs`, `pairing.rs`, `recovery.rs`, `backup.rs`, `archive.rs`, `phrase.rs`, `home_hub.rs`, `prefs_blob.rs`, `hub_http.rs`: tier 2 (sdk.md section 8), a mirror of the TypeScript SDK on `wavvon-identity`. `hub_http` is the session-less call path, with `PublicClient` (the generated client with no bearer, retried by `call` without a re-login; `tests/public_client_flow.rs`) and `hub_info`; only `register_device_cert` and recovery contact management take a `Client` (the hub wants the session's bearer, and the cert's subkey must be the session's key). `tests/identity_flow.rs` runs it against a fake hub that enforces those auth rules; the identity vectors are in `tests/conformance.rs`, the backup and archive vectors in their modules.
+- `src/media.rs`: URLs of a hub's public media (`/uploads/{id}`, `/stickers/{sha256}`, `/hub/landing-image`) for clients that render them; `Client::socket_url` gives the socket URL the event stream uses (ticket where offered), for a program that hands the socket to another process.
 - `src/directory.rs`: signed invite-directory listings (`publish_listing`); the document matches the Wavvon clients' builder byte for byte.
 - `src/dm.rs`, `src/dh.rs`, `src/store.rs`: E2E DMs (ratchet, sender keys), the DH key (publish, verify, pin) and the
-  state store trait. `tests/conformance_dm_voice.rs` asserts the DM and voice vectors.
-- `src/voice/` (features `voice`, `voice-pcm`): a program in a voice room; `examples/smoke_voice.rs` is its real-hub check.
+  state store trait; `src/dm_import.rs` imports the desktop client's `dr_sessions.json`/`dh_pins.json`/own-plaintext files into a store (the session shape is the desktop's). `tests/conformance_dm_voice.rs` asserts the DM and voice vectors; `tests/dm_flow.rs` runs the DM layer against a fake hub.
+- `src/voice/` (features `voice`, `voice-pcm`): a program in a voice room; `examples/smoke_voice.rs` is its real-hub check. `voice/room.rs` has the floor, pin and kick REST calls on `Client` and alliance voice; `tests/voice_room_flow.rs` runs them against fake hubs (a fake cannot answer WebRTC, so joins end at the hub's refusal).
 - `tests/conformance.rs`: byte equality against `wire-vectors.json` (Wavvon-server owns it). Never copy the file in.
 - `tests/session_flow.rs`: retry, re-auth and resume against an in-process fake hub.
   `examples/smoke.rs` is the real-hub check.
+- `examples/smoke_tier2.rs` is the tier-2 real-hub check, a mirror of the TypeScript SDK's `test/smoke-tier2.mjs`: session adoption, proof of work, self device cert and revocation, pairing and a paired device's login, home hub, prefs blob sync (stale retry, read-only), ratchet DMs between three identities with a paired device reading and sending as the master, and the typed `message`/`dm`/`dm_typing` frames. Run it with `WAVVON_SMOKE_HUB=<url> cargo run --example smoke_tier2` against a hub that is not invite-only (or give `WAVVON_SMOKE_INVITE`); fresh random identities, a pause after each step to stay under the hub's per-IP limiter. With `WAVVON_SMOKE_TS_SDK=<path to the TS SDK dist/index.js>` it also spawns `examples/smoke_tier2_ts_peer.mjs` (node) and trades DMs with the TypeScript SDK in both directions. Step 7f is informational (a paired device cannot read the other device's own messages).
 
 ## Rules
 
@@ -39,7 +49,7 @@ same. Run `rustup update stable` first; toolchain skew breaks clippy.
 - **Capabilities, never versions.** A feature needing a string the hub lacks returns `Error::UnsupportedByHub`.
 - **Transient is never an answer.** 429, 5xx, timeouts and socket drops end as `Error::Transient`, not `None`,
   empty or false.
-- **Unknown is loud.** Unmatched WebSocket types are `Event::Unknown { raw }`; no `_ => {}`.
+- **Unknown is loud.** Unmatched WebSocket types are `Event::Unknown { kind, raw }`; no `_ => {}`.
 - **The seed never leaves the process.** No `is_bot`; a program is not a kind of account.
 - **Webhook verifiers take the hub key the caller trusts**, never the key named in the request.
 - No `#[allow(dead_code)]`; delete what a lint flags. Comments in English, only for a non-obvious why.
