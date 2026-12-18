@@ -1,12 +1,18 @@
-//! The DM and voice vectors of `wire-vectors.json` (sdk-dm.md section 6,
-//! sdk-voice.md section 2), asserted against the crypto the SDK builds on.
+//! The device, DM (envelope v3, ratchet v3, history) and voice vectors of
+//! `wire-vectors.json`, asserted against the SDK and the crypto it builds on.
 
 use std::path::PathBuf;
 
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::Value;
-use sha2::{Digest, Sha512};
-use wavvon_sdk::auth::Identity;
+use wavvon_identity::{
+    DeviceIdlePolicy, DeviceKeyRecord, DeviceKeyRetirement, DmEnvelopeV3, DmSlot,
+};
+use wavvon_sdk::auth::{Identity, SubkeyCert};
+use wavvon_sdk::device_keys::{
+    build_device_idle_policy, build_device_key_record, build_device_retirement,
+    verify_device_record,
+};
 
 struct Vectors {
     root: Value,
@@ -72,23 +78,22 @@ fn n32(v: &Value) -> u32 {
     v.as_u64().expect("number") as u32
 }
 
-fn dh_secret(seed: &Value) -> [u8; 32] {
-    let hash = Sha512::digest(b32(seed));
-    let mut k = [0u8; 32];
-    k.copy_from_slice(&hash[..32]);
-    k[0] &= 248;
-    k[31] &= 127;
-    k[31] |= 64;
-    k
-}
-
 fn x_pub(secret: &[u8; 32]) -> [u8; 32] {
     x25519_dalek::x25519(*secret, x25519_dalek::X25519_BASEPOINT_BYTES)
 }
 
-fn dh_pair(seed: &Value) -> ([u8; 32], [u8; 32]) {
-    let secret = dh_secret(seed);
-    (secret, x_pub(&secret))
+fn subkey_cert(vectors: &Vectors) -> SubkeyCert {
+    let v = vectors.vector("subkey_cert");
+    let i = &v["inputs"];
+    SubkeyCert {
+        master_pubkey: s(&i["master_pubkey"]).into(),
+        subkey_pubkey: s(&i["subkey_pubkey"]).into(),
+        device_label: s(&i["device_label"]).into(),
+        issued_at: i["issued_at"].as_u64().unwrap(),
+        not_after: None,
+        fallback_hubs: vec![],
+        signature: s(&v["signature"]).into(),
+    }
 }
 
 fn check_signed(vectors: &Vectors, name: &str, signing: Vec<u8>) {
@@ -103,39 +108,23 @@ fn check_signed(vectors: &Vectors, name: &str, signing: Vec<u8>) {
 }
 
 #[test]
-fn master_dh_pubkey() {
+fn voice_key_wrap_v2() {
     let Some(vectors) = load() else { return };
-    let v = vectors.vector("master_dh_pubkey");
-    let id = Identity::from_seed(b32(&v["inputs"]["seed"]));
-    assert_eq!(id.dh_public_key_hex(), s(&v["dh_pubkey"]));
-}
-
-#[test]
-fn dh_key_record() {
-    let Some(vectors) = load() else { return };
-    let i = vectors.vector("dh_key_record")["inputs"].clone();
-    check_signed(
-        &vectors,
-        "dh_key_record",
-        wavvon_identity::DhKeyRecord::signing_bytes(s(&i["pubkey"]), s(&i["dh_pubkey"])),
-    );
-}
-
-#[test]
-fn voice_key_wrap() {
-    let Some(vectors) = load() else { return };
-    let v = vectors.vector("voice_key_wrap");
+    let v = vectors.vector("voice_key_wrap_v2");
     let i = &v["inputs"];
-    let (_, recipient_pub) = dh_pair(&i["recipient_seed"]);
-    let (_, sender_pub) = dh_pair(&i["sender_seed"]);
+    let (a, b) = (
+        b32(&i["sender_device_scalar"]),
+        b32(&i["recipient_device_scalar"]),
+    );
     let key = b32(&i["sender_key"]);
     let salt: [u8; 4] = unhex(&i["nonce_salt"]).try_into().unwrap();
     let nonce: [u8; 12] = unhex(&i["wrap_nonce"]).try_into().unwrap();
     let key_id = n32(&i["key_id"]);
+    let channel = s(&i["channel_id"]);
     let ct = wavvon_identity::voice_key_wrap_with_nonce(
-        &b32(&i["sender_seed"]),
-        &recipient_pub,
-        s(&i["channel_id"]),
+        &a,
+        &x_pub(&b),
+        channel,
         &key,
         &salt,
         key_id,
@@ -143,15 +132,9 @@ fn voice_key_wrap() {
     )
     .unwrap();
     assert_eq!(hex::encode(&ct), s(&v["ciphertext"]));
-    let opened = wavvon_identity::voice_key_unwrap(
-        &b32(&i["recipient_seed"]),
-        &sender_pub,
-        s(&i["channel_id"]),
-        &ct,
-        &nonce,
-    )
-    .unwrap();
+    let opened = wavvon_identity::voice_key_unwrap(&b, &x_pub(&a), channel, &ct, &nonce).unwrap();
     assert_eq!(opened, (key, salt, key_id));
+    assert!(wavvon_identity::voice_key_unwrap(&b, &x_pub(&b), channel, &ct, &nonce).is_err());
 }
 
 #[test]
@@ -173,32 +156,9 @@ fn voice_packets() {
 }
 
 #[test]
-fn signed_dm_envelopes() {
+fn plaintext_dm_signatures() {
     use wavvon_identity::*;
     let Some(vectors) = load() else { return };
-    let i = vectors.vector("dm_envelope")["inputs"].clone();
-    check_signed(
-        &vectors,
-        "dm_envelope",
-        dm_envelope_signing_bytes(
-            s(&i["conversation_id"]),
-            s(&i["ciphertext"]),
-            s(&i["nonce"]),
-            s(&i["sender_dh_pubkey"]),
-        ),
-    );
-    let i = vectors.vector("dr_envelope")["inputs"].clone();
-    check_signed(
-        &vectors,
-        "dr_envelope",
-        dr_envelope_signing_bytes(
-            s(&i["conversation_id"]),
-            n32(&i["message_index"]),
-            n32(&i["prev_count"]),
-            s(&i["ciphertext"]),
-            s(&i["dh_pubkey"]),
-        ),
-    );
     let i = vectors.vector("federated_plaintext_dm")["inputs"].clone();
     check_signed(
         &vectors,
@@ -228,48 +188,168 @@ fn signed_dm_envelopes() {
             &members,
         ),
     );
-    let v = vectors.vector("subkey_cert");
+}
+
+fn device_record(vectors: &Vectors) -> DeviceKeyRecord {
+    let v = vectors.vector("device_dh_key");
     let i = &v["inputs"];
-    let cert = SubkeyCert {
-        master_pubkey: s(&i["master_pubkey"]).into(),
-        subkey_pubkey: s(&i["subkey_pubkey"]).into(),
-        device_label: s(&i["device_label"]).into(),
-        issued_at: i["issued_at"].as_u64().unwrap(),
-        not_after: None,
-        fallback_hubs: vec![],
-        signature: s(&v["signature"]).into(),
-    };
-    assert_eq!(hex::encode(cert.to_signing_bytes()), s(&v["signing_bytes"]));
-    cert.verify().unwrap();
+    build_device_key_record(
+        &SigningKey::from_bytes(&b32(&i["signer_seed"])),
+        subkey_cert(vectors),
+        s(&i["device_id"]),
+        s(&i["dh_pubkey"]),
+        s(&i["label"]),
+        i["issued_at"].as_u64().unwrap(),
+    )
 }
 
 #[test]
-fn dm_key_v1() {
+fn device_dh_key() {
+    let Some(vectors) = load() else { return };
+    let v = vectors.vector("device_dh_key");
+    let i = &v["inputs"];
+    check_signed(
+        &vectors,
+        "device_dh_key",
+        DeviceKeyRecord::signing_bytes(
+            s(&i["master_pubkey"]),
+            s(&i["device_id"]),
+            s(&i["signer_pubkey"]),
+            s(&i["dh_pubkey"]),
+            s(&i["label"]),
+            i["issued_at"].as_u64().unwrap(),
+        ),
+    );
+    let record = device_record(&vectors);
+    assert_eq!(record.signature, s(&v["signature"]));
+    assert!(verify_device_record(&record, 0));
+    let mut relabelled = record.clone();
+    relabelled.label = "phone".into();
+    assert!(!verify_device_record(&relabelled, 0));
+    let mut foreign = record;
+    foreign.signer_cert.signature = s(&v["signature"]).into();
+    assert!(!verify_device_record(&foreign, 0));
+    let alice = b32(&vectors.vector("dr_session_v3")["inputs"]["alice_device_scalar"]);
+    assert_eq!(
+        hex::encode(wavvon_identity::dm::device_dh_public(&alice)),
+        s(&i["dh_pubkey"])
+    );
+}
+
+#[test]
+fn device_retire_and_idle() {
+    let Some(vectors) = load() else { return };
+    let record = device_record(&vectors);
+    for name in ["device_retire", "device_idle"] {
+        let v = vectors.vector(name);
+        let i = &v["inputs"];
+        let master = SigningKey::from_bytes(&b32(&i["signer_seed"]));
+        let device = SigningKey::from_bytes(&b32(&i["device_signer_seed"]));
+        let (mk, id) = (s(&i["master_pubkey"]), s(&i["device_id"]));
+        if name == "device_retire" {
+            let at = i["retired_at"].as_u64().unwrap();
+            check_signed(
+                &vectors,
+                name,
+                DeviceKeyRetirement::signing_bytes(mk, id, at),
+            );
+            let by_master = build_device_retirement(&master, mk, id, at);
+            let by_device = build_device_retirement(&device, mk, id, at);
+            assert_eq!(by_master.signature, s(&v["signature"]));
+            assert_eq!(by_device.signature, s(&v["signature_by_device"]));
+            by_master.verify(None).unwrap();
+            by_device.verify(Some(&record)).unwrap();
+            assert!(by_device.verify(None).is_err());
+        } else {
+            let (days, seq, at) = (
+                n32(&i["max_idle_days"]),
+                i["sequence"].as_u64().unwrap(),
+                i["issued_at"].as_u64().unwrap(),
+            );
+            check_signed(
+                &vectors,
+                name,
+                DeviceIdlePolicy::signing_bytes(mk, id, days, seq, at),
+            );
+            let by_master = build_device_idle_policy(&master, mk, id, days, seq, at);
+            let by_device = build_device_idle_policy(&device, mk, id, days, seq, at);
+            assert_eq!(by_master.signature, s(&v["signature"]));
+            assert_eq!(by_device.signature, s(&v["signature_by_device"]));
+            by_master.verify(None).unwrap();
+            by_device.verify(Some(&record)).unwrap();
+            let mut changed = by_device;
+            changed.max_idle_days = 7;
+            assert!(changed.verify(Some(&record)).is_err());
+        }
+    }
+}
+
+#[test]
+fn dm_envelope_v3() {
     use wavvon_identity::dm::*;
     let Some(vectors) = load() else { return };
-    let v = vectors.vector("dm_key_v1");
+    let v = vectors.vector("dm_envelope_v3");
     let i = &v["inputs"];
-    let (a, a_pub) = dh_pair(&i["alice_seed"]);
-    let (b, b_pub) = dh_pair(&i["bob_seed"]);
-    let conv = s(&i["conversation_id"]);
-    let key = dm_key_v1(&a, &b_pub, conv);
-    assert_eq!(key, dm_key_v1(&b, &a_pub, conv));
-    assert_eq!(hex::encode(key), s(&v["key"]));
-    let nonce: [u8; 12] = unhex(&i["nonce"]).try_into().unwrap();
+    let k = b32(&i["message_key"]);
+    let nonce: [u8; 12] = unhex(&i["body_nonce"]).try_into().unwrap();
+    let (conv, mid) = (s(&i["conversation_id"]), s(&i["message_id"]));
     let plaintext = s(&i["plaintext"]).as_bytes();
-    let ct = dm_v1_seal(&key, &nonce, plaintext).unwrap();
-    assert_eq!(hex::encode(&ct), s(&v["ciphertext"]));
-    assert_eq!(dm_v1_open(&key, &nonce, &ct).unwrap(), plaintext);
+    let body = dm_v3_body_seal(&k, &nonce, conv, mid, plaintext).unwrap();
+    assert_eq!(hex::encode(&body), s(&v["body_ciphertext"]));
+    assert_eq!(
+        dm_v3_body_open(&k, &nonce, conv, mid, &body).unwrap(),
+        plaintext
+    );
+    assert!(dm_v3_body_open(&k, &nonce, conv, "another-id", &body).is_err());
+    let slots: Vec<DmSlot> = i["slots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .map(|(n, slot)| {
+            let mk = b32(&slot["message_key"]);
+            let ct = dm_v3_slot_seal(&mk, &k).unwrap();
+            assert_eq!(hex::encode(&ct), s(&v["slot_key_ciphertexts"][n]));
+            assert_eq!(dm_v3_slot_open(&mk, &ct).unwrap(), k);
+            DmSlot {
+                device_id: s(&slot["device_id"]).into(),
+                dh_pubkey_hex: s(&slot["dh_pubkey"]).into(),
+                message_index: n32(&slot["message_index"]),
+                prev_count: n32(&slot["prev_count"]),
+                key_ct_hex: hex::encode(ct),
+            }
+        })
+        .collect();
+    let signer = SigningKey::from_bytes(&b32(&i["signer_seed"]));
+    let mut env = DmEnvelopeV3 {
+        v: 3,
+        conv_id: conv.into(),
+        message_id: mid.into(),
+        sender_pubkey: hex::encode(signer.verifying_key().to_bytes()),
+        sender_device_id: s(&i["sender_device_id"]).into(),
+        signer_cert: None,
+        body_nonce_hex: s(&i["body_nonce"]).into(),
+        body_ct_hex: s(&v["body_ciphertext"]).into(),
+        slots,
+        signature_hex: s(&v["signature"]).into(),
+    };
+    check_signed(&vectors, "dm_envelope_v3", env.to_signing_bytes());
+    env.slots.reverse();
+    assert_eq!(
+        hex::encode(env.to_signing_bytes()),
+        s(&v["signing_bytes"]),
+        "slots are signed in device_id order"
+    );
 }
 
 #[test]
-fn dr_session() {
+fn dr_session_v3() {
     use wavvon_identity::dm::*;
     let Some(vectors) = load() else { return };
-    let v = vectors.vector("dr_session");
+    let v = vectors.vector("dr_session_v3");
     let i = &v["inputs"];
-    let (a, a_pub) = dh_pair(&i["alice_seed"]);
-    let (b, b_pub) = dh_pair(&i["bob_seed"]);
+    let (a, b) = (b32(&i["alice_device_scalar"]), b32(&i["bob_device_scalar"]));
+    let (a_pub, b_pub) = (x_pub(&a), x_pub(&b));
     let conv = s(&i["conversation_id"]);
     let (a_eph, b_eph) = (b32(&i["alice_eph_secret"]), b32(&i["bob_eph_secret"]));
     let want = |k: &str| s(&v[k]).to_string();
@@ -303,48 +383,49 @@ fn dr_session() {
 }
 
 #[test]
+fn history_wrap() {
+    use wavvon_sdk::ecies::{unwrap_blob_key, wrap_blob_key_with};
+    let Some(vectors) = load() else { return };
+    let v = vectors.vector("history_wrap");
+    let i = &v["inputs"];
+    let key = b32(&i["history_key"]);
+    let wrapped = wrap_blob_key_with(
+        &key,
+        s(&i["recipient_pubkey"]),
+        b32(&i["eph_secret"]),
+        unhex(&i["nonce"]).try_into().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(wrapped, s(&v["wrapped_history_key_hex"]));
+    assert_eq!(
+        wavvon_identity::history_sha256_hex(&unhex(&i["bundle_ciphertext"])),
+        s(&v["history_sha256"])
+    );
+    let subkey_seed: [u8; 32] = unhex(&vectors.root["fixtures"]["subkey_seed"])
+        .try_into()
+        .unwrap();
+    assert_eq!(unwrap_blob_key(&wrapped, &subkey_seed).unwrap(), key);
+}
+
+#[test]
 fn device_identity_over_the_subkey_cert_vector() {
-    use wavvon_sdk::auth::{SubkeyCert, AUTH_CHALLENGE_SCHEME};
+    use wavvon_sdk::auth::AUTH_CHALLENGE_SCHEME;
     use wavvon_sdk::error::AuthError;
     let Some(vectors) = load() else { return };
     let v = vectors.vector("subkey_cert");
-    let i = &v["inputs"];
-    let cert = SubkeyCert {
-        master_pubkey: s(&i["master_pubkey"]).into(),
-        subkey_pubkey: s(&i["subkey_pubkey"]).into(),
-        device_label: s(&i["device_label"]).into(),
-        issued_at: i["issued_at"].as_u64().unwrap(),
-        not_after: None,
-        fallback_hubs: vec![],
-        signature: s(&v["signature"]).into(),
-    };
+    let cert = subkey_cert(&vectors);
     let fixtures = &vectors.root["fixtures"];
     let seed32 = |name: &str| -> [u8; 32] { unhex(&fixtures[name]).try_into().unwrap() };
-    let master_scalar = {
-        let hash = Sha512::digest(seed32("master_seed"));
-        let mut scalar = [0u8; 32];
-        scalar.copy_from_slice(&hash[..32]);
-        scalar[0] &= 248;
-        scalar[31] &= 127;
-        scalar[31] |= 64;
-        scalar
-    };
 
-    let device =
-        Identity::device(seed32("subkey_seed"), cert.clone(), Some(master_scalar)).unwrap();
+    let device = Identity::device(seed32("subkey_seed"), cert.clone()).unwrap();
     assert_eq!(device.public_key_hex(), s(&fixtures["subkey_pub"]));
     assert_eq!(device.master_public_key_hex(), s(&fixtures["master_pub"]));
+    assert!(!device.holds_master());
     assert_eq!(
         device.subkey_cert().unwrap().to_signing_bytes(),
         unhex(&v["signing_bytes"])
     );
-    assert_eq!(
-        device.dh_public_key_hex(),
-        s(&fixtures["master_dh_pub"]),
-        "a paired device's DH key is the master's"
-    );
     let plain = Identity::from_seed(seed32("subkey_seed"));
-    assert_ne!(plain.dh_public_key_hex(), device.dh_public_key_hex());
     let challenge = "00".repeat(32);
     assert_eq!(
         device
@@ -356,13 +437,13 @@ fn device_identity_over_the_subkey_cert_vector() {
     );
 
     assert_eq!(
-        Identity::device(seed32("master_seed"), cert.clone(), None).err(),
+        Identity::device(seed32("master_seed"), cert.clone()).err(),
         Some(AuthError::CertNotForThisKey)
     );
     let mut forged = cert;
     forged.device_label = "tablet".into();
     assert_eq!(
-        Identity::device(seed32("subkey_seed"), forged, None).err(),
+        Identity::device(seed32("subkey_seed"), forged).err(),
         Some(AuthError::CertSignatureInvalid)
     );
 }

@@ -15,7 +15,9 @@ pub const AUTH_CHALLENGE_LEN: usize = 32;
 pub struct Identity {
     key: SigningKey,
     cert: Option<SubkeyCert>,
-    dh_scalar: Option<[u8; 32]>,
+    /// The master signing seed of an identity that holds the phrase (one
+    /// built from the seed); `None` for a paired device.
+    master: Option<[u8; 32]>,
 }
 
 impl Identity {
@@ -26,15 +28,18 @@ impl Identity {
         Self {
             key: self.key.clone(),
             cert: self.cert.clone(),
-            dh_scalar: self.dh_scalar,
+            master: self.master,
         }
     }
 
+    /// An identity that holds the phrase: `seed` is the account entropy, the
+    /// signing key is subkey 0 (the canonical key) and the master is derived
+    /// from it (`wavvon/master/v1`).
     pub fn from_seed(seed: [u8; 32]) -> Self {
         Self {
             key: SigningKey::from_bytes(&seed),
             cert: None,
-            dh_scalar: None,
+            master: crate::master::master_seed_from_entropy(&seed).ok(),
         }
     }
 
@@ -44,25 +49,26 @@ impl Identity {
     /// seed's key and carry a valid master signature; anything else is
     /// refused here rather than left for the hub to turn into a different
     /// user.
-    ///
-    /// `dh_scalar` is the X25519 secret a paired device holds in place of one
-    /// derived from its own seed: the master's, which pairing hands over.
-    /// `None` falls back to the scalar derived from `seed`, which is a valid
-    /// key for the device but not the canonical identity's. Voice wraps and
-    /// unwraps with the override.
-    pub fn device(
-        seed: [u8; 32],
-        cert: SubkeyCert,
-        dh_scalar: Option<[u8; 32]>,
-    ) -> Result<Self, AuthError> {
+    pub fn device(seed: [u8; 32], cert: SubkeyCert) -> Result<Self, AuthError> {
         let mut id = Self::from_seed(seed);
         if cert.subkey_pubkey != id.public_key_hex() {
             return Err(AuthError::CertNotForThisKey);
         }
         cert.verify().map_err(|_| AuthError::CertSignatureInvalid)?;
         id.cert = Some(cert);
-        id.dh_scalar = dh_scalar;
+        id.master = None;
         Ok(id)
+    }
+
+    /// Whether this identity holds the phrase (its master), as one built with
+    /// [`Identity::from_seed`] does; a paired device does not.
+    pub fn holds_master(&self) -> bool {
+        self.master.is_some()
+    }
+
+    /// The master signing seed of an identity that holds the phrase.
+    pub(crate) fn master_seed(&self) -> Option<[u8; 32]> {
+        self.master
     }
 
     /// The cert a paired device presents; `None` for a plain seed identity.
@@ -102,23 +108,6 @@ impl Identity {
     /// Hex Ed25519 signature over `message`.
     pub(crate) fn sign_hex(&self, message: &[u8]) -> String {
         hex::encode(self.key.sign(message).to_bytes())
-    }
-
-    /// The DH override if there is one, else the X25519 scalar derived from the
-    /// seed: SHA-512(seed)[0..32], clamped (vector `master_dh_pubkey`).
-    pub(crate) fn dh_secret(&self) -> [u8; 32] {
-        if let Some(scalar) = self.dh_scalar {
-            return scalar;
-        }
-        crate::master::dh_scalar_from_seed(&self.seed())
-    }
-
-    /// The X25519 public key peers wrap voice keys and DMs to.
-    pub fn dh_public_key_hex(&self) -> String {
-        hex::encode(x25519_dalek::x25519(
-            self.dh_secret(),
-            x25519_dalek::X25519_BASEPOINT_BYTES,
-        ))
     }
 
     /// Answers `POST /auth/challenge`: returns the hex signature for

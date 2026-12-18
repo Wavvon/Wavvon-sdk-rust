@@ -21,11 +21,10 @@ use wavvon_sdk::devices::{
     EnsureSelfDeviceCert,
 };
 use wavvon_sdk::dm::MessagesPage;
+use wavvon_sdk::history::HistoryMessage;
 use wavvon_sdk::home_hub::{ensure_home_hub_designation, get_home_hub_designation};
 use wavvon_sdk::identity_wire::build_revocation;
-use wavvon_sdk::master::{
-    dh_scalar_from_seed, master_public_key, master_seed_from_entropy, public_key_of,
-};
+use wavvon_sdk::master::{master_public_key, master_seed_from_entropy, public_key_of};
 use wavvon_sdk::pairing::{
     approve_pairing, await_pairing_claim, await_pairing_complete, claim_pairing,
     create_pairing_offer, parse_pairing_code, ApprovePairing, CreatePairingOffer, PairedDevice,
@@ -269,7 +268,7 @@ async fn main() -> Result<(), E> {
 
     r.step("3c login presenting the self cert", async {
         let cert = self_cert.clone().ok_or("no self cert")?;
-        let id = Identity::device(seed_a, cert, Some(dh_scalar_from_seed(&seed_a)))?;
+        let id = Identity::device(seed_a, cert)?;
         let c = connect(&hub, id, &invite).await?;
         let canonical = c.canonical_pubkey().unwrap_or_default();
         must!(
@@ -310,6 +309,15 @@ async fn main() -> Result<(), E> {
                 ApprovePairing {
                     now: now(),
                     blob_key: Some(blob_key),
+                    history: Some(vec![HistoryMessage {
+                        conv_id: "smoke-conv".into(),
+                        message_id: "smoke-message".into(),
+                        sender: pub_a.clone(),
+                        created_at: now() as i64,
+                        content: "history before pairing".into(),
+                        attachments: vec![],
+                    }]),
+                    include_attachments: true,
                 },
                 &call,
             )
@@ -327,9 +335,14 @@ async fn main() -> Result<(), E> {
             "fingerprints differ"
         );
         must!(
-            done.dh_scalar == Some(dh_scalar_from_seed(&seed_a)),
-            "DH scalar is not A's: {:?}",
-            done.dh_scalar.is_some()
+            done.history
+                .as_ref()
+                .and_then(|h| h.first())
+                .map(|m| m.content.as_str())
+                == Some("history before pairing"),
+            "history not handed over: {:?} {:?}",
+            done.history,
+            done.history_error
         );
         must!(done.blob_key == Some(blob_key), "blob key not handed over");
         paired = Some(done);
@@ -464,10 +477,15 @@ async fn main() -> Result<(), E> {
     let mut conv = None::<String>;
     let mut conv_dc = None::<String>;
 
-    r.step("7a publish DH keys", async {
+    r.step("7a publish device keys", async {
         b = Some(connect(&hub, Identity::from_seed(seed_b), &invite).await?);
-        a.as_ref().ok_or("no A")?.publish_dh_key().await?;
-        b.as_ref().unwrap().publish_dh_key().await?;
+        a.as_ref().ok_or("no A")?.devices().start().await?;
+        b.as_ref().unwrap().devices().start().await?;
+        d.as_ref()
+            .ok_or("no paired device client")?
+            .devices()
+            .start()
+            .await?;
         Ok(String::new())
     })
     .await;
@@ -501,13 +519,13 @@ async fn main() -> Result<(), E> {
     })
     .await;
 
-    // The paired device shares A's account and DH key but not A's ratchet store.
+    // The paired device is another device of A's account, with its own device key.
     r.step(
         "7d C writes to A's account, the paired device reads",
         async {
             let d = d.as_ref().ok_or("no paired device client")?;
             let cl = connect(&hub, Identity::from_seed(seed_c), &invite).await?;
-            cl.publish_dh_key().await?;
+            cl.devices().start().await?;
             let cv = cl.dms().create_conversation(&pub_a).await?;
             cl.dms().send_text(&cv.id, "hi paired device").await?;
             let got = d.dms().messages(&cv.id, &MessagesPage::default()).await?;
@@ -554,22 +572,14 @@ async fn main() -> Result<(), E> {
     .await;
 
     r.step(
-        "7f paired device reads the A<->B conversation (informational)",
+        "7f paired device reads the A<->B conversation, A's own messages included",
         async {
             let d = d.as_ref().ok_or("no D")?;
             let cv = conv.as_ref().ok_or("no conversation")?;
             let got = d.dms().messages(cv, &MessagesPage::default()).await?;
-            let summary: Vec<_> = got
-                .iter()
-                .map(|m| {
-                    format!(
-                        "{}:{}",
-                        if m.sender == pub_a { "A" } else { "B" },
-                        texts(std::slice::from_ref(m))[0]
-                    )
-                })
-                .collect();
-            Ok(format!("{summary:?}"))
+            let t = sorted(texts(&got));
+            must!(t == ["one", "reply from B", "three", "two"], "D read {t:?}");
+            Ok(format!("{t:?}"))
         },
     )
     .await;
@@ -719,7 +729,7 @@ async fn cross_sdk(hub: &str, invite: &Option<String>, ts_sdk: &str) -> Res {
     let result = async {
         next(&mut rx, "READY").await?;
         let x = connect(hub, Identity::from_seed(seed_x), invite).await?;
-        x.publish_dh_key().await?;
+        x.devices().start().await?;
         let cv = x.dms().create_conversation(&pub_y).await?;
         x.dms().send_text(&cv.id, "rust one").await?;
         x.dms().send_text(&cv.id, "rust two").await?;

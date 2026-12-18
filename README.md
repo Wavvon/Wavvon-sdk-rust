@@ -91,8 +91,10 @@ A fuller bot with a slash command is `examples/echo_bot.rs`.
 | Mini-app host side | `EventSender::announce_mini_app`, `send_to_player`, `Event::MiniAppMessage` |
 | Voice: join, 20 ms-paced `send_opus` / `send_pcm`, mute, deafen, proximity, key rotation, rejoin on a dropped socket (features `voice`, `voice-pcm`) | `Client::join_voice`, `voice::Voice` |
 | Voice room: whisper, self state, floor (raise/lower hand, grant talk), stage pins, kick, move request; also from a program that only moderates; alliance voice; voice on the program's own stream | `Voice::start_whisper` .. `request_move`, `Client::raise_hand` .. `kick_voice`, `Client::join_alliance_voice`, `Client::join_voice_on` |
-| E2E DMs: publish the DH key, send double-ratchet v2, read v2 and v1 (1:1 only), signature checks incl. `signer_cert`; never a silent plaintext fallback | `Client::publish_dh_key`, `Client::dms()` |
-| DH pins and ratchet sessions behind a store trait (in-memory default) | `StateStore`, `ConnectOptions::store` |
+| E2E DMs on every device: envelope v3 sealed to every live device of both users, a double ratchet per device pair, `devices_changed` refresh, signature checks incl. `signer_cert`; never a silent plaintext fallback | `Client::dms()` |
+| Device keys: publish on every home hub, idle setting (default 90 days), seen reports, verified device lists, changed-key notices, retirement, detach | `Client::devices()`, `device_keys` |
+| Message history handed to a newly paired device | `ApprovePairing::history`, `PairedDevice::history`, `Dms::import_history`, `history` |
+| Device key, pins, ratchet sessions and read plaintext behind a store trait (in-memory default) | `StateStore`, `ConnectOptions::store` |
 
 ### Capabilities each feature needs
 
@@ -102,8 +104,9 @@ A fuller bot with a slash command is `examples/echo_bot.rs`.
 | `needs` in `put_app_profile` (left out, not refused, on a hub without it) | `apps.needs` |
 | `Client::users` paging | `list.cursor` |
 | Other `limit` + `cursor` lists (via the generated client) | `list.cursor.lists` |
-| `join_voice` | `channels.voice`, `voice.webrtc` |
+| `join_voice` | `channels.voice`, `voice.webrtc`, `voice.devicekeys`, `dms.devices` |
 | `join_alliance_voice` | `voice.alliance` on both hubs |
+| `Dms::send`, `Client::devices()` publishing | `dms.devices` |
 | v2 signed plaintext in `Dms::send_plaintext` | `dms.plaintext.v2` |
 | A hub that sends `X-Wavvon-Signature-V1` (the verifiers require it) | `webhooks.signedtimestamp` |
 
@@ -139,7 +142,7 @@ newest listing per key. A refusal is `Error::Directory { status, reason }`;
 ## Voice
 
 ```rust
-let voice = client.join_voice(&channel_id).await?;   // publishes the DH key, joins, opens the audio session
+let voice = client.join_voice(&channel_id).await?;   // publishes the device key, joins with its record, opens the audio session
 voice.send_opus(&packet).await?;                      // one 20 ms Opus packet, held to its slot
 while let Some(ev) = voice.next().await {
     if let VoiceEvent::Audio(frame) = ev? { /* frame.from, frame.opus, frame.pcm (voice-pcm) */ }
@@ -153,21 +156,32 @@ a request the program may ignore. The room lives on a WebSocket of its own, so `
 messages. Pass your own stream with `join_voice_on(channel, events, opts)` to ride it instead: events that are not about
 the room come back as `VoiceEvent::Other`, and `voice.reclaim_stream()` returns the stream after `leave` or a kick.
 `join_alliance_voice(alliance_id, channel_id)` mints a grant on this hub and joins the owning hub as a voice-only visitor;
-the returned `Voice`'s floor, pin and DH calls go to the owning hub. A paired device (an identity with a DH override) joins like any other: voice keys are wrapped with its scalar. Examples: `examples/voice_ogg.rs` (play an Ogg Opus file), `examples/smoke_voice.rs` (real hub).
+the returned `Voice`'s floor and pin calls go to the owning hub. Voice keys are wrapped to the device each participant joined
+with (`voice.devicekeys`); a participant whose device key changed is skipped with `VoiceEvent::KeySkipped`. Examples: `examples/voice_ogg.rs` (play an Ogg Opus file), `examples/smoke_voice.rs` (real hub).
 
 ## Encrypted DMs
 
 ```rust
-client.publish_dh_key().await?;            // once per hub; nobody can encrypt to you without it
+client.devices().start().await?;           // on connect: publish the device key, report it seen, every 24 h after
 let dms = client.dms();
-let conv = dms.create_conversation(&[peer]).await?;
-dms.send_text(&conv.id, "hello").await?;   // RecipientHasNoKey / DhKeyChanged, never plaintext
+let conv = dms.create_conversation(&peer).await?;
+dms.send_text(&conv.id, "hello").await?;   // RecipientHasNoDevices / MasterChanged, never plaintext
 for m in dms.poll(&conv.id).await? { /* m.content is per message */ }
 ```
 
-`Event::Dm` says a message arrived; `poll` fetches and decrypts it. A ratchet cannot read what it sent itself, and a
-key is spent once: the SDK keeps decrypted text in a bounded in-memory cache so history can be read again. State
-lives in a `StateStore` (memory by default): lose it and the conversations it belongs to stop being readable.
+Every linked device of both users reads and writes every conversation: a message is sealed once and its key wrapped
+for each live device (envelope v3). Pass each event to `client.devices().handle_event(&ev)` so `dm_devices_changed`
+drops the cached list; a send the hub answers with `devices_changed` is sealed again by itself.
+`client.devices().subscribe()` carries the notices: a new device of a known person (`DeviceAdded`), a known device with
+another key (`DeviceKeyChanged`, that device is left out until `Dms::accept_device_key`), a different master
+(`MasterChanged`, the conversation is blocked until `Dms::accept_master`), and this device detached for inactivity
+(`DeviceDetached`; a paired device must be linked again). `Devices::set_idle_days` sets the idle setting (7, 30, 90,
+180, 365 or 0 for never; default 90).
+
+A message sealed before a device was linked has no slot for it (`DmError::NotForThisDevice`), unless history came over
+at pairing: `Dms::export_history` on the old device into `ApprovePairing::history`, `Dms::import_history` with
+`PairedDevice::history` on the new one. Read plaintext is kept in the `StateStore` (a ratchet key is spent once): lose
+the store and those messages stop being readable.
 Examples: `examples/dm_echo.rs`, `examples/smoke_dm.rs`.
 
 ## Webhook verification (any framework)
@@ -192,11 +206,11 @@ On top of `wavvon-identity`, mirroring the TypeScript SDK. Calls that carry no s
 `HubCallOptions`; the one that needs a session (`devices::register_device_cert`, `ensure_self_device_cert`) takes the
 `Client`, and the hub accepts a cert only for the session's own key.
 
-- `master`: master seed and pubkey from entropy, DH scalar, prefs-blob key.
+- `master`: master seed and pubkey from entropy, prefs-blob key.
 - `identity_wire`: build and verify subkey certs, revocations, pairing offers and claims, recovery proofs.
 - `devices`: list and register certs, list, post and sign revocations.
-- `pairing`: both sides of a pairing. The new device ends in a `PairedDevice` whose `identity()` is
-  `Identity::device(seed, cert, Some(dh_scalar))`.
+- `pairing`: both sides of a pairing, with an optional message history sealed for the new device. The new device ends
+  in a `PairedDevice` whose `identity()` is `Identity::device(seed, cert)`.
 - `recovery`: contacts (session), rotation requests and attestations (no session).
 - `home_hub`: build, sign, read and publish the home hub designation; `ensure_home_hub_designation` makes the first hub home and never overrides a choice.
 - `prefs_blob`: derive, encrypt, sign, push and pull the prefs blob. `PrefsBlobSync` pulls the highest verified version from any home hub, pushes to all of them and recovers from a lost version race; a paired device reads with the handed-over key (`PrefsBlobSync::read_only`) and cannot write. `pull` returns `Ok(None)` only when at least one target answered without a readable blob; when none answered it is `Error::Transient`. Fields the SDK does not know are carried forward.
@@ -211,7 +225,7 @@ On top of `wavvon-identity`, mirroring the TypeScript SDK. Calls that carry no s
 `../../server/crates/identity/wire-vectors.json`. A missing file fails when `CI` is set and prints a loud skip otherwise.
 
 Pin: the CI workflow fetches the vectors at `WIRE_VECTORS_REF` (`.github/workflows/ci.yml`), currently Wavvon-server
-`0af4f86a7a5b8087064f8b00f2b65bbb579e3797`; bump it in the PR that takes new vectors. The generated REST code is pinned to the Wavvon-docs commit in `src/generated/SPEC_COMMIT`.
+`9d1842ff4655acef55dacfe6e4aef1b316314e26`; bump it in the PR that takes new vectors. The generated REST code is pinned to the Wavvon-docs commit in `src/generated/SPEC_COMMIT`.
 
 ## Regenerating the REST client
 

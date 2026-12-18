@@ -9,12 +9,15 @@ use reqwest::Method;
 
 use crate::client::encode;
 use crate::error::{Error, PairingError, Result};
+use crate::history::{
+    download_history, open_history, seal_history, upload_history, HistoryMessage,
+};
 use crate::hub_http::{hub_base, hub_call, hub_json, HubCallOptions};
 use crate::identity_wire::{
     build_pairing_claim, build_pairing_offer, build_subkey_cert, verify_pairing_offer,
     PairingClaim, PairingComplete, PairingOffer, PairingStatus, SubkeyCert, SubkeyCertSpec,
 };
-use crate::master::{dh_scalar_from_seed, master_seed_from_entropy, public_key_of};
+use crate::master::{master_seed_from_entropy, public_key_of};
 use crate::{ecies, Identity};
 
 #[derive(Clone, Debug)]
@@ -238,6 +241,12 @@ pub struct ApprovePairing {
     /// A prefs-blob key ([`derive_prefs_blob_key`](crate::master::derive_prefs_blob_key))
     /// to hand over too; otherwise the new device starts fresh.
     pub blob_key: Option<[u8; 32]>,
+    /// "Transfer message history?": what this device can show of every
+    /// conversation ([`Dms::export_history`](crate::Dms::export_history)),
+    /// sealed and uploaded for the new device. `None` sends none.
+    pub history: Option<Vec<HistoryMessage>>,
+    /// Keep attachments in the history bundle; drop them when it would be too large.
+    pub include_attachments: bool,
 }
 
 impl Default for ApprovePairing {
@@ -245,14 +254,16 @@ impl Default for ApprovePairing {
         Self {
             now: now_secs(),
             blob_key: None,
+            history: None,
+            include_attachments: true,
         }
     }
 }
 
 /// Existing device, step 3, after the user has matched the fingerprints:
-/// issues the new device a master-signed cert and wraps the canonical DM DH
-/// scalar for it, so it can agree on DM keys as the canonical identity without
-/// ever holding a signing seed. Returns the cert.
+/// issues the new device a master-signed cert, wraps the prefs-blob key for
+/// it and, when asked, uploads the message history sealed under a fresh key
+/// wrapped for it. Returns the cert.
 pub async fn approve_pairing(
     host: &PairingHost,
     entropy: &[u8; 32],
@@ -274,15 +285,27 @@ pub async fn approve_pairing(
         Some(key) => ecies::wrap_blob_key(key, &claim.subkey_pubkey)?,
         None => String::new(),
     };
-    let complete = PairingComplete {
+    let mut complete = PairingComplete {
         pairing_token: host.offer.pairing_token.clone(),
         cert: cert.clone(),
         wrapped_blob_key_hex,
-        wrapped_dh_seed_hex: Some(ecies::wrap_blob_key(
-            &dh_scalar_from_seed(entropy),
-            &claim.subkey_pubkey,
-        )?),
+        wrapped_history_key_hex: None,
+        history_sha256: None,
     };
+    if let Some(history) = &spec.history {
+        let sealed = seal_history(history, spec.include_attachments)
+            .map_err(|e| Error::Request(format!("history: {e}")))?;
+        upload_history(
+            &host.hub_url,
+            &host.offer.pairing_token,
+            &sealed.bundle,
+            opts,
+        )
+        .await?;
+        complete.wrapped_history_key_hex =
+            Some(ecies::wrap_blob_key(&sealed.key, &claim.subkey_pubkey)?);
+        complete.history_sha256 = Some(sealed.sha256);
+    }
     post_pairing_complete(&host.hub_url, &complete, opts).await?;
     Ok(cert)
 }
@@ -363,11 +386,13 @@ pub async fn claim_pairing(
 pub struct PairedDevice {
     pub subkey_seed: [u8; 32],
     pub cert: SubkeyCert,
-    /// The canonical identity's DH scalar; `None` when the hub or the other
-    /// device predates the wrap, or it did not open.
-    pub dh_scalar: Option<[u8; 32]>,
     /// The prefs-blob key, when the other device handed it over.
     pub blob_key: Option<[u8; 32]>,
+    /// The message history the other device sent, checked against its hash:
+    /// import it with [`Dms::import_history`](crate::Dms::import_history).
+    pub history: Option<Vec<HistoryMessage>>,
+    /// Why history that was sent could not be read; the pairing still stands.
+    pub history_error: Option<String>,
 }
 
 impl std::fmt::Debug for PairedDevice {
@@ -379,14 +404,9 @@ impl std::fmt::Debug for PairedDevice {
 }
 
 impl PairedDevice {
-    /// A login-ready identity: the device key, presenting the cert, with the DH
-    /// scalar when there is one.
+    /// A login-ready identity: the device key, presenting the cert.
     pub fn identity(&self) -> Result<Identity> {
-        Ok(Identity::device(
-            self.subkey_seed,
-            self.cert.clone(),
-            self.dh_scalar,
-        )?)
+        Ok(Identity::device(self.subkey_seed, self.cert.clone())?)
     }
 }
 
@@ -408,7 +428,8 @@ pub async fn await_pairing_complete(
     let PairingStatus::Complete {
         cert,
         wrapped_blob_key_hex,
-        wrapped_dh_seed_hex,
+        wrapped_history_key_hex,
+        history_sha256,
     } = status
     else {
         return Err(PairingError::WrongIdentity.into());
@@ -419,18 +440,37 @@ pub async fn await_pairing_complete(
     {
         return Err(PairingError::WrongIdentity.into());
     }
-    // A missing or corrupt wrap degrades this device to "no DH key" or a fresh
-    // prefs blob; the pairing still stands.
-    let dh_scalar = wrapped_dh_seed_hex
-        .filter(|w| !w.is_empty())
-        .and_then(|w| ecies::unwrap_dh_scalar(&w, &claimed.subkey_seed).ok());
+    // A missing or corrupt wrap degrades this device to a fresh prefs blob or
+    // no history; the pairing still stands.
+    let (mut history, mut history_error) = (None, None);
+    if let (Some(wrapped), Some(sha)) = (wrapped_history_key_hex, history_sha256) {
+        match ecies::unwrap_blob_key(&wrapped, &claimed.subkey_seed) {
+            Err(e) => history_error = Some(format!("the history key did not open: {e}")),
+            Ok(key) => {
+                match download_history(&claimed.hub_url, &claimed.offer.pairing_token, &opts.call)
+                    .await
+                {
+                    Ok(Some(bundle)) => match open_history(&bundle, &key, &sha) {
+                        Ok(h) => history = Some(h),
+                        Err(e) => history_error = Some(format!("history {e}")),
+                    },
+                    Ok(None) => {
+                        history_error =
+                            Some("the history bundle was already downloaded or has expired".into())
+                    }
+                    Err(e) => history_error = Some(e.to_string()),
+                }
+            }
+        }
+    }
     let blob_key = Some(wrapped_blob_key_hex)
         .filter(|w| !w.is_empty())
         .and_then(|w| ecies::unwrap_blob_key(&w, &claimed.subkey_seed).ok());
     Ok(PairedDevice {
         subkey_seed: claimed.subkey_seed,
         cert,
-        dh_scalar,
         blob_key,
+        history,
+        history_error,
     })
 }

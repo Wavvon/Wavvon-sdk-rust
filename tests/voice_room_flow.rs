@@ -11,15 +11,15 @@ use std::time::Duration;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{json, Value};
-use wavvon_identity::DhKeyRecord;
-use wavvon_sdk::auth::SubkeyCert;
+use wavvon_identity::DeviceKeyRecord;
 use wavvon_sdk::error::VoiceError;
 use wavvon_sdk::events::{ClientMessage, WhisperTarget};
+use wavvon_sdk::identity_wire::{build_subkey_cert, SubkeyCertSpec};
+use wavvon_sdk::master::master_seed_from_entropy;
 use wavvon_sdk::retry::RetryPolicy;
 use wavvon_sdk::voice::VoiceOptions;
 use wavvon_sdk::{Client, ConnectOptions, Error, EventsOptions, Identity};
@@ -32,7 +32,7 @@ struct Hub {
     calls: Mutex<Vec<String>>,
     verifies: Mutex<Vec<Value>>,
     ws_frames: Mutex<Vec<Value>>,
-    dh: Mutex<HashMap<String, Value>>,
+    records: Mutex<HashMap<String, DeviceKeyRecord>>,
     deny_kick: bool,
 }
 
@@ -55,22 +55,26 @@ async fn verify(State(h): State<S>, Json(b): Json<Value>) -> Json<Value> {
     Json(json!({ "token": "tok" }))
 }
 
-async fn get_dh(State(h): State<S>, Path(pk): Path<String>) -> Response {
-    match h.dh.lock().unwrap().get(&pk) {
-        Some(r) => Json(r.clone()).into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
-    }
+async fn designation() -> StatusCode {
+    StatusCode::NOT_FOUND
 }
 
-async fn put_dh(State(h): State<S>, Path(pk): Path<String>, Json(b): Json<Value>) -> StatusCode {
-    let dh = b["dh_pubkey_hex"].as_str().unwrap();
-    let sig = hex::decode(b["signature_hex"].as_str().unwrap()).unwrap();
-    if wavvon_identity::verify_signature(&pk, &DhKeyRecord::signing_bytes(&pk, dh), &sig).is_err() {
+async fn ok() -> StatusCode {
+    StatusCode::OK
+}
+
+async fn put_keys(
+    State(h): State<S>,
+    Path(master): Path<String>,
+    Json(b): Json<Value>,
+) -> StatusCode {
+    let record: DeviceKeyRecord = serde_json::from_value(b["record"].clone()).unwrap();
+    if record.verify().is_err() || record.master_pubkey != master {
         return StatusCode::BAD_REQUEST;
     }
-    note(&h, format!("PUT dh-key {pk}"));
-    h.dh.lock().unwrap().insert(pk, b);
-    StatusCode::NO_CONTENT
+    note(&h, format!("PUT device-keys {master}"));
+    h.records.lock().unwrap().insert(master, record);
+    StatusCode::OK
 }
 
 async fn raise(State(h): State<S>, Path(c): Path<String>) -> StatusCode {
@@ -167,7 +171,10 @@ async fn spawn(hub: Hub) -> (String, S) {
         .route("/info", get(info))
         .route("/auth/challenge", post(challenge))
         .route("/auth/verify", post(verify))
-        .route("/identity/{pk}/dh-key", get(get_dh).put(put_dh))
+        .route("/identity/{pk}/designation", get(designation).post(ok))
+        .route("/identity/{pk}/devices", post(ok))
+        .route("/identity/{pk}/device-keys", axum::routing::put(put_keys))
+        .route("/identity/{pk}/device-keys/{id}/seen", post(ok))
         .route("/channels/{c}/raise-hand", post(raise))
         .route(
             "/channels/{c}/raise-hand/{pk}",
@@ -305,7 +312,13 @@ async fn alliance_pair(home_caps: &[&'static str], owner_caps: &[&'static str]) 
 
 #[tokio::test]
 async fn alliance_voice_logs_in_on_the_owner_with_the_grant_and_joins_there() {
-    let caps = ["channels.voice", "voice.webrtc", "voice.alliance"];
+    let caps = [
+        "channels.voice",
+        "voice.webrtc",
+        "voice.alliance",
+        "dms.devices",
+        "voice.devicekeys",
+    ];
     let (client, home, owner) = alliance_pair(&caps, &caps).await;
     let e = client
         .join_alliance_voice("al1", "ch9")
@@ -316,7 +329,15 @@ async fn alliance_voice_logs_in_on_the_owner_with_the_grant_and_joins_there() {
         matches!(&e, Error::Voice(VoiceError::Refused(m)) if m == "no room"),
         "{e:?}"
     );
-    assert_eq!(calls(&home), ["voice-grant al1 \"ch9\""]);
+    let master = master_of(5);
+    // The record goes to the home hub; the owning hub only sees it in the join.
+    assert_eq!(
+        calls(&home),
+        [
+            "voice-grant al1 \"ch9\"".to_string(),
+            format!("PUT device-keys {master}")
+        ]
+    );
     let v = owner.verifies.lock().unwrap().clone();
     assert_eq!(v.len(), 1);
     assert_eq!(
@@ -325,18 +346,21 @@ async fn alliance_voice_logs_in_on_the_owner_with_the_grant_and_joins_there() {
     );
     let me = client.public_key();
     assert_eq!(v[0]["public_key"], me);
-    assert_eq!(calls(&owner), [format!("PUT dh-key {me}")]);
+    assert!(calls(&owner).is_empty());
     assert!(home.ws_frames.lock().unwrap().is_empty());
     let frames = owner.ws_frames.lock().unwrap().clone();
-    assert_eq!(
-        frames[0],
-        json!({ "type": "voice_join", "channel_id": "ch9" })
-    );
+    assert_join(&frames[0], "ch9", &home.records.lock().unwrap()[&master]);
 }
 
 #[tokio::test]
 async fn alliance_voice_needs_the_capability_on_both_hubs_before_signing() {
-    let on = ["channels.voice", "voice.webrtc", "voice.alliance"];
+    let on = [
+        "channels.voice",
+        "voice.webrtc",
+        "voice.alliance",
+        "dms.devices",
+        "voice.devicekeys",
+    ];
     let (client, home, owner) = alliance_pair(&["voice.webrtc"], &on).await;
     let e = client
         .join_alliance_voice("al1", "ch9")
@@ -359,14 +383,19 @@ async fn alliance_voice_needs_the_capability_on_both_hubs_before_signing() {
         matches!(&e, Error::UnsupportedByHub(c) if c == "voice.alliance"),
         "{e:?}"
     );
-    assert_eq!(calls(&home).len(), 1);
+    assert_eq!(calls(&home).len(), 2);
     assert!(owner2.verifies.lock().unwrap().is_empty());
     assert!(owner.verifies.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
 async fn voice_rides_a_lent_stream_and_the_hub_sees_the_join_on_it() {
-    let caps = ["channels.voice", "voice.webrtc"];
+    let caps = [
+        "channels.voice",
+        "voice.webrtc",
+        "dms.devices",
+        "voice.devicekeys",
+    ];
     let (url, h) = spawn(hub(&caps, &"ab".repeat(32))).await;
     let c = connect(&url).await;
     let stream = c.events(EventsOptions::default());
@@ -378,103 +407,57 @@ async fn voice_rides_a_lent_stream_and_the_hub_sees_the_join_on_it() {
         .unwrap();
     assert!(matches!(&e, Error::Voice(VoiceError::Refused(_))), "{e:?}");
     let frames = h.ws_frames.lock().unwrap().clone();
-    assert_eq!(
-        frames,
-        [json!({ "type": "voice_join", "channel_id": "ch1" })]
-    );
+    assert_eq!(frames.len(), 1);
+    assert_join(&frames[0], "ch1", &h.records.lock().unwrap()[&master_of(5)]);
 }
 
-fn cert_of(master_seed: [u8; 32], sub_seed: [u8; 32]) -> SubkeyCert {
-    let master = SigningKey::from_bytes(&master_seed);
-    let sub = SigningKey::from_bytes(&sub_seed);
-    let (m, s) = (
-        hex::encode(master.verifying_key().to_bytes()),
-        hex::encode(sub.verifying_key().to_bytes()),
-    );
-    let bytes = SubkeyCert::signing_bytes(&m, &s, "", 1, None, &[]);
-    SubkeyCert {
-        master_pubkey: m,
-        subkey_pubkey: s,
-        device_label: String::new(),
-        issued_at: 1,
-        not_after: None,
-        fallback_hubs: vec![],
-        signature: hex::encode(master.sign(&bytes).to_bytes()),
-    }
+fn master_of(seed: u8) -> String {
+    wavvon_sdk::master::public_key_of(&master_seed_from_entropy(&[seed; 32]).unwrap())
+}
+
+fn assert_join(frame: &Value, channel: &str, published: &DeviceKeyRecord) {
+    assert_eq!(frame["type"], "voice_join");
+    assert_eq!(frame["channel_id"], channel);
+    let sent: DeviceKeyRecord = serde_json::from_value(frame["device_record"].clone()).unwrap();
+    assert_eq!(&sent, published, "the join carries the published record");
 }
 
 #[tokio::test]
-async fn join_voice_as_publishes_the_dh_key_under_the_signer_and_reaches_the_room() {
-    let caps = ["channels.voice", "voice.webrtc"];
-    let (url, h) = spawn(hub(&caps, &"ab".repeat(32))).await;
-    let id = Identity::device([2; 32], cert_of([1; 32], [2; 32]), None).unwrap();
-    let own_dh = id.dh_public_key_hex();
-    let master = Identity::from_seed([1; 32]);
-    let client = Client::connect(&url, id, fast()).await.unwrap();
-    let e = client
-        .join_voice_as("ch1", &master, VoiceOptions::default())
-        .await
-        .err()
-        .unwrap();
-    assert!(matches!(&e, Error::Voice(VoiceError::Refused(_))), "{e:?}");
-    let seated = master.public_key_hex();
-    assert_eq!(calls(&h), [format!("PUT dh-key {seated}")]);
-    let record = h.dh.lock().unwrap().get(&seated).cloned().unwrap();
-    assert_eq!(record["dh_pubkey_hex"], own_dh);
-    assert_eq!(
-        h.ws_frames.lock().unwrap().clone(),
-        [json!({ "type": "voice_join", "channel_id": "ch1" })]
+async fn voice_needs_device_keys_on_the_hub() {
+    let (url, h) = spawn(hub(&["channels.voice", "voice.webrtc"], &"ab".repeat(32))).await;
+    let e = connect(&url).await.join_voice("ch1").await.err().unwrap();
+    assert!(
+        matches!(&e, Error::UnsupportedByHub(c) if c == "voice.devicekeys"),
+        "{e:?}"
     );
+    assert!(h.ws_frames.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
-async fn a_paired_device_with_a_dh_scalar_joins_and_publishes_the_scalar_key() {
-    let caps = ["channels.voice", "voice.webrtc"];
+async fn a_paired_device_joins_with_its_own_record_under_its_master() {
+    let caps = [
+        "channels.voice",
+        "voice.webrtc",
+        "dms.devices",
+        "voice.devicekeys",
+    ];
     let (url, h) = spawn(hub(&caps, &"ab".repeat(32))).await;
-    let id = Identity::device([2; 32], cert_of([1; 32], [2; 32]), Some([9; 32])).unwrap();
-    let scalar_dh = id.dh_public_key_hex();
-    let master = Identity::from_seed([1; 32]);
+    let sub = Identity::from_seed([2; 32]).public_key_hex();
+    let cert = build_subkey_cert(
+        &master_seed_from_entropy(&[1; 32]).unwrap(),
+        SubkeyCertSpec {
+            subkey_pubkey: sub.clone(),
+            issued_at: 1,
+            ..Default::default()
+        },
+    );
+    let id = Identity::device([2; 32], cert).unwrap();
     let client = Client::connect(&url, id, fast()).await.unwrap();
-    let e = client
-        .join_voice_as("ch1", &master, VoiceOptions::default())
-        .await
-        .err()
-        .unwrap();
+    let e = client.join_voice("ch1").await.err().unwrap();
     assert!(matches!(&e, Error::Voice(VoiceError::Refused(_))), "{e:?}");
-    let seated = master.public_key_hex();
-    assert_eq!(calls(&h), [format!("PUT dh-key {seated}")]);
-    let record = h.dh.lock().unwrap().get(&seated).cloned().unwrap();
-    assert_eq!(record["dh_pubkey_hex"], scalar_dh);
-    assert_ne!(scalar_dh, Identity::from_seed([2; 32]).dh_public_key_hex());
-}
-
-fn pub32(id: &Identity) -> [u8; 32] {
-    hex::decode(id.dh_public_key_hex())
-        .unwrap()
-        .try_into()
-        .unwrap()
-}
-
-#[test]
-fn a_paired_device_scalar_wrap_opens_on_a_seed_peer_and_back() {
-    let scalar = [9u8; 32];
-    let paired = Identity::device([2; 32], cert_of([1; 32], [2; 32]), Some(scalar)).unwrap();
-    let peer_seed = [7u8; 32];
-    let peer = Identity::from_seed(peer_seed);
-    let (key, salt) = ([3u8; 32], [4u8; 4]);
-
-    let (ct, nonce) =
-        wavvon_identity::voice_key_wrap_with_scalar(&scalar, &pub32(&peer), "ch1", &key, &salt, 5)
-            .unwrap();
-    let opened =
-        wavvon_identity::voice_key_unwrap(&peer_seed, &pub32(&paired), "ch1", &ct, &nonce).unwrap();
-    assert_eq!(opened, (key, salt, 5));
-
-    let (ct, nonce) =
-        wavvon_identity::voice_key_wrap(&peer_seed, &pub32(&paired), "ch1", &key, &salt, 6)
-            .unwrap();
-    let opened =
-        wavvon_identity::voice_key_unwrap_with_scalar(&scalar, &pub32(&peer), "ch1", &ct, &nonce)
-            .unwrap();
-    assert_eq!(opened, (key, salt, 6));
+    let master = master_of(1);
+    assert_eq!(calls(&h), [format!("PUT device-keys {master}")]);
+    let record = h.records.lock().unwrap()[&master].clone();
+    assert_eq!(record.signer_pubkey, sub);
+    assert_join(&h.ws_frames.lock().unwrap()[0], "ch1", &record);
 }

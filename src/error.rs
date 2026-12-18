@@ -34,22 +34,29 @@ pub enum Error {
     Decode(String),
     #[error("the event stream is closed")]
     Closed,
-    /// The peer has published no DH key on this hub, so nothing can be
-    /// encrypted or wrapped to it. Never sent in the clear instead.
-    #[error("{pubkey} has published no DH key on this hub")]
-    RecipientHasNoKey { pubkey: String },
-    /// The peer's DH key differs from the one pinned on first use. Nothing is
-    /// encrypted to it until the program accepts it
-    /// ([`Client::accept_dh_key`](crate::Client::accept_dh_key)).
-    #[error("DH key of {pubkey} changed (pinned {pinned}, hub now has {fetched})")]
-    DhKeyChanged {
+    /// The peer has no device that can be sealed to (none published, or every
+    /// one left out because its key changed). Never sent in the clear instead.
+    #[error("{pubkey} has no device a message can be sealed to")]
+    RecipientHasNoDevices { pubkey: String },
+    /// The devices of `pubkey` belong to another master than the one pinned
+    /// for it: the whole conversation is blocked until the program accepts it
+    /// ([`Devices::accept_master`](crate::Devices::accept_master)).
+    #[error("the devices of {pubkey} belong to {fetched}, not the pinned master {pinned}")]
+    MasterChanged {
         pubkey: String,
         pinned: String,
         fetched: String,
     },
-    /// The hub holds a DH record for `pubkey` that `pubkey` did not sign.
-    #[error("DH key record for {pubkey} is not signed by its owner")]
-    DhKeyUnsigned { pubkey: String },
+    /// This device was unlinked (for going unused, or retired by another
+    /// device). Its DM key is deleted. A paired device must be linked again
+    /// (`must_relink`); an install that holds the phrase publishes a new
+    /// device on its next use.
+    #[error("this device ({device_id}) was unlinked")]
+    DeviceDetached {
+        device_id: String,
+        must_relink: bool,
+        idle_days: Option<u32>,
+    },
     #[error(transparent)]
     Dm(#[from] DmError),
     #[error(transparent)]
@@ -84,10 +91,24 @@ pub enum DmError {
     /// (directly or through a cert that member issued). Not decrypted.
     #[error("envelope is not signed by its sender")]
     NotSignedBySender,
-    /// A ratchet cannot read what it sent itself. Keeping a copy is the
-    /// program's business.
-    #[error("this program sent the message; a ratchet cannot decrypt its own output")]
-    OwnMessage,
+    /// The message has no slot for this device: it was sent before this
+    /// device was linked (the history handed over at pairing has it), or it
+    /// is this device's own and its stored copy is gone.
+    #[error("the message was not sealed to this device")]
+    NotForThisDevice,
+    /// The sending device is not one of its sender's devices.
+    #[error("the sending device is not a known device of its sender")]
+    UnknownDevice,
+    /// The sending device's key changed since it was pinned; left out until
+    /// the program accepts it.
+    #[error("the sending device's key changed since it was pinned")]
+    DeviceBlocked,
+    /// The sender's devices belong to another master than the one pinned.
+    #[error("the sender's master changed")]
+    MasterChanged,
+    /// The device lists kept changing while sending.
+    #[error("the device lists kept changing while sending")]
+    DevicesChanged,
     #[error("malformed envelope: {0}")]
     Malformed(String),
     #[error("decryption failed")]
@@ -96,8 +117,6 @@ pub enum DmError {
     NoPeer,
     #[error("the conversation's other member changed since it was first seen")]
     PeerChanged,
-    #[error("the signing key is not the canonical key and the identity has no subkey cert for it")]
-    NotCanonicalSigner,
     #[error("no ratchet session for this conversation")]
     NoSession,
     #[error("more than 1000 skipped messages")]

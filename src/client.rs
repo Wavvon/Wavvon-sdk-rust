@@ -63,9 +63,12 @@ pub struct ConnectOptions {
     /// The HTTP client to use, so a program keeps its own proxy, roots or timeouts.
     pub http: Option<reqwest::Client>,
     pub retry: RetryPolicy,
-    /// Where DH pins and DM ratchet sessions live. In memory
-    /// when unset, so a restart forgets them (see [`StateStore`]).
+    /// Where this install's device DM key, the master and device pins, the
+    /// DM ratchet sessions and read plaintext live. In memory when unset, so
+    /// the program is a new device on every start (see [`StateStore`]).
     pub store: Option<Arc<dyn StateStore>>,
+    /// This device's name and default idle setting ([`crate::Devices`]).
+    pub device: crate::device_keys::DeviceOptions,
 }
 
 /// What a certification provider is told about the login it gathers for.
@@ -217,6 +220,7 @@ struct Inner {
     reauth: Mutex<Option<Refusal>>,
     state: watch::Sender<ConnectionState>,
     pub(crate) store: Arc<dyn StateStore>,
+    device: crate::device_keys::DeviceOptions,
 }
 
 /// How long a refused login stands for the requests that come after it.
@@ -326,6 +330,7 @@ impl Client {
                 info: RwLock::new((String::new(), Capabilities::default())),
                 reauth: Mutex::new(None),
                 state,
+                device: opts.device,
                 store: opts
                     .store
                     .unwrap_or_else(|| Arc::new(MemoryStore::default())),
@@ -349,7 +354,10 @@ impl Client {
         self.inner.store.as_ref()
     }
 
-    #[cfg(feature = "voice")]
+    pub(crate) fn device_options(&self) -> &crate::device_keys::DeviceOptions {
+        &self.inner.device
+    }
+
     pub(crate) fn http_client(&self) -> reqwest::Client {
         self.inner.http.clone()
     }

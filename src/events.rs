@@ -91,6 +91,10 @@ pub struct ChatMessage {
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct VoiceParticipantInfo {
     pub public_key: String,
+    /// The device this participant joined with: voice keys are wrapped to its
+    /// key. Absent for a keyless join (nothing is wrapped to it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_record: Option<wavvon_identity::DeviceKeyRecord>,
     #[serde(default)]
     pub display_name: Option<String>,
     #[serde(default)]
@@ -227,6 +231,10 @@ pub enum Event {
         sender_name: Option<String>,
         typing: bool,
     },
+    /// A device of `master` was added, retired or detached: its list is
+    /// fetched again ([`Devices::handle_event`](crate::Devices::handle_event)).
+    #[serde(rename = "dm_devices_changed")]
+    DmDevicesChanged { master: String },
     #[serde(rename = "dm_member_changed")]
     DmMemberChanged {
         conversation_id: String,
@@ -360,6 +368,12 @@ pub enum Event {
         channel_id: String,
         from_sender_id: u16,
         from_pubkey: String,
+        /// The device that wrapped it.
+        #[serde(default)]
+        sender_device_id: String,
+        /// The device it is wrapped to: anything but this one's is not ours.
+        #[serde(default)]
+        recipient_device_id: String,
         ciphertext_hex: String,
         nonce_hex: String,
     },
@@ -368,6 +382,9 @@ pub enum Event {
         channel_id: String,
         new_sender_id: u16,
         new_pubkey: String,
+        /// The device the newcomer joined with.
+        #[serde(default)]
+        new_device_id: Option<String>,
     },
     /// A moderator or the AFK sweep (`auto`) asks this member to move; the hub
     /// moves no one.
@@ -555,6 +572,7 @@ impl Event {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct VoiceKeyBundle {
     pub recipient_pubkey: String,
+    pub recipient_device_id: String,
     pub ciphertext_hex: String,
     pub nonce_hex: String,
 }
@@ -623,7 +641,11 @@ pub enum ClientMessage {
         to_pubkey: Option<String>,
     },
     #[serde(rename = "voice_join")]
-    VoiceJoin { channel_id: String },
+    VoiceJoin {
+        channel_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        device_record: Option<wavvon_identity::DeviceKeyRecord>,
+    },
     #[serde(rename = "voice_leave")]
     VoiceLeave { channel_id: String },
     #[serde(rename = "voice_watch")]

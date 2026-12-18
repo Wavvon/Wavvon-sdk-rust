@@ -222,17 +222,6 @@ fn master_from_entropy() {
 }
 
 #[test]
-fn master_dh_pubkey() {
-    let Some(vectors) = load() else { return };
-    let v = vectors.vector("master_dh_pubkey");
-    let scalar = wavvon_sdk::master::dh_scalar_from_seed(&seed32(&v["inputs"]["seed"]));
-    assert_eq!(
-        wavvon_sdk::master::dh_public_key_of(&scalar),
-        s(&v["dh_pubkey"])
-    );
-}
-
-#[test]
 fn subkey_cert() {
     use wavvon_sdk::identity_wire::{build_subkey_cert, verify_subkey_cert, SubkeyCertSpec};
     let Some(vectors) = load() else { return };

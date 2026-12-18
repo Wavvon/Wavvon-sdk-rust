@@ -1,42 +1,93 @@
-//! The DM layer against an in-process fake hub that keeps DH records and
-//! messages and refuses a DH record its owner did not sign.
+//! Multi-device DMs against an in-process fake hub that keeps device keys
+//! (verifying each record), seats a paired device as its account, checks
+//! that a v3 envelope covers every live device and answers 409
+//! `devices_changed` with the lists when it does not.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use ed25519_dalek::{Signer, SigningKey};
+use ed25519_dalek::SigningKey;
 use serde_json::{json, Value};
-use wavvon_identity::DhKeyRecord;
+use wavvon_identity::{DeviceIdlePolicy, DeviceKeyRecord, DeviceKeyRetirement};
 use wavvon_sdk::auth::SubkeyCert;
-use wavvon_sdk::dm::{DmsOptions, Via};
+use wavvon_sdk::device_keys::DeviceEvent;
+use wavvon_sdk::identity_wire::{build_subkey_cert, SubkeyCertSpec};
+use wavvon_sdk::master::master_seed_from_entropy;
 use wavvon_sdk::retry::RetryPolicy;
-use wavvon_sdk::{Client, ConnectOptions, DmError, DmPlaintext, Dms, Error, Identity};
+use wavvon_sdk::store::{MemoryStore, StateStore};
+use wavvon_sdk::{Client, ConnectOptions, DmError, Error, Identity, ListOptions};
 
+#[derive(Clone)]
+struct DevRow {
+    record: DeviceKeyRecord,
+    idle_policy: Option<DeviceIdlePolicy>,
+    detached_at: Option<u64>,
+    last_seen_at: u64,
+}
+
+#[derive(Default)]
 struct Hub {
     caps: Vec<&'static str>,
-    dh: Mutex<HashMap<String, Value>>,
+    tokens: Mutex<HashMap<String, (String, String)>>,
+    accounts: Mutex<HashMap<String, String>>,
+    certs: Mutex<HashMap<String, SubkeyCert>>,
+    devices: Mutex<HashMap<String, Vec<DevRow>>>,
+    retirements: Mutex<HashMap<String, Vec<DeviceKeyRetirement>>>,
     members: Mutex<Vec<String>>,
     rows: Mutex<Vec<Value>>,
     posts: Mutex<Vec<Value>>,
-    dh_down: AtomicBool,
-    canonical: Mutex<HashMap<String, String>>,
+    lists_down: AtomicBool,
 }
 
 type S = Arc<Hub>;
 
-fn sender(h: &HeaderMap) -> String {
-    h["authorization"]
-        .to_str()
-        .unwrap()
-        .trim_start_matches("Bearer tok-")
-        .to_string()
+impl Hub {
+    fn master_of(&self, key: &str) -> Option<String> {
+        if self.devices.lock().unwrap().contains_key(key) {
+            return Some(key.to_string());
+        }
+        self.certs
+            .lock()
+            .unwrap()
+            .get(key)
+            .map(|c| c.master_pubkey.clone())
+    }
+
+    fn list(&self, master: &str) -> Value {
+        let rows = self
+            .devices
+            .lock()
+            .unwrap()
+            .get(master)
+            .cloned()
+            .unwrap_or_default();
+        json!({
+            "devices": rows.iter().filter(|r| r.detached_at.is_none())
+                .map(|r| json!({"record": r.record, "idle_policy": r.idle_policy, "last_seen_at": r.last_seen_at}))
+                .collect::<Vec<_>>(),
+            "retirements": self.retirements.lock().unwrap().get(master).cloned().unwrap_or_default(),
+            "detached": rows.iter().filter(|r| r.detached_at.is_some())
+                .map(|r| json!({"record": r.record, "idle_policy": r.idle_policy, "detached_at": r.detached_at}))
+                .collect::<Vec<_>>(),
+        })
+    }
+
+    fn who(&self, h: &HeaderMap) -> Option<(String, String)> {
+        let token = h
+            .get("authorization")?
+            .to_str()
+            .ok()?
+            .trim_start_matches("Bearer ");
+        self.tokens.lock().unwrap().get(token).cloned()
+    }
 }
 
 async fn info(State(h): State<S>) -> Json<Value> {
@@ -48,73 +99,247 @@ async fn challenge() -> Json<Value> {
 }
 
 async fn verify(State(h): State<S>, Json(b): Json<Value>) -> Json<Value> {
-    let pk = b["public_key"].as_str().unwrap().to_string();
-    let canonical = h.canonical.lock().unwrap().get(&pk).cloned().unwrap_or(pk);
-    Json(json!({ "token": format!("tok-{canonical}"), "canonical_pubkey": canonical }))
+    let key = b["public_key"].as_str().unwrap().to_string();
+    let canonical = b["subkey_cert"]["master_pubkey"]
+        .as_str()
+        .and_then(|m| h.accounts.lock().unwrap().get(m).cloned())
+        .unwrap_or_else(|| key.clone());
+    let mut tokens = h.tokens.lock().unwrap();
+    let token = format!("tok{}", tokens.len());
+    tokens.insert(token.clone(), (canonical.clone(), key));
+    Json(json!({ "token": token, "canonical_pubkey": canonical }))
 }
 
-async fn get_dh(State(h): State<S>, Path(pk): Path<String>) -> Response {
-    if h.dh_down.load(Ordering::SeqCst) {
+async fn designation() -> StatusCode {
+    StatusCode::NOT_FOUND
+}
+
+async fn put_designation() -> StatusCode {
+    StatusCode::OK
+}
+
+async fn post_cert(State(h): State<S>, hd: HeaderMap, Json(c): Json<SubkeyCert>) -> StatusCode {
+    let Some((canonical, _)) = h.who(&hd) else {
+        return StatusCode::UNAUTHORIZED;
+    };
+    h.accounts
+        .lock()
+        .unwrap()
+        .entry(c.master_pubkey.clone())
+        .or_insert(canonical);
+    h.certs.lock().unwrap().insert(c.subkey_pubkey.clone(), c);
+    StatusCode::OK
+}
+
+async fn get_keys(State(h): State<S>, Path(key): Path<String>) -> Response {
+    if h.lists_down.load(Ordering::SeqCst) {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    match h.dh.lock().unwrap().get(&pk) {
-        Some(r) => Json(r.clone()).into_response(),
+    match h.master_of(&key) {
+        Some(m) => Json(h.list(&m)).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
-async fn put_dh(State(h): State<S>, Path(pk): Path<String>, Json(b): Json<Value>) -> StatusCode {
-    let dh = b["dh_pubkey_hex"].as_str().unwrap();
-    let sig = hex::decode(b["signature_hex"].as_str().unwrap()).unwrap();
-    if wavvon_identity::verify_signature(&pk, &DhKeyRecord::signing_bytes(&pk, dh), &sig).is_err() {
-        return StatusCode::BAD_REQUEST;
+async fn put_keys(State(h): State<S>, Json(b): Json<Value>) -> Response {
+    let record: DeviceKeyRecord = serde_json::from_value(b["record"].clone()).unwrap();
+    if record.verify().is_err() {
+        return StatusCode::BAD_REQUEST.into_response();
     }
-    h.dh.lock().unwrap().insert(pk, b);
-    StatusCode::NO_CONTENT
+    let policy: Option<DeviceIdlePolicy> = serde_json::from_value(b["idle_policy"].clone()).ok();
+    let mut all = h.devices.lock().unwrap();
+    let rows = all.entry(record.master_pubkey.clone()).or_default();
+    match rows
+        .iter_mut()
+        .find(|r| r.record.device_id == record.device_id)
+    {
+        Some(r) if r.detached_at.is_some() => {
+            (StatusCode::CONFLICT, "device_detached").into_response()
+        }
+        Some(r) if r.record.dh_pubkey_hex != record.dh_pubkey_hex => {
+            (StatusCode::CONFLICT, "device_key_changed").into_response()
+        }
+        Some(r) => {
+            r.record = record;
+            if policy.is_some() {
+                r.idle_policy = policy;
+            }
+            StatusCode::OK.into_response()
+        }
+        None => {
+            rows.push(DevRow {
+                record,
+                idle_policy: policy,
+                detached_at: None,
+                last_seen_at: 1,
+            });
+            StatusCode::OK.into_response()
+        }
+    }
+}
+
+async fn retire(State(h): State<S>, Json(r): Json<DeviceKeyRetirement>) -> StatusCode {
+    if let Some(rows) = h.devices.lock().unwrap().get_mut(&r.master_pubkey) {
+        rows.retain(|d| d.record.device_id != r.device_id);
+    }
+    h.retirements
+        .lock()
+        .unwrap()
+        .entry(r.master_pubkey.clone())
+        .or_default()
+        .push(r);
+    StatusCode::OK
+}
+
+async fn idle(State(h): State<S>, Json(p): Json<DeviceIdlePolicy>) -> StatusCode {
+    let mut all = h.devices.lock().unwrap();
+    match all
+        .get_mut(&p.master_pubkey)
+        .and_then(|rows| rows.iter_mut().find(|r| r.record.device_id == p.device_id))
+    {
+        Some(r) => {
+            r.idle_policy = Some(p);
+            StatusCode::OK
+        }
+        None => StatusCode::NOT_FOUND,
+    }
+}
+
+async fn seen(
+    State(h): State<S>,
+    hd: HeaderMap,
+    Path((master, id)): Path<(String, String)>,
+) -> Response {
+    let Some((_, key)) = h.who(&hd) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let mut all = h.devices.lock().unwrap();
+    let Some(r) = all
+        .get_mut(&master)
+        .and_then(|rows| rows.iter_mut().find(|r| r.record.device_id == id))
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if r.record.signer_pubkey != key {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if r.detached_at.is_some() {
+        return (StatusCode::CONFLICT, "device_detached").into_response();
+    }
+    r.last_seen_at = 2;
+    StatusCode::OK.into_response()
+}
+
+async fn create(State(h): State<S>, hd: HeaderMap, Json(b): Json<Value>) -> Json<Value> {
+    let (me, _) = h.who(&hd).unwrap();
+    *h.members.lock().unwrap() = vec![me, b["members"][0].as_str().unwrap().to_string()];
+    Json(json!({ "id": "conv1", "conv_type": "dm", "members": *h.members.lock().unwrap() }))
 }
 
 async fn conversation(State(h): State<S>) -> Json<Value> {
     Json(json!({ "id": "conv1", "conv_type": "dm", "members": *h.members.lock().unwrap() }))
 }
 
-async fn list(State(h): State<S>) -> Json<Value> {
+async fn conversations(State(h): State<S>) -> Json<Value> {
+    Json(json!([{ "id": "conv1", "conv_type": "dm", "members": *h.members.lock().unwrap() }]))
+}
+
+async fn list_rows(State(h): State<S>) -> Json<Value> {
     Json(Value::Array(h.rows.lock().unwrap().clone()))
 }
 
-async fn post_msg(State(h): State<S>, hd: HeaderMap, Json(b): Json<Value>) -> Json<Value> {
+async fn post_msg(State(h): State<S>, hd: HeaderMap, body: Bytes) -> Response {
+    let b: Value = serde_json::from_slice(&body).unwrap();
     h.posts.lock().unwrap().push(b.clone());
+    let (me, _) = h.who(&hd).unwrap();
+    let env = &b["encrypted_envelope"];
+    if !env.is_null() {
+        let id = env["message_id"].as_str().unwrap();
+        if h.rows.lock().unwrap().iter().any(|r| r["id"] == id) {
+            return (StatusCode::CONFLICT, "message_id_taken").into_response();
+        }
+        let mut masters: Vec<String> = Vec::new();
+        if let Some(m) = env["signer_cert"]["master_pubkey"].as_str() {
+            masters.push(m.to_string());
+        }
+        for m in h.members.lock().unwrap().iter().filter(|m| **m != me) {
+            if let Some(master) = h.master_of(m) {
+                masters.push(master);
+            }
+        }
+        let mut out = serde_json::Map::new();
+        let mut missing = false;
+        for m in masters {
+            let l = h.list(&m);
+            for d in l["devices"].as_array().unwrap() {
+                let id = &d["record"]["device_id"];
+                if *id != env["sender_device_id"]
+                    && !env["slots"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|s| s["device_id"] == *id)
+                {
+                    missing = true;
+                }
+            }
+            out.insert(m, l);
+        }
+        if missing {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": "devices_changed", "masters": out })),
+            )
+                .into_response();
+        }
+    }
     let mut rows = h.rows.lock().unwrap();
-    let id = format!("m{}", rows.len() + 1);
-    let created_at = 5 + rows.len() as i64;
+    let id = env["message_id"]
+        .as_str()
+        .map_or_else(|| format!("p{}", rows.len() + 1), str::to_string);
+    let created_at = 100 + rows.len() as i64;
     let mut row = json!({
-        "id": id, "conversation_id": "conv1", "sender": sender(&hd), "content": b["content"],
-        "created_at": created_at, "attachments": b.get("attachments").cloned().unwrap_or(json!([])),
+        "id": id, "conversation_id": "conv1", "sender": me, "content": b["content"],
+        "created_at": created_at, "attachments": [],
     });
-    if !b["encrypted_envelope"].is_null() {
+    if !env.is_null() {
         row["is_encrypted"] = json!(true);
-        row["encrypted_envelope"] = b["encrypted_envelope"].clone();
+        row["encrypted_envelope"] = env.clone();
     }
     rows.push(row);
-    Json(json!({ "id": id, "created_at": created_at }))
+    (
+        StatusCode::CREATED,
+        Json(json!({ "id": id, "created_at": created_at })),
+    )
+        .into_response()
 }
+
+const CAPS: [&str; 2] = ["dms.devices", "voice.devicekeys"];
 
 async fn spawn(caps: Vec<&'static str>) -> (String, S) {
     let hub = Arc::new(Hub {
         caps,
-        dh: Mutex::default(),
-        members: Mutex::default(),
-        rows: Mutex::default(),
-        posts: Mutex::default(),
-        dh_down: AtomicBool::new(false),
-        canonical: Mutex::default(),
+        ..Default::default()
     });
     let app = Router::new()
         .route("/info", get(info))
         .route("/auth/challenge", post(challenge))
         .route("/auth/verify", post(verify))
-        .route("/identity/{pk}/dh-key", get(get_dh).put(put_dh))
+        .route(
+            "/identity/{pk}/designation",
+            get(designation).post(put_designation),
+        )
+        .route("/identity/{pk}/devices", post(post_cert))
+        .route("/identity/{pk}/device-keys", get(get_keys).put(put_keys))
+        .route("/identity/{pk}/device-keys/{id}/retire", post(retire))
+        .route("/identity/{pk}/device-keys/{id}/idle-policy", put(idle))
+        .route("/identity/{pk}/device-keys/{id}/seen", post(seen))
+        .route("/conversations", get(conversations).post(create))
         .route("/conversations/{id}", get(conversation))
-        .route("/conversations/{id}/messages", get(list).post(post_msg))
+        .route(
+            "/conversations/{id}/messages",
+            get(list_rows).post(post_msg),
+        )
         .with_state(hub.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -141,348 +366,298 @@ fn pk(seed: u8) -> String {
     )
 }
 
-async fn peer(url: &str, seed: u8) -> Client {
-    let c = Client::connect(url, Identity::from_seed([seed; 32]), fast())
-        .await
-        .unwrap();
-    c.publish_dh_key().await.unwrap();
+fn master_of(seed: u8) -> String {
+    wavvon_sdk::master::public_key_of(&master_seed_from_entropy(&[seed; 32]).unwrap())
+}
+
+/// A device paired to the account behind entropy `seed`.
+fn paired(seed: u8, subkey_seed: u8) -> Identity {
+    let cert = build_subkey_cert(
+        &master_seed_from_entropy(&[seed; 32]).unwrap(),
+        SubkeyCertSpec {
+            subkey_pubkey: pk(subkey_seed),
+            device_label: "phone".into(),
+            issued_at: 1,
+            not_after: None,
+            fallback_hubs: vec![],
+        },
+    );
+    Identity::device([subkey_seed; 32], cert).unwrap()
+}
+
+async fn started(url: &str, id: Identity) -> Client {
+    let c = Client::connect(url, id, fast()).await.unwrap();
+    c.devices().start().await.unwrap();
     c
 }
 
-fn conv_of(hub: &Hub, a: &str, b: &str) {
-    *hub.members.lock().unwrap() = vec![a.into(), b.into()];
+async fn setup() -> (String, S, Client, Client) {
+    let (url, hub) = spawn(CAPS.to_vec()).await;
+    let alice = started(&url, Identity::from_seed([1; 32])).await;
+    let bob = started(&url, Identity::from_seed([2; 32])).await;
+    alice.dms().create_conversation(&pk(2)).await.unwrap();
+    (url, hub, alice, bob)
+}
+
+async fn texts(c: &Client) -> Vec<Option<String>> {
+    c.dms()
+        .messages("conv1", &Default::default())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.content.ok().map(|p| p.content))
+        .collect()
+}
+
+fn s(v: &[&str]) -> Vec<Option<String>> {
+    v.iter().map(|x| Some(x.to_string())).collect()
 }
 
 #[tokio::test]
-async fn a_message_round_trips_and_the_sender_reads_its_own() {
-    let (url, hub) = spawn(vec![]).await;
-    let (alice, bob) = (peer(&url, 1).await, peer(&url, 2).await);
-    conv_of(&hub, &pk(1), &pk(2));
-    let sent = alice.dms().send_text("conv1", "hello").await.unwrap();
-    assert!(sent.stashed);
-    alice.dms().send_text("conv1", "again").await.unwrap();
-    let theirs = bob
-        .dms()
-        .messages("conv1", &Default::default())
-        .await
-        .unwrap();
-    let texts: Vec<_> = theirs
-        .iter()
-        .map(|m| m.content.as_ref().unwrap().content.clone())
-        .collect();
-    assert_eq!(texts, ["hello", "again"]);
-    let mine = alice
-        .dms()
-        .messages("conv1", &Default::default())
-        .await
-        .unwrap();
-    assert_eq!(mine[0].content.as_ref().unwrap().content, "hello");
+async fn messages_round_trip_out_of_order_and_across_a_ratchet_step() {
+    let (_url, hub, alice, bob) = setup().await;
+    alice.dms().send_text("conv1", "one").await.unwrap();
+    alice.dms().send_text("conv1", "two").await.unwrap();
+    hub.rows.lock().unwrap().reverse();
+    assert_eq!(texts(&bob).await, s(&["two", "one"]));
     bob.dms().send_text("conv1", "reply").await.unwrap();
-    let back = alice.dms().poll("conv1").await.unwrap();
-    assert_eq!(
-        back.last().unwrap().content.as_ref().unwrap().content,
-        "reply"
-    );
+    alice.dms().send_text("conv1", "again").await.unwrap();
+    assert_eq!(texts(&alice).await, s(&["two", "one", "reply", "again"]));
+    assert_eq!(texts(&bob).await, s(&["two", "one", "reply", "again"]));
+    let env = &hub.rows.lock().unwrap()[0]["encrypted_envelope"];
+    assert_eq!(env["v"], 3);
+    assert_eq!(env["slots"].as_array().unwrap().len(), 1);
+    assert_eq!(env["signer_cert"]["master_pubkey"], master_of(1));
 }
 
 #[tokio::test]
-async fn a_key_it_cannot_trust_is_an_error_and_nothing_is_posted() {
-    let (url, hub) = spawn(vec![]).await;
-    let alice = peer(&url, 1).await;
-    conv_of(&hub, &pk(1), &pk(2));
-    let e = alice.dms().send_text("conv1", "x").await.unwrap_err();
-    assert!(matches!(e, Error::RecipientHasNoKey { .. }), "{e:?}");
+async fn every_device_of_both_users_reads_and_writes() {
+    let (url, hub, alice, bob) = setup().await;
+    let mut events = alice.devices().subscribe();
+    alice.dms().send_text("conv1", "first").await.unwrap();
+    let phone = started(&url, paired(1, 3)).await;
+    let bob_phone = started(&url, paired(2, 4)).await;
+    alice.devices().invalidate(&master_of(1));
+    alice.devices().invalidate(&master_of(2));
 
-    let bob = peer(&url, 2).await;
-    hub.dh_down.store(true, Ordering::SeqCst);
-    let e = alice.dms().send_text("conv1", "x").await.unwrap_err();
+    alice.dms().send_text("conv1", "laptop").await.unwrap();
+    bob.dms().send_text("conv1", "bob").await.unwrap();
+    phone.dms().send_text("conv1", "phone").await.unwrap();
+    bob_phone
+        .dms()
+        .send_text("conv1", "bob phone")
+        .await
+        .unwrap();
+    let all = ["laptop", "bob", "phone", "bob phone"];
+    for c in [&alice, &bob] {
+        let mut want = s(&["first"]);
+        want.extend(s(&all));
+        assert_eq!(texts(c).await, want);
+    }
+    for c in [&phone, &bob_phone] {
+        let mut want = vec![None];
+        want.extend(s(&all));
+        assert_eq!(texts(c).await, want);
+        let first = c
+            .dms()
+            .messages("conv1", &Default::default())
+            .await
+            .unwrap()
+            .remove(0);
+        assert!(matches!(
+            first.content,
+            Err(Error::Dm(DmError::NotForThisDevice))
+        ));
+    }
+    // Laptop to its peer's two devices and its own phone.
+    assert_eq!(
+        hub.rows.lock().unwrap()[1]["encrypted_envelope"]["slots"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    let mut added = (false, false);
+    while let Ok(e) = events.try_recv() {
+        if let DeviceEvent::DeviceAdded { own, .. } = e {
+            if own {
+                added.0 = true;
+            } else {
+                added.1 = true;
+            }
+        }
+    }
+    assert_eq!(added, (true, true));
+}
+
+#[tokio::test]
+async fn devices_changed_refreshes_and_seals_again() {
+    let (url, hub, alice, bob) = setup().await;
+    alice.dms().send_text("conv1", "before").await.unwrap();
+    let bob_phone = started(&url, paired(2, 4)).await;
+    let sent = alice.dms().send_text("conv1", "after").await.unwrap();
+    assert_eq!(sent.devices, 2);
+    let tries = hub
+        .posts
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|p| p["encrypted_envelope"]["message_id"] == sent.id.as_str())
+        .count();
+    assert_eq!(tries, 2);
+    assert_eq!(texts(&bob_phone).await, vec![None, Some("after".into())]);
+    assert_eq!(texts(&bob).await, s(&["before", "after"]));
+}
+
+#[tokio::test]
+async fn history_from_pairing_renders_what_was_sealed_before_the_device() {
+    let (url, _hub, alice, bob) = setup().await;
+    bob.dms().send_text("conv1", "old news").await.unwrap();
+    let phone = started(&url, paired(1, 3)).await;
+    assert_eq!(texts(&phone).await, vec![None]);
+    let history = alice.dms().export_history(None).await.unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].content, "old news");
+    assert_eq!(phone.dms().import_history(&history).unwrap(), 1);
+    assert_eq!(texts(&phone).await, s(&["old news"]));
+}
+
+#[tokio::test]
+async fn both_devices_starting_at_once_keep_reading_each_other() {
+    let (_url, _hub, alice, bob) = setup().await;
+    alice.dms().send_text("conv1", "a1").await.unwrap();
+    bob.dms().send_text("conv1", "b1").await.unwrap();
+    assert_eq!(texts(&alice).await, s(&["a1", "b1"]));
+    assert_eq!(texts(&bob).await, s(&["a1", "b1"]));
+    alice.dms().send_text("conv1", "a2").await.unwrap();
+    bob.dms().send_text("conv1", "b2").await.unwrap();
+    alice.dms().send_text("conv1", "a3").await.unwrap();
+    let all = s(&["a1", "b1", "a2", "b2", "a3"]);
+    assert_eq!(texts(&bob).await, all);
+    assert_eq!(texts(&alice).await, all);
+}
+
+#[tokio::test]
+async fn no_device_and_no_answer_both_refuse_and_post_nothing() {
+    let (url, hub) = spawn(CAPS.to_vec()).await;
+    let alice = started(&url, Identity::from_seed([1; 32])).await;
+    alice.dms().create_conversation(&pk(2)).await.unwrap();
+    let e = alice.dms().send_text("conv1", "secret").await.unwrap_err();
+    assert!(matches!(e, Error::RecipientHasNoDevices { .. }), "{e:?}");
+
+    let _bob = started(&url, Identity::from_seed([2; 32])).await;
+    hub.lists_down.store(true, Ordering::SeqCst);
+    alice.devices().invalidate(&master_of(1));
+    let e = alice.dms().send_text("conv1", "secret").await.unwrap_err();
     assert!(matches!(e, Error::Transient { .. }), "{e:?}");
-    hub.dh_down.store(false, Ordering::SeqCst);
-
-    alice.dms().send_text("conv1", "ok").await.unwrap();
-    let before = hub.posts.lock().unwrap().len();
-    let new_dh = hex::encode([9u8; 32]);
-    let key = SigningKey::from_bytes(&[2; 32]);
-    let sig = key.sign(&DhKeyRecord::signing_bytes(&pk(2), &new_dh));
-    hub.dh.lock().unwrap().insert(
-        pk(2),
-        json!({ "dh_pubkey_hex": new_dh, "signature_hex": hex::encode(sig.to_bytes()) }),
-    );
-    let dms = alice.dms();
-    assert_eq!(
-        dms.peer_key_changed(&dms.conversation("conv1").await.unwrap())
-            .await,
-        Some(pk(2))
-    );
-    // A store with no pin pins the new key afresh: no change to report.
-    let fresh = Dms::new(
-        &alice,
-        DmsOptions {
-            store: Some(Arc::new(wavvon_sdk::MemoryStore::default())),
-            ..Default::default()
-        },
-    );
-    fresh.send_text("conv1", "first").await.unwrap();
-    assert!(fresh
-        .peer_key_changed(&fresh.conversation("conv1").await.unwrap())
-        .await
-        .is_none());
-    drop(bob);
-    assert_eq!(hub.posts.lock().unwrap().len(), before + 1);
+    assert!(hub.posts.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
-async fn a_changed_pinned_key_refuses_the_send() {
-    let (url, hub) = spawn(vec![]).await;
-    let alice = peer(&url, 1).await;
-    let _bob = peer(&url, 2).await;
-    conv_of(&hub, &pk(1), &pk(2));
-    let dms = Dms::new(
-        &alice,
-        DmsOptions {
-            store: Some(Arc::new(wavvon_sdk::MemoryStore::default())),
-            ..Default::default()
-        },
-    );
-    let c = dms.conversation("conv1").await.unwrap();
-    dms.send_text("conv1", "pins the key").await.unwrap();
-    // Another conversation id under the same peer needs a new session and so a lookup.
-    let new_dh = hex::encode([9u8; 32]);
-    let key = SigningKey::from_bytes(&[2; 32]);
-    let sig = key.sign(&DhKeyRecord::signing_bytes(&pk(2), &new_dh));
-    hub.dh.lock().unwrap().insert(
-        pk(2),
-        json!({ "dh_pubkey_hex": new_dh, "signature_hex": hex::encode(sig.to_bytes()) }),
-    );
-    assert_eq!(dms.peer_key_changed(&c).await, Some(pk(2)));
-    let before = hub.posts.lock().unwrap().len();
-    // A store that pinned the old key and holds no session for the conversation.
-    let store: Arc<dyn wavvon_sdk::StateStore> = Arc::new(wavvon_sdk::MemoryStore::default());
-    store
-        .put(
-            &format!("dh-pin/{}", pk(2)),
-            hex::encode(wavvon_dh(2)).as_bytes(),
-        )
-        .unwrap();
-    let pinned = Dms::new(
-        &alice,
-        DmsOptions {
-            store: Some(store),
-            ..Default::default()
-        },
-    );
-    let e = pinned.send_text("conv1", "x").await.unwrap_err();
-    assert!(matches!(e, Error::DhKeyChanged { .. }), "{e:?}");
-    assert_eq!(hub.posts.lock().unwrap().len(), before);
-}
-
-#[tokio::test]
-async fn a_changed_key_refuses_the_send_on_a_conversation_with_a_session() {
-    let (url, hub) = spawn(vec![]).await;
-    let alice = peer(&url, 1).await;
-    let _bob = peer(&url, 2).await;
-    conv_of(&hub, &pk(1), &pk(2));
-    let dms = alice.dms();
-    dms.send_text("conv1", "starts the session").await.unwrap();
-    let before = hub.posts.lock().unwrap().len();
-    let new_dh = hex::encode([9u8; 32]);
-    let key = SigningKey::from_bytes(&[2; 32]);
-    let sig = key.sign(&DhKeyRecord::signing_bytes(&pk(2), &new_dh));
-    hub.dh.lock().unwrap().insert(
-        pk(2),
-        json!({ "dh_pubkey_hex": new_dh, "signature_hex": hex::encode(sig.to_bytes()) }),
-    );
-    let e = dms.send_text("conv1", "x").await.unwrap_err();
-    assert!(matches!(e, Error::DhKeyChanged { .. }), "{e:?}");
-    assert_eq!(hub.posts.lock().unwrap().len(), before);
-    dms.accept_dh_key(&pk(2)).await.unwrap();
-    dms.send_text("conv1", "accepted").await.unwrap();
-    assert_eq!(hub.posts.lock().unwrap().len(), before + 1);
-}
-
-#[tokio::test]
-async fn a_session_keeps_sending_when_the_peer_key_record_is_gone() {
-    let (url, hub) = spawn(vec![]).await;
-    let alice = peer(&url, 1).await;
-    let _bob = peer(&url, 2).await;
-    conv_of(&hub, &pk(1), &pk(2));
-    let dms = alice.dms();
-    dms.send_text("conv1", "starts the session").await.unwrap();
-    hub.dh.lock().unwrap().remove(&pk(2));
-    dms.send_text("conv1", "still").await.unwrap();
-}
-
-fn wavvon_dh(seed: u8) -> [u8; 32] {
-    hex::decode(Identity::from_seed([seed; 32]).dh_public_key_hex())
-        .unwrap()
-        .try_into()
-        .unwrap()
-}
-
-fn paired_device() -> (Identity, SubkeyCert) {
-    paired_device_of(7, 8)
-}
-
-fn paired_device_of(master_seed: u8, subkey_seed: u8) -> (Identity, SubkeyCert) {
-    let master = SigningKey::from_bytes(&[master_seed; 32]);
-    let subkey = SigningKey::from_bytes(&[subkey_seed; 32]);
-    let (m, s) = (
-        hex::encode(master.verifying_key().to_bytes()),
-        hex::encode(subkey.verifying_key().to_bytes()),
-    );
-    let bytes = SubkeyCert::signing_bytes(&m, &s, "", 1, None, &[]);
-    let cert = SubkeyCert {
-        master_pubkey: m,
-        subkey_pubkey: s,
-        device_label: String::new(),
-        issued_at: 1,
-        not_after: None,
-        fallback_hubs: vec![],
-        signature: hex::encode(master.sign(&bytes).to_bytes()),
+async fn a_known_device_with_another_key_is_left_out_until_accepted() {
+    let (_url, hub, alice, _bob) = setup().await;
+    let mut events = alice.devices().subscribe();
+    alice.dms().send_text("conv1", "hello").await.unwrap();
+    let bob_master = master_of(2);
+    let device_id = {
+        let mut all = hub.devices.lock().unwrap();
+        let row = &mut all.get_mut(&bob_master).unwrap()[0];
+        let r = row.record.clone();
+        row.record = wavvon_sdk::device_keys::build_device_key_record(
+            &SigningKey::from_bytes(&[2; 32]),
+            r.signer_cert.clone(),
+            &r.device_id,
+            &"11".repeat(32),
+            &r.label,
+            r.issued_at,
+        );
+        r.device_id
     };
-    (
-        Identity::device(
-            [subkey_seed; 32],
-            cert.clone(),
-            Some(sha_scalar([master_seed; 32])),
-        )
-        .unwrap(),
-        cert,
+    alice.devices().invalidate(&bob_master);
+    let e = alice.dms().send_text("conv1", "x").await.unwrap_err();
+    assert!(matches!(e, Error::RecipientHasNoDevices { .. }), "{e:?}");
+    let mut changed = false;
+    while let Ok(e) = events.try_recv() {
+        if let DeviceEvent::DeviceKeyChanged { device_id: d, .. } = e {
+            changed = d == device_id;
+        }
+    }
+    assert!(changed);
+    alice
+        .dms()
+        .accept_device_key(&bob_master, &device_id)
+        .unwrap();
+    assert_eq!(
+        alice.dms().send_text("conv1", "y").await.unwrap().devices,
+        1
+    );
+}
+
+#[tokio::test]
+async fn another_master_blocks_the_conversation_until_accepted() {
+    let (url, hub) = spawn(CAPS.to_vec()).await;
+    let store: Arc<dyn StateStore> = Arc::new(MemoryStore::default());
+    let alice = Client::connect(
+        &url,
+        Identity::from_seed([1; 32]),
+        ConnectOptions {
+            store: Some(store.clone()),
+            ..fast()
+        },
     )
-}
-
-fn sha_scalar(seed: [u8; 32]) -> [u8; 32] {
-    use sha2::{Digest, Sha512};
-    let h = Sha512::digest(seed);
-    let mut k = [0u8; 32];
-    k.copy_from_slice(&h[..32]);
-    k[0] &= 248;
-    k[31] &= 127;
-    k[31] |= 64;
-    k
-}
-
-#[tokio::test]
-async fn a_paired_device_signs_as_a_canonical_key_that_is_not_its_master() {
-    let (url, hub) = spawn(vec![]).await;
-    let canonical = pk(3);
-    let (id, cert) = paired_device();
-    assert_ne!(cert.master_pubkey, canonical);
-    hub.canonical
-        .lock()
-        .unwrap()
-        .insert(id.public_key_hex(), canonical.clone());
-    let device = Client::connect(&url, id, fast()).await.unwrap();
-    assert_eq!(
-        device.canonical_pubkey().as_deref(),
-        Some(canonical.as_str())
-    );
-    // The hub refuses a record the named key did not sign.
-    device
-        .publish_dh_key_as(&Identity::from_seed([3; 32]))
-        .await
+    .await
+    .unwrap();
+    alice.devices().start().await.unwrap();
+    let _bob = started(&url, Identity::from_seed([2; 32])).await;
+    alice.dms().create_conversation(&pk(2)).await.unwrap();
+    alice.dms().send_text("conv1", "hello").await.unwrap();
+    // Pin another master for Bob, as if his devices had changed hands.
+    store
+        .put(&format!("master/{}", pk(2)), "ff".repeat(32).as_bytes())
         .unwrap();
-    assert!(hub.dh.lock().unwrap().contains_key(&canonical));
-    let bob = peer(&url, 2).await;
-    conv_of(&hub, &canonical, &pk(2));
-
-    device
-        .dms()
-        .send_text("conv1", "from the device")
-        .await
-        .unwrap();
-    let env = hub.posts.lock().unwrap()[0]["encrypted_envelope"].clone();
-    assert_eq!(env["sender_pubkey"], json!(canonical));
-    assert_eq!(
-        env["signer_cert"]["master_pubkey"],
-        json!(cert.master_pubkey)
-    );
-    let got = bob
-        .dms()
-        .messages("conv1", &Default::default())
-        .await
-        .unwrap();
-    assert_eq!(got[0].content.as_ref().unwrap().content, "from the device");
-    assert_eq!(got[0].sender, canonical);
-
-    // The master is pinned on first contact: a later chain to another master
-    // is not that sender, even though its cert verifies.
-    let (other, _) = paired_device_of(9, 10);
-    hub.canonical
-        .lock()
-        .unwrap()
-        .insert(other.public_key_hex(), canonical.clone());
-    let impostor = Client::connect(&url, other, fast()).await.unwrap();
-    impostor
-        .publish_dh_key_as(&Identity::from_seed([3; 32]))
-        .await
-        .unwrap();
-    impostor
-        .dms()
-        .send_text("conv1", "from another master")
-        .await
-        .unwrap();
-    let got = bob
-        .dms()
-        .messages("conv1", &Default::default())
-        .await
-        .unwrap();
-    assert!(got[0].content.is_ok(), "{:?}", got[0].content);
-    assert!(matches!(
-        got[1].content,
-        Err(Error::Dm(DmError::NotSignedBySender))
-    ));
+    alice.devices().invalidate(&master_of(2));
+    let e = alice.dms().send_text("conv1", "x").await.unwrap_err();
+    assert!(matches!(e, Error::MasterChanged { .. }), "{e:?}");
+    let c = alice.dms().conversation("conv1").await.unwrap();
+    assert!(alice.dms().peer_master_changed(&c).await.is_some());
+    alice.dms().accept_master(&pk(2)).await.unwrap();
+    alice.dms().send_text("conv1", "y").await.unwrap();
+    assert_eq!(hub.rows.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]
-async fn an_envelope_the_named_sender_did_not_sign_is_that_messages_error() {
-    let (url, hub) = spawn(vec![]).await;
-    let (alice, bob) = (peer(&url, 1).await, peer(&url, 2).await);
-    conv_of(&hub, &pk(1), &pk(2));
-    alice.dms().send_text("conv1", "real").await.unwrap();
+async fn an_envelope_its_sender_did_not_sign_is_that_messages_error() {
+    let (_url, hub, alice, bob) = setup().await;
+    alice.dms().send_text("conv1", "hello").await.unwrap();
     {
         let mut rows = hub.rows.lock().unwrap();
-        let mut forged = rows[0].clone();
-        forged["id"] = json!("m9");
-        forged["encrypted_envelope"]["signature_hex"] = json!("00".repeat(64));
-        rows.push(forged);
+        let ct = rows[0]["encrypted_envelope"]["body_ct_hex"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        rows[0]["encrypted_envelope"]["body_ct_hex"] = json!(format!("00{}", &ct[2..]));
     }
-    let got = bob
+    let m = bob
         .dms()
         .messages("conv1", &Default::default())
         .await
         .unwrap();
-    assert!(got[0].content.is_ok());
     assert!(matches!(
-        got[1].content,
+        m[0].content,
         Err(Error::Dm(DmError::NotSignedBySender))
     ));
 }
 
 #[tokio::test]
-async fn a_conversation_whose_other_member_changes_is_refused() {
-    let (url, hub) = spawn(vec![]).await;
-    let alice = peer(&url, 1).await;
-    let _ = peer(&url, 2).await;
-    let _ = peer(&url, 4).await;
-    conv_of(&hub, &pk(1), &pk(2));
-    alice.dms().send_text("conv1", "a").await.unwrap();
-    conv_of(&hub, &pk(1), &pk(4));
-    let e = alice.dms().send_text("conv1", "b").await.unwrap_err();
-    assert!(matches!(e, Error::Dm(DmError::PeerChanged)), "{e:?}");
-}
-
-#[tokio::test]
-async fn plaintext_is_explicit_and_signed_over_the_right_bytes() {
-    use wavvon_identity::{
-        federated_plaintext_dm_signing_bytes, federated_plaintext_dm_v2_signing_bytes,
-    };
+async fn plaintext_is_explicit_and_signed() {
     let (url, hub) = spawn(vec!["dms.plaintext.v2"]).await;
-    let alice = peer(&url, 1).await;
-    conv_of(&hub, &pk(1), &pk(2));
+    let alice = Client::connect(&url, Identity::from_seed([1; 32]), fast())
+        .await
+        .unwrap();
+    alice.dms().create_conversation(&pk(2)).await.unwrap();
     alice.dms().send_plaintext("conv1", "hi").await.unwrap();
     let body = hub.posts.lock().unwrap()[0].clone();
-    let want = federated_plaintext_dm_v2_signing_bytes(
+    let want = wavvon_identity::federated_plaintext_dm_v2_signing_bytes(
         "conv1",
         "dm",
         "hi",
@@ -492,250 +667,109 @@ async fn plaintext_is_explicit_and_signed_over_the_right_bytes() {
     );
     let sig = hex::decode(body["plaintext_signature"].as_str().unwrap()).unwrap();
     wavvon_identity::verify_signature(&pk(1), &want, &sig).unwrap();
-
-    let (url, hub) = spawn(vec![]).await;
-    let alice = peer(&url, 1).await;
-    conv_of(&hub, &pk(1), &pk(2));
-    alice.dms().send_plaintext("conv1", "hi").await.unwrap();
-    let body = hub.posts.lock().unwrap()[0].clone();
-    assert!(body.get("message_id").is_none());
-    let sig = hex::decode(body["plaintext_signature"].as_str().unwrap()).unwrap();
-    let want = federated_plaintext_dm_signing_bytes("conv1", "dm", "hi");
-    wavvon_identity::verify_signature(&pk(1), &want, &sig).unwrap();
 }
 
 #[tokio::test]
-async fn a_device_sends_its_cert_for_plaintext_only_where_the_hub_takes_it() {
-    for (caps, signed) in [(vec!["dms.plaintext.signercert"], true), (vec![], false)] {
-        let (url, hub) = spawn(caps).await;
-        let (id, _) = paired_device();
-        hub.canonical
-            .lock()
+async fn publishes_with_the_default_idle_setting_and_changes_it() {
+    let (_url, hub, alice, _bob) = setup().await;
+    let devices = alice.devices();
+    let own = devices.own_key().unwrap();
+    let row = |h: &Hub| {
+        h.devices.lock().unwrap()[&master_of(1)]
+            .iter()
+            .find(|r| r.record.device_id == own.device_id)
+            .cloned()
             .unwrap()
-            .insert(id.public_key_hex(), pk(3));
-        let device = Client::connect(&url, id, fast()).await.unwrap();
-        conv_of(&hub, &pk(3), &pk(2));
-        device.dms().send_plaintext("conv1", "hi").await.unwrap();
-        let body = hub.posts.lock().unwrap()[0].clone();
-        assert_eq!(body.get("plaintext_signature").is_some(), signed);
-        assert_eq!(body.get("plaintext_signer_cert").is_some(), signed);
-    }
-}
-
-#[tokio::test]
-async fn a_conversation_with_a_person_on_another_hub_names_where() {
-    let (url, _hub) = spawn(vec![]).await;
-    let alice = peer(&url, 1).await;
-    let via = Via {
-        hub_url: "https://other".into(),
-        master_pubkey: Some("mm".into()),
     };
-    // The fake hub has no POST /conversations: the request failing is enough to
-    // show it was made; the body shape is covered by the OpenAPI contract.
-    assert!(alice
-        .dms()
-        .create_conversation_via("x", &via)
-        .await
-        .is_err());
-    let _ = DmPlaintext::text("");
+    assert_eq!(row(&hub).idle_policy.unwrap().max_idle_days, 90);
+    assert_eq!(row(&hub).last_seen_at, 2);
+    assert_eq!(devices.idle_days(None).await.unwrap(), 90);
+    devices.set_idle_days(30, None).await.unwrap();
+    let p = row(&hub).idle_policy.unwrap();
+    assert_eq!((p.max_idle_days, p.sequence), (30, 2));
+    assert_eq!(devices.idle_days(None).await.unwrap(), 30);
 }
 
-#[test]
-fn a_dh_signer_crosses_threads_and_awaits() {
-    fn send_sync<T: Send + Sync + ?Sized>() {}
-    send_sync::<dyn wavvon_sdk::DhSigner>();
-    fn spawnable<F: std::future::Future + Send>(_: F) {}
-    fn publish_on_any_thread(client: Client, signer: Box<dyn wavvon_sdk::DhSigner>) {
-        spawnable(async move { client.publish_dh_key_as(signer.as_ref()).await });
-    }
-    let _ = publish_on_any_thread;
-}
-
-// A person's laptop (canonical key pk(3)) and bob talk; then a phone is linked:
-// its own store, the laptop's static DH key, seated as pk(3).
-async fn linked_after_start(bob_starts: bool) -> (S, Client, Client, Client) {
-    let (url, hub) = spawn(vec![]).await;
-    let laptop = peer(&url, 3).await;
-    let bob = peer(&url, 2).await;
-    conv_of(&hub, &pk(3), &pk(2));
-    let (first, second) = if bob_starts {
-        (&bob, &laptop)
-    } else {
-        (&laptop, &bob)
+#[tokio::test]
+async fn a_detached_device_gives_itself_up_and_a_paired_one_must_relink() {
+    let (url, hub, alice, _bob) = setup().await;
+    let before = alice.devices().own_key().unwrap();
+    let detach = |id: &str| {
+        for r in hub.devices.lock().unwrap().get_mut(&master_of(1)).unwrap() {
+            if r.record.device_id == id {
+                r.detached_at = Some(5);
+            }
+        }
     };
-    first.dms().send_text("conv1", "hello").await.unwrap();
-    second
-        .dms()
-        .messages("conv1", &Default::default())
-        .await
-        .unwrap();
-    second.dms().send_text("conv1", "hi back").await.unwrap();
-    first
-        .dms()
-        .messages("conv1", &Default::default())
-        .await
-        .unwrap();
-    first.dms().send_text("conv1", "how are you").await.unwrap();
-    second
-        .dms()
-        .messages("conv1", &Default::default())
-        .await
-        .unwrap();
-
-    let (_, cert) = paired_device_of(7, 8);
-    let id = Identity::device([8; 32], cert, Some(sha_scalar([3; 32]))).unwrap();
-    hub.canonical
-        .lock()
-        .unwrap()
-        .insert(id.public_key_hex(), pk(3));
-    let phone = Client::connect(&url, id, fast()).await.unwrap();
-    (hub, laptop, bob, phone)
-}
-
-async fn text_of(dms: &Dms, id: &str) -> Option<String> {
-    dms.messages("conv1", &Default::default())
-        .await
-        .unwrap()
-        .into_iter()
-        .find(|m| m.id == id)
-        .and_then(|m| m.content.ok())
-        .map(|p| p.content)
-}
-
-fn last_id(hub: &Hub) -> String {
-    format!("m{}", hub.rows.lock().unwrap().len())
-}
-
-async fn both_ways_from_a_linked_device(bob_starts: bool) {
-    let (hub, laptop, bob, phone) = linked_after_start(bob_starts).await;
-    phone
-        .dms()
-        .messages("conv1", &Default::default())
-        .await
-        .unwrap();
-    phone
-        .dms()
-        .send_text("conv1", "from the phone")
-        .await
-        .unwrap();
-    assert_eq!(
-        text_of(&bob.dms(), &last_id(&hub)).await.as_deref(),
-        Some("from the phone")
+    detach(&before.device_id);
+    let e = alice.devices().seen().await.unwrap_err();
+    assert!(
+        matches!(
+            e,
+            Error::DeviceDetached {
+                must_relink: false,
+                ..
+            }
+        ),
+        "{e:?}"
     );
-    bob.dms().send_text("conv1", "to the phone").await.unwrap();
-    assert_eq!(
-        text_of(&phone.dms(), &last_id(&hub)).await.as_deref(),
-        Some("to the phone")
-    );
-    phone.dms().send_text("conv1", "phone again").await.unwrap();
-    assert_eq!(
-        text_of(&bob.dms(), &last_id(&hub)).await.as_deref(),
-        Some("phone again")
+    alice.devices().ensure_published().await.unwrap();
+    assert_ne!(
+        alice.devices().own_key().unwrap().device_id,
+        before.device_id
     );
 
-    laptop
-        .dms()
-        .messages("conv1", &Default::default())
-        .await
-        .unwrap();
-    laptop
-        .dms()
-        .send_text("conv1", "from the laptop")
-        .await
-        .unwrap();
-    assert_eq!(
-        text_of(&bob.dms(), &last_id(&hub)).await.as_deref(),
-        Some("from the laptop")
-    );
-    bob.dms().send_text("conv1", "to the laptop").await.unwrap();
-    assert_eq!(
-        text_of(&laptop.dms(), &last_id(&hub)).await.as_deref(),
-        Some("to the laptop")
+    let phone = started(&url, paired(1, 3)).await;
+    detach(&phone.devices().own_key().unwrap().device_id);
+    let e = phone.devices().seen().await.unwrap_err();
+    assert!(
+        matches!(
+            e,
+            Error::DeviceDetached {
+                must_relink: true,
+                ..
+            }
+        ),
+        "{e:?}"
     );
 }
 
 #[tokio::test]
-async fn a_device_linked_after_we_started_reads_and_is_read() {
-    both_ways_from_a_linked_device(false).await;
+async fn the_phrase_retires_another_device_and_a_paired_device_cannot() {
+    let (url, _hub, alice, _bob) = setup().await;
+    let phone = started(&url, paired(1, 3)).await;
+    let phone_id = phone.devices().own_key().unwrap().device_id;
+    alice.devices().retire(Some(&phone_id)).await.unwrap();
+    let list = alice
+        .devices()
+        .list(&master_of(1), &ListOptions::fresh())
+        .await
+        .unwrap();
+    assert!(!list.devices.iter().any(|d| d.record.device_id == phone_id));
+    assert!(list.retired.contains(&phone_id));
+    let laptop = alice.devices().own_key().unwrap().device_id;
+    assert!(phone.devices().retire(Some(&laptop)).await.is_err());
 }
 
 #[tokio::test]
-async fn a_device_linked_after_the_peer_started_reads_and_is_read() {
-    both_ways_from_a_linked_device(true).await;
-}
-
-fn copy_of(store: &dyn wavvon_sdk::StateStore, keys: &[String]) -> Arc<dyn wavvon_sdk::StateStore> {
-    let out: Arc<dyn wavvon_sdk::StateStore> = Arc::new(wavvon_sdk::MemoryStore::default());
-    for k in keys {
-        if let Some(v) = store.get(k).unwrap() {
-            out.put(k, &v).unwrap();
+async fn dm_devices_changed_reads_the_list_again() {
+    let (url, _hub, alice, _bob) = setup().await;
+    alice.dms().send_text("conv1", "hi").await.unwrap();
+    let mut events = alice.devices().subscribe();
+    let _bob_phone = started(&url, paired(2, 4)).await;
+    alice
+        .devices()
+        .handle_event(&wavvon_sdk::Event::DmDevicesChanged {
+            master: master_of(2),
+        })
+        .await;
+    let mut seen = (false, false);
+    while let Ok(e) = events.try_recv() {
+        match e {
+            DeviceEvent::DevicesChanged { .. } => seen.0 = true,
+            DeviceEvent::DeviceAdded { own: false, .. } => seen.1 = true,
+            _ => {}
         }
     }
-    out
-}
-
-#[tokio::test]
-async fn a_peer_reading_all_history_again_keeps_working() {
-    let (url, hub) = spawn(vec![]).await;
-    let laptop = peer(&url, 3).await;
-    let bob = peer(&url, 2).await;
-    conv_of(&hub, &pk(3), &pk(2));
-    let store: Arc<dyn wavvon_sdk::StateStore> = Arc::new(wavvon_sdk::MemoryStore::default());
-    let bob_dms = Dms::new(
-        &bob,
-        DmsOptions {
-            store: Some(store.clone()),
-            ..Default::default()
-        },
-    );
-    laptop.dms().send_text("conv1", "hello").await.unwrap();
-    bob_dms
-        .messages("conv1", &Default::default())
-        .await
-        .unwrap();
-    bob_dms.send_text("conv1", "hi back").await.unwrap();
-    laptop
-        .dms()
-        .messages("conv1", &Default::default())
-        .await
-        .unwrap();
-
-    let (_, cert) = paired_device_of(7, 8);
-    let id = Identity::device([8; 32], cert, Some(sha_scalar([3; 32]))).unwrap();
-    hub.canonical
-        .lock()
-        .unwrap()
-        .insert(id.public_key_hex(), pk(3));
-    let phone = Client::connect(&url, id, fast()).await.unwrap();
-    phone
-        .dms()
-        .send_text("conv1", "from the phone")
-        .await
-        .unwrap();
-    bob_dms
-        .messages("conv1", &Default::default())
-        .await
-        .unwrap();
-
-    // A restart: the in-memory plaintext cache is gone, the store is not.
-    let mut keys = vec![
-        "dr/conv1".to_string(),
-        "dr-alt/conv1".to_string(),
-        "peer/conv1".to_string(),
-        format!("dh-pin/{}", pk(3)),
-    ];
-    keys.extend((1..=10).map(|n| format!("own/m{n}")));
-    let again = Dms::new(
-        &bob,
-        DmsOptions {
-            store: Some(copy_of(store.as_ref(), &keys)),
-            ..Default::default()
-        },
-    );
-    again.messages("conv1", &Default::default()).await.unwrap();
-    again.send_text("conv1", "to the phone").await.unwrap();
-    assert_eq!(
-        text_of(&phone.dms(), &last_id(&hub)).await.as_deref(),
-        Some("to the phone")
-    );
+    assert_eq!(seen, (true, true));
 }

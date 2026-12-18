@@ -170,7 +170,7 @@ fn device(hub: &str) -> (Identity, SubkeyCert) {
         fallback_hubs,
         signature: hex::encode(master.sign(&bytes).to_bytes()),
     };
-    (Identity::device([2; 32], cert.clone(), None).unwrap(), cert)
+    (Identity::device([2; 32], cert.clone()).unwrap(), cert)
 }
 
 #[tokio::test]

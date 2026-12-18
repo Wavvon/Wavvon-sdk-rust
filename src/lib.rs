@@ -12,11 +12,10 @@ pub mod backup;
 pub mod caps;
 mod client;
 pub mod connection_stats;
+pub mod device_keys;
 pub mod devices;
-mod dh;
 pub mod directory;
 pub mod dm;
-mod dm_import;
 pub mod double_option;
 pub mod ecies;
 pub mod error;
@@ -25,6 +24,7 @@ pub mod farm;
 #[rustfmt::skip]
 #[allow(unused_variables, rustdoc::invalid_html_tags, clippy::all)]
 pub mod generated;
+pub mod history;
 pub mod home_hub;
 pub mod hub_http;
 pub mod identity_wire;
@@ -53,12 +53,12 @@ pub use client::{
     EventSender, EventStream, EventsOptions, HubResponse, RotationHook, SessionHook, SocketState,
 };
 pub use connection_stats::RttStats;
-pub use dh::DhSigner;
+pub use device_keys::{DeviceEvent, DeviceList, DeviceOptions, Devices, ListOptions};
 pub use directory::{publish_listing, unpublish_listing, Contact, Listing};
-pub use dm::{DmMessage, DmPlaintext, Dms, DmsOptions, Via};
-pub use dm_import::{import_desktop_state, DesktopDmState, ImportReport};
+pub use dm::{DmMessage, DmPlaintext, Dms, DmsOptions, Sent, Via};
 pub use error::{BackupError, DmError, Error, PairingError, Result};
 pub use events::{ClientMessage, Event, HubEvent};
+pub use history::HistoryMessage;
 pub use hub_http::{hub_info, HubCallOptions, PublicClient};
 pub use pow::SecurityProof;
 pub use rotation::HubKeyRotation;

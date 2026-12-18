@@ -1,11 +1,11 @@
 //! A program in a voice channel (sdk-voice.md). It does exactly what the
 //! desktop and web clients do: voice signalling rides one chat WebSocket, the
 //! audio rides a WebRTC data channel, and every packet is sealed with a
-//! per-sender key wrapped to each listener's DH key.
+//! per-sender key wrapped to the device key each listener joined with.
 //!
 //! The SDK owns the mechanisms (key distribution and rotation, 20 ms pacing,
 //! the replay watermark, the proximity rate limit). It decides nothing for the
-//! program: mute, deafen, AFK moves and what to do with a changed DH key are
+//! program: mute, deafen, AFK moves and what to do with a changed device key are
 //! events and calls.
 
 mod opus;
@@ -24,12 +24,11 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 use wavvon_identity::{
-    voice_key_unwrap_with_scalar, voice_key_wrap_with_scalar, voice_packet_open, voice_packet_seal,
+    voice_key_unwrap, voice_key_wrap, voice_packet_open, voice_packet_seal, DeviceKeyRecord,
 };
 
 use crate::client::{Client, EventSender, EventStream, EventsOptions, SocketState};
-use crate::dh::DhSigner;
-use crate::dm::per_message;
+use crate::device_keys::Devices;
 use crate::error::{Error, Result, VoiceError};
 use crate::events::{
     ClientMessage, Event, VoiceKeyBundle, VoiceParticipantInfo, VoiceZoneSnapshot,
@@ -59,6 +58,9 @@ pub struct Participant {
     pub public_key: String,
     pub sender_id: u16,
     pub display_name: Option<String>,
+    /// The device this participant joined with; `None` for a keyless join
+    /// (nothing is wrapped to it).
+    pub device_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -131,8 +133,8 @@ pub enum VoiceEvent {
     /// camera, the mute and deafen state. Comes ahead of what the hub sends
     /// right after the join.
     Rejoined,
-    /// A participant could not be given this program's key (no DH key
-    /// published, or a changed one), so it cannot hear the program.
+    /// A participant could not be given this program's key (its device key
+    /// changed, or its master did), so it cannot hear the program.
     KeySkipped {
         public_key: String,
         reason: String,
@@ -215,7 +217,16 @@ struct Core {
     state: Mutex<State>,
     out: mpsc::UnboundedSender<Result<VoiceEvent>>,
     cmd: mpsc::UnboundedSender<Cmd>,
-    dh: Mutex<HashMap<String, [u8; 32]>>,
+    devices: Devices,
+    /// This device's record, sent with every join.
+    record: DeviceKeyRecord,
+    secret: [u8; 32],
+    /// The record each participant joined with, by pubkey.
+    records: Mutex<HashMap<String, DeviceKeyRecord>>,
+    /// Checked records, by `pubkey/device_id`: the peer's device DM key, or why it is skipped.
+    checked: Mutex<HashMap<String, std::result::Result<[u8; 32], String>>>,
+    /// Bundles and key requests that came before the record they need.
+    waiting: Mutex<HashMap<String, Vec<Pending>>>,
     #[cfg(feature = "voice-pcm")]
     encoder: Mutex<audiopus::coder::Encoder>,
 }
@@ -230,7 +241,7 @@ pub struct Voice {
 }
 
 impl Client {
-    /// Publishes the DH key, joins the channel's voice room and opens the
+    /// Publishes the device key, joins the channel's voice room with its record and opens the
     /// audio session. One room per client: the hub allows one per identity.
     pub async fn join_voice(&self, channel_id: &str) -> Result<Voice> {
         self.join_voice_with(channel_id, VoiceOptions::default())
@@ -238,27 +249,7 @@ impl Client {
     }
 
     pub async fn join_voice_with(&self, channel_id: &str, opts: VoiceOptions) -> Result<Voice> {
-        self.join_voice_inner(channel_id, opts, None, None).await
-    }
-
-    /// [`Client::join_voice_with`] for an identity the hub seats under another
-    /// key than the one the client signs with: a program that signs in with a
-    /// self-signed device cert is seated as its master, and the hub accepts a
-    /// DH record only for the seated key. The DH key is published under
-    /// `signer`'s name, signed by it ([`Client::publish_dh_key_as`]); voice
-    /// keys are wrapped and unwrapped with the client identity's own DH key, so
-    /// that is the key peers find under `signer`. A paired device
-    /// ([`Identity::device`](crate::Identity::device)) holds the master's DH
-    /// scalar and wraps and unwraps with it; the client's identity is the
-    /// override.
-    pub async fn join_voice_as(
-        &self,
-        channel_id: &str,
-        signer: &dyn DhSigner,
-        opts: VoiceOptions,
-    ) -> Result<Voice> {
-        self.join_voice_inner(channel_id, opts, None, Some(signer))
-            .await
+        self.join_voice_inner(channel_id, opts, None).await
     }
 
     /// [`Client::join_voice_with`] riding `events`, the program's main
@@ -276,21 +267,7 @@ impl Client {
         events: EventStream,
         opts: VoiceOptions,
     ) -> Result<Voice> {
-        self.join_voice_inner(channel_id, opts, Some(events), None)
-            .await
-    }
-
-    /// [`Client::join_voice_on`] with the DH key published as `signer`; see
-    /// [`Client::join_voice_as`].
-    pub async fn join_voice_on_as(
-        &self,
-        channel_id: &str,
-        events: EventStream,
-        signer: &dyn DhSigner,
-        opts: VoiceOptions,
-    ) -> Result<Voice> {
-        self.join_voice_inner(channel_id, opts, Some(events), Some(signer))
-            .await
+        self.join_voice_inner(channel_id, opts, Some(events)).await
     }
 
     async fn join_voice_inner(
@@ -298,18 +275,18 @@ impl Client {
         channel_id: &str,
         opts: VoiceOptions,
         lent: Option<EventStream>,
-        signer: Option<&dyn DhSigner>,
     ) -> Result<Voice> {
         self.require("channels.voice")?;
         // Voice transport v3: a hub without it speaks only WebTransport, which
         // this SDK no longer carries.
         self.require("voice.webrtc")?;
-        // Without a published key nobody wraps a voice key to this program and
-        // it cannot unwrap theirs: it would be deaf and mute.
-        match signer {
-            Some(signer) => self.publish_dh_key_as(signer).await?,
-            None => self.publish_dh_key().await?,
-        };
+        // Keys are wrapped to the device that joined.
+        self.require("voice.devicekeys")?;
+        // Without a record nobody wraps a voice key to this program and it
+        // cannot unwrap theirs: it would be deaf and mute.
+        let devices = self.devices();
+        let record = devices.ensure_published().await?;
+        let secret = devices.own_secret()?;
         // A socket of its own: the hub ties the room to the connection, so
         // this one carries voice and nothing else the program reads.
         let was_lent = lent.is_some();
@@ -329,7 +306,12 @@ impl Client {
             state: Mutex::new(State::new(channel_id)),
             out,
             cmd,
-            dh: Mutex::new(HashMap::new()),
+            devices,
+            record,
+            secret,
+            records: Mutex::new(HashMap::new()),
+            checked: Mutex::new(HashMap::new()),
+            waiting: Mutex::new(HashMap::new()),
             #[cfg(feature = "voice-pcm")]
             encoder: Mutex::new(new_encoder(&opts)?),
         });
@@ -396,7 +378,18 @@ fn participant(p: &VoiceParticipantInfo) -> Option<Participant> {
         public_key: p.public_key.clone(),
         sender_id: p.sender_id?,
         display_name: p.display_name.clone(),
+        device_id: p.device_record.as_ref().map(|r| r.device_id.clone()),
     })
+}
+
+/// A key bundle or request that came before the record it needs.
+enum Pending {
+    Request,
+    Bundle {
+        sender_device_id: String,
+        ciphertext_hex: String,
+        nonce_hex: String,
+    },
 }
 
 fn zone(
@@ -447,6 +440,7 @@ async fn establish(
     core.sender
         .send(ClientMessage::VoiceJoin {
             channel_id: channel_id.to_string(),
+            device_record: Some(core.record.clone()),
         })
         .await?;
     let joined = step(async {
@@ -490,6 +484,17 @@ async fn establish(
 
     let participants: Vec<Participant> =
         joined.participants.iter().filter_map(participant).collect();
+    {
+        let mut records = lock(&core.records);
+        records.clear();
+        for p in &joined.participants {
+            if let Some(r) = &p.device_record {
+                records.insert(p.public_key.clone(), r.clone());
+            }
+        }
+        lock(&core.checked).clear();
+        lock(&core.waiting).clear();
+    }
     let me = core.me();
     let mut key = [0u8; 32];
     let mut salt = [0u8; 4];
@@ -598,20 +603,44 @@ impl Core {
         let _ = self.out.send(Err(e));
     }
 
-    /// A peer's DH key, looked up once per session: it is pinned, so a second
-    /// answer would be the same or a refusal.
-    async fn dh_for(&self, pubkey: &str) -> Result<[u8; 32]> {
-        if let Some(k) = lock(&self.dh).get(pubkey) {
-            return Ok(*k);
+    /// The DM key of the device `pubkey` joined with, after its record is
+    /// verified against the master pinned for `pubkey` and the key pinned for
+    /// that device. `None` when it joined without one (or its join is not
+    /// seen yet); `Err` says why the peer is skipped.
+    fn device_key(
+        &self,
+        pubkey: &str,
+        device_id: Option<&str>,
+    ) -> Result<Option<std::result::Result<[u8; 32], String>>> {
+        let Some(rec) = lock(&self.records).get(pubkey).cloned() else {
+            return Ok(None);
+        };
+        if device_id.is_some_and(|d| d != rec.device_id) {
+            return Ok(Some(Err(
+                "the bundle names another device than the one that joined".into(),
+            )));
         }
-        let k = self.client.peer_dh_key(pubkey).await?;
-        lock(&self.dh).insert(pubkey.to_string(), k);
-        Ok(k)
+        let tag = format!("{pubkey}/{}", rec.device_id);
+        if let Some(hit) = lock(&self.checked).get(&tag) {
+            return Ok(Some(hit.clone()));
+        }
+        let out = match self.devices.check_presented(pubkey, &rec) {
+            Ok(true) => hex::decode(&rec.dh_pubkey_hex)
+                .ok()
+                .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                .ok_or_else(|| "the device key is not 32 bytes".to_string()),
+            Ok(false) => Err("the device's key changed since it was pinned".to_string()),
+            Err(e @ (Error::MasterChanged { .. } | Error::Crypto(_))) => Err(e.to_string()),
+            Err(e) => return Err(e),
+        };
+        lock(&self.checked).insert(tag, out.clone());
+        Ok(Some(out))
     }
 }
 
-/// Wraps the current sender key to each of `to` and sends one offer. A peer
-/// without a usable DH key is skipped and reported, as every client does.
+/// Wraps the current sender key to the device each of `to` joined with and
+/// sends one offer. A peer whose device key changed is skipped and reported,
+/// as every client does; a keyless one gets nothing.
 fn spawn_offer(core: &Arc<Core>, to: Vec<String>) {
     if to.is_empty() {
         return;
@@ -627,15 +656,15 @@ fn spawn_offer(core: &Arc<Core>, to: Vec<String>) {
                 st.own.key_id,
             )
         };
-        let dh_secret = core.client.identity().dh_secret();
         let mut bundles = Vec::new();
         for pubkey in to {
-            let dh = match core.dh_for(&pubkey).await {
-                Ok(k) => k,
-                Err(e) if per_message(&e) => {
+            let dh = match core.device_key(&pubkey, None) {
+                Ok(None) => continue,
+                Ok(Some(Ok(k))) => k,
+                Ok(Some(Err(reason))) => {
                     core.emit(VoiceEvent::KeySkipped {
                         public_key: pubkey,
-                        reason: e.to_string(),
+                        reason,
                     });
                     continue;
                 }
@@ -644,9 +673,16 @@ fn spawn_offer(core: &Arc<Core>, to: Vec<String>) {
                     return;
                 }
             };
-            match voice_key_wrap_with_scalar(&dh_secret, &dh, &channel, &key, &salt, key_id) {
+            let Some(device_id) = lock(&core.records)
+                .get(&pubkey)
+                .map(|r| r.device_id.clone())
+            else {
+                continue;
+            };
+            match voice_key_wrap(&core.secret, &dh, &channel, &key, &salt, key_id) {
                 Ok((ct, nonce)) => bundles.push(VoiceKeyBundle {
                     recipient_pubkey: pubkey,
+                    recipient_device_id: device_id,
                     ciphertext_hex: hex::encode(ct),
                     nonce_hex: hex::encode(nonce),
                 }),
@@ -666,9 +702,14 @@ fn spawn_offer(core: &Arc<Core>, to: Vec<String>) {
     });
 }
 
-fn spawn_unwrap(core: &Arc<Core>, from: String, ciphertext_hex: String, nonce_hex: String) {
-    let core = core.clone();
-    tokio::spawn(async move {
+fn unwrap_bundle(
+    core: &Arc<Core>,
+    from: String,
+    sender_device_id: String,
+    ciphertext_hex: String,
+    nonce_hex: String,
+) {
+    {
         let channel = lock(&core.state).channel_id.clone();
         let (Ok(ct), Ok(nonce)) = (hex::decode(&ciphertext_hex), hex::decode(&nonce_hex)) else {
             return;
@@ -676,12 +717,24 @@ fn spawn_unwrap(core: &Arc<Core>, from: String, ciphertext_hex: String, nonce_he
         let Ok(nonce) = <[u8; 12]>::try_from(nonce) else {
             return;
         };
-        let dh = match core.dh_for(&from).await {
-            Ok(k) => k,
-            Err(e) if per_message(&e) => {
+        let dh = match core.device_key(&from, Some(&sender_device_id)) {
+            Ok(Some(Ok(k))) => k,
+            Ok(None) => {
+                let mut waiting = lock(&core.waiting);
+                let list = waiting.entry(from).or_default();
+                list.push(Pending::Bundle {
+                    sender_device_id,
+                    ciphertext_hex,
+                    nonce_hex,
+                });
+                let excess = list.len().saturating_sub(8);
+                list.drain(..excess);
+                return;
+            }
+            Ok(Some(Err(reason))) => {
                 core.emit(VoiceEvent::KeySkipped {
                     public_key: from,
-                    reason: e.to_string(),
+                    reason,
                 });
                 return;
             }
@@ -691,13 +744,8 @@ fn spawn_unwrap(core: &Arc<Core>, from: String, ciphertext_hex: String, nonce_he
             }
         };
         // A bundle that does not open is dropped: there is no key to use.
-        let Ok((key, salt, key_id)) = voice_key_unwrap_with_scalar(
-            &core.client.identity().dh_secret(),
-            &dh,
-            &channel,
-            &ct,
-            &nonce,
-        ) else {
+        let Ok((key, salt, key_id)) = voice_key_unwrap(&core.secret, &dh, &channel, &ct, &nonce)
+        else {
             return;
         };
         let mut st = lock(&core.state);
@@ -712,7 +760,7 @@ fn spawn_unwrap(core: &Arc<Core>, from: String, ciphertext_hex: String, nonce_he
             st.marks.remove(&(id, key_id));
         }
         st.remote.insert((from, key_id), (key, salt));
-    });
+    }
 }
 
 async fn run(
@@ -807,6 +855,28 @@ fn handle_event(core: &Arc<Core>, ev: Event) {
             channel_id,
             participant: info,
         } if ours(&channel_id) => {
+            if let Some(rec) = &info.device_record {
+                lock(&core.records).insert(info.public_key.clone(), rec.clone());
+                let pending = lock(&core.waiting)
+                    .remove(&info.public_key)
+                    .unwrap_or_default();
+                for p in pending {
+                    match p {
+                        Pending::Request => spawn_offer(core, vec![info.public_key.clone()]),
+                        Pending::Bundle {
+                            sender_device_id,
+                            ciphertext_hex,
+                            nonce_hex,
+                        } => unwrap_bundle(
+                            core,
+                            info.public_key.clone(),
+                            sender_device_id,
+                            ciphertext_hex,
+                            nonce_hex,
+                        ),
+                    }
+                }
+            }
             if let Some(p) = participant(&info) {
                 let mut st = lock(&core.state);
                 st.roster.insert(p.sender_id, p);
@@ -832,6 +902,8 @@ fn handle_event(core: &Arc<Core>, ev: Event) {
                     st.marks.retain(|(s, _), _| *s != id);
                 }
                 st.remote.retain(|(pk, _), _| *pk != left);
+                lock(&core.records).remove(&left);
+                lock(&core.waiting).remove(&left);
                 // Whoever left kept the key: a new one for the rest.
                 let mut key = [0u8; 32];
                 let mut salt = [0u8; 4];
@@ -865,6 +937,10 @@ fn handle_event(core: &Arc<Core>, ev: Event) {
                     (
                         e.sender_id,
                         Participant {
+                            device_id: st
+                                .roster
+                                .get(&e.sender_id)
+                                .and_then(|p| p.device_id.clone()),
                             public_key: e.public_key,
                             sender_id: e.sender_id,
                             display_name: e.display_name,
@@ -888,6 +964,7 @@ fn handle_event(core: &Arc<Core>, ev: Event) {
             channel_id,
             new_sender_id,
             new_pubkey: newcomer,
+            new_device_id,
         } if ours(&channel_id) => {
             lock(&core.state)
                 .roster
@@ -896,15 +973,30 @@ fn handle_event(core: &Arc<Core>, ev: Event) {
                     public_key: newcomer.clone(),
                     sender_id: new_sender_id,
                     display_name: None,
+                    device_id: new_device_id.clone(),
                 });
             if newcomer != me {
-                spawn_offer(core, vec![newcomer]);
+                if let Some(id) = new_device_id {
+                    let joined_with = lock(&core.records)
+                        .get(&newcomer)
+                        .map(|r| r.device_id.clone());
+                    if joined_with.as_deref() == Some(id.as_str()) {
+                        spawn_offer(core, vec![newcomer]);
+                    } else {
+                        lock(&core.waiting)
+                            .entry(newcomer)
+                            .or_default()
+                            .push(Pending::Request);
+                    }
+                }
             }
         }
         Event::VoiceKeyReceived {
             channel_id,
             from_sender_id,
             from_pubkey,
+            sender_device_id,
+            recipient_device_id,
             ciphertext_hex,
             nonce_hex,
         } if ours(&channel_id) => {
@@ -915,8 +1007,18 @@ fn handle_event(core: &Arc<Core>, ev: Event) {
                     public_key: from_pubkey.clone(),
                     sender_id: from_sender_id,
                     display_name: None,
+                    device_id: Some(sender_device_id.clone()),
                 });
-            spawn_unwrap(core, from_pubkey, ciphertext_hex, nonce_hex);
+            // A bundle wrapped to another of this user's devices is not ours.
+            if recipient_device_id == core.record.device_id {
+                unwrap_bundle(
+                    core,
+                    from_pubkey,
+                    sender_device_id,
+                    ciphertext_hex,
+                    nonce_hex,
+                );
+            }
         }
         Event::VoiceTalkGranted {
             channel_id,
