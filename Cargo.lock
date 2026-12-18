@@ -2922,8 +2922,8 @@ dependencies = [
 
 [[package]]
 name = "wavvon-identity"
-version = "0.8.0"
-source = "git+https://github.com/Wavvon/Wavvon-server?rev=2744cf455a219e4f3bb2cbe0ac245cf9795beb06#2744cf455a219e4f3bb2cbe0ac245cf9795beb06"
+version = "0.9.0"
+source = "git+https://github.com/Wavvon/Wavvon-server?rev=2580feae4e94b2dfaef2323ca60f757a930dbc50#2580feae4e94b2dfaef2323ca60f757a930dbc50"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -2943,7 +2943,7 @@ dependencies = [
 
 [[package]]
 name = "wavvon-sdk"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aes-gcm",
  "argon2",
