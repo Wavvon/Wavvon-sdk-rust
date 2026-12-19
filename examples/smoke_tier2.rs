@@ -15,26 +15,30 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rand::RngExt;
-use wavvon_sdk::auth::SubkeyCert;
+use wavvon_sdk::control::get_control_chain;
 use wavvon_sdk::devices::{
-    ensure_self_device_cert, list_device_certs, list_device_revocations, post_device_revocation,
-    EnsureSelfDeviceCert,
+    list_device_certs, list_device_revocations, register_device_cert, revoke_device,
 };
 use wavvon_sdk::dm::MessagesPage;
 use wavvon_sdk::history::HistoryMessage;
-use wavvon_sdk::home_hub::{ensure_home_hub_designation, get_home_hub_designation};
-use wavvon_sdk::identity_wire::build_revocation;
-use wavvon_sdk::master::{master_public_key, master_seed_from_entropy, public_key_of};
+use wavvon_sdk::home_hub::{get_home_hub_designation, publish_home_hubs};
+use wavvon_sdk::identity_control::{
+    controller_candidates, offer_to_become_master, refresh_control, transfer_control,
+};
 use wavvon_sdk::pairing::{
     approve_pairing, await_pairing_claim, await_pairing_complete, claim_pairing,
     create_pairing_offer, parse_pairing_code, ApprovePairing, CreatePairingOffer, PairedDevice,
     PairingPollOptions,
 };
 use wavvon_sdk::pow::{solve_security_level, verify_security_level};
-use wavvon_sdk::prefs_blob::{resolve_prefs_targets, PrefsBlobSync, PrefsTargets};
+use wavvon_sdk::prefs_blob::PrefsBlobSync;
+use wavvon_sdk::recovery::{
+    cancel_recovery, phrase_factor, policy_hubs, publish_recovery_policy, start_recovery,
+    PolicyDraft, RecoveryPhrase, RequestState, StartRecovery,
+};
 use wavvon_sdk::{
-    AuthSession, Client, ClientMessage, ConnectOptions, DmMessage, Event, EventsOptions,
-    HubCallOptions, Identity, SessionHook,
+    AuthSession, Client, ClientMessage, ConnectOptions, CreateIdentityOptions, DmMessage, Error,
+    Event, EventsOptions, HubCallOptions, Identity, SessionHook,
 };
 
 type E = Box<dyn std::error::Error>;
@@ -140,6 +144,7 @@ async fn main() -> Result<(), E> {
         interval: Duration::from_millis(500),
         timeout: Duration::from_secs(30),
     };
+    let hubs = vec![hub.clone()];
 
     let info: serde_json::Value = reqwest::get(format!("{hub}/info")).await?.json().await?;
     println!(
@@ -148,15 +153,14 @@ async fn main() -> Result<(), E> {
     );
 
     let mut r = Report { results: vec![] };
-    let seed_a = seed();
-    let pub_a = public_key_of(&seed_a);
-    let master_a = master_public_key(&seed_a)?;
+    let keys_a = new_identity("smoke A")?;
+    let id_a = keys_a.identity_id();
+    let bare_seed = seed();
     let mut a = None::<Client>;
-    let mut self_cert = None::<SubkeyCert>;
     let mut paired = None::<PairedDevice>;
     let mut d = None::<Client>;
 
-    r.step("1 login + session adoption", async {
+    r.step("1 login + session adoption (a bare key)", async {
         let sessions = std::sync::Arc::new(std::sync::Mutex::new(Vec::<AuthSession>::new()));
         let log = sessions.clone();
         let opts = ConnectOptions {
@@ -166,7 +170,7 @@ async fn main() -> Result<(), E> {
             })),
             ..Default::default()
         };
-        let c = Client::connect(&hub, Identity::from_seed(seed_a), opts).await?;
+        let c = Client::connect(&hub, Identity::from_seed(bare_seed), opts).await?;
         let s = c.session().ok_or("no session after login")?;
         must!(
             sessions.lock().unwrap().len() == 1,
@@ -177,7 +181,7 @@ async fn main() -> Result<(), E> {
         let counter = adopted_log.clone();
         let c2 = Client::connect(
             &hub,
-            Identity::from_seed(seed_a),
+            Identity::from_seed(bare_seed),
             ConnectOptions {
                 session: Some(s.clone()),
                 on_session: Some(SessionHook::new(move |_| *counter.lock().unwrap() += 1)),
@@ -199,7 +203,6 @@ async fn main() -> Result<(), E> {
             "original on_session fired again"
         );
         must!(me == s.canonical_pubkey, "GET /me answered {me}");
-        a = Some(c);
         Ok(format!(
             "canonical {}, scope {}",
             &s.canonical_pubkey[..12],
@@ -212,7 +215,8 @@ async fn main() -> Result<(), E> {
         let required = info["min_security_level"].as_u64().unwrap_or(0) as u32;
         let level = if required > 0 { required } else { 8 };
         let s = seed();
-        let pubkey = public_key_of(&s);
+        let id = Identity::from_seed(s);
+        let pubkey = id.public_key_hex();
         let key = pubkey.clone();
         let proof = tokio::task::spawn_blocking(move || solve_security_level(&key, level)).await?;
         must!(
@@ -224,7 +228,7 @@ async fn main() -> Result<(), E> {
             verify_security_level(&pubkey, proof.nonce, level),
             "verify_security_level disagrees with the solver"
         );
-        let c = connect_with(&hub, Identity::from_seed(s), &invite, Some(proof)).await?;
+        let c = connect_with(&hub, id, &invite, Some(proof)).await?;
         let key = me_key(&c).await?;
         must!(key == pubkey, "GET /me answered {key}");
         Ok(format!(
@@ -234,90 +238,98 @@ async fn main() -> Result<(), E> {
     })
     .await;
 
-    r.step("3a ensure_self_device_cert", async {
-        let client = a.as_ref().ok_or("no client A")?;
-        let cert = ensure_self_device_cert(
-            client,
-            &seed_a,
-            EnsureSelfDeviceCert {
-                existing: None,
-                device_label: "smoke A".into(),
-                now: now(),
-                persist: None,
-            },
-        )
-        .await?;
-        must!(
-            cert.master_pubkey == master_a && cert.subkey_pubkey == pub_a,
-            "cert names the wrong keys"
-        );
-        self_cert = Some(cert);
-        Ok(String::new())
-    })
-    .await;
-
-    r.step("3b list_device_certs shows it", async {
-        let certs = list_device_certs(&hub, &master_a, &call).await?;
-        must!(
-            certs.iter().any(|c| c.subkey_pubkey == pub_a),
-            "list: {certs:?}"
-        );
-        Ok(format!("{} cert(s)", certs.len()))
-    })
-    .await;
-
-    r.step("3c login presenting the self cert", async {
-        let cert = self_cert.clone().ok_or("no self cert")?;
-        let id = Identity::device(seed_a, cert)?;
-        let c = connect(&hub, id, &invite).await?;
+    r.step("3a master login presents the chain", async {
+        let c = connect(&hub, keys_a.clone(), &invite).await?;
         let canonical = c.canonical_pubkey().unwrap_or_default();
         must!(
-            canonical == pub_a,
-            "canonical {canonical}, expected A's key {pub_a}"
+            canonical == id_a,
+            "canonical {canonical}, expected the identity id {id_a}"
+        );
+        let cert = keys_a.subkey_cert().ok_or("the master has no cert")?;
+        register_device_cert(&c, &cert).await?;
+        let chain = get_control_chain(&hub, &id_a, &call)
+            .await?
+            .ok_or("the hub does not serve the chain")?;
+        must!(
+            chain.sequence() == 0
+                && chain.head_controller() == keys_a.chain().unwrap().head_controller(),
+            "the hub does not serve the genesis chain"
+        );
+        let certs = list_device_certs(&hub, &id_a, &call).await?;
+        must!(
+            certs
+                .iter()
+                .any(|c| c.subkey_pubkey == keys_a.public_key_hex()),
+            "certs: {certs:?}"
         );
         a = Some(c);
-        Ok("canonical stays A's key".into())
+        Ok(format!("identity {}", &id_a[..12]))
     })
     .await;
 
-    let revoked = public_key_of(&seed());
-    r.step("3d post + list revocation", async {
-        let entry = build_revocation(&master_seed_from_entropy(&seed_a)?, &revoked, now());
-        post_device_revocation(&hub, &entry, &call).await?;
-        let revs = list_device_revocations(&hub, &master_a, &call).await?;
+    r.step(
+        "3b nothing is chosen for the user: no home hub until the master names one",
+        async {
+            let none =
+                get_home_hub_designation(&hub, &id_a, keys_a.chain().as_ref(), &call).await?;
+            must!(
+                none.is_none(),
+                "a home hub list exists before anyone chose one"
+            );
+            let e = create_pairing_offer(&keys_a, &[], CreatePairingOffer::default(), &call).await;
+            must!(
+                matches!(e, Err(Error::NoHomeHub)),
+                "pairing started with no home hub: {e:?}"
+            );
+            Ok(String::new())
+        },
+    )
+    .await;
+
+    r.step("3c master names this hub as home hub", async {
+        let out = publish_home_hubs(&keys_a, &hubs, &[], &call).await?;
         must!(
-            revs.iter()
-                .any(|r| r.subkey_pubkey == revoked && r.signature == entry.signature),
-            "list: {revs:?}"
+            out.fan_out.accepted.len() == 1,
+            "failed: {:?}",
+            out.fan_out.failed
         );
-        Ok(format!("{} revocation(s)", revs.len()))
+        let got = get_home_hub_designation(&hub, &id_a, keys_a.chain().as_ref(), &call)
+            .await?
+            .ok_or("designation not readable")?;
+        must!(
+            got.signature == out.list.signature && got.control_seq == 0,
+            "read back {got:?}"
+        );
+        Ok(format!("hubs {:?}", got.hubs))
     })
     .await;
 
     r.step("4a pairing flow", async {
-        let host =
-            create_pairing_offer(&hub, &seed_a, CreatePairingOffer::default(), &call).await?;
+        let mut host =
+            create_pairing_offer(&keys_a, &hubs, CreatePairingOffer::default(), &call).await?;
         let offer = parse_pairing_code(&host.code, now())?;
-        let blob_key =
-            wavvon_sdk::master::derive_prefs_blob_key(&master_seed_from_entropy(&seed_a)?);
+        must!(
+            offer.identity_id == id_a && offer.control_seq == 0,
+            "the offer names the wrong identity or era"
+        );
+        let blob_key = keys_a.blob_key().ok_or("the master holds no blob key")?;
         let existing = async {
-            let claim = await_pairing_claim(&host, &poll).await?;
+            let claim = await_pairing_claim(&mut host, &poll).await?;
             approve_pairing(
                 &host,
-                &seed_a,
+                &keys_a,
                 &claim,
                 ApprovePairing {
                     now: now(),
-                    blob_key: Some(blob_key),
                     history: Some(vec![HistoryMessage {
                         conv_id: "smoke-conv".into(),
                         message_id: "smoke-message".into(),
-                        sender: pub_a.clone(),
+                        sender: id_a.clone(),
                         created_at: now() as i64,
                         content: "history before pairing".into(),
                         attachments: vec![],
                     }]),
-                    include_attachments: true,
+                    ..Default::default()
                 },
                 &call,
             )
@@ -345,6 +357,10 @@ async fn main() -> Result<(), E> {
             done.history_error
         );
         must!(done.blob_key == Some(blob_key), "blob key not handed over");
+        must!(
+            !done.identity.is_master() && done.identity.identity_id() == id_a,
+            "the paired device is not a linked device of A"
+        );
         paired = Some(done);
         Ok(format!("fingerprint {}", claim.fingerprint))
     })
@@ -352,72 +368,107 @@ async fn main() -> Result<(), E> {
 
     r.step("4b paired device login", async {
         let p = paired.as_ref().ok_or("no paired device")?;
-        let id = p.identity()?;
-        let device_key = id.public_key_hex();
-        let c = connect(&hub, id, &invite).await?;
+        let device_key = p.identity.public_key_hex();
+        let c = connect(&hub, p.identity.clone(), &invite).await?;
         let canonical = c.canonical_pubkey().unwrap_or_default();
-        must!(
-            canonical == pub_a,
-            "canonical {canonical}; A's key {pub_a}, master {master_a}"
-        );
-        let certs = list_device_certs(&hub, &master_a, &call).await?;
+        must!(canonical == id_a, "canonical {canonical}; identity {id_a}");
+        register_device_cert(&c, &p.cert).await?;
+        let certs = list_device_certs(&hub, &id_a, &call).await?;
         must!(
             certs.iter().any(|c| c.subkey_pubkey == device_key),
             "the paired device is not in the device list"
         );
         d = Some(c);
+        Ok("canonical = the identity id".into())
+    })
+    .await;
+
+    let revoked = Identity::from_seed(seed()).public_key_hex();
+    r.step("4c revocation by the master only", async {
+        let (entry, fan) = revoke_device(&keys_a, &revoked, &hubs, Some(now()), &call).await?;
+        must!(fan.accepted.len() == 1, "failed: {:?}", fan.failed);
+        let revs = list_device_revocations(&hub, &id_a, &call).await?;
+        must!(
+            revs.iter()
+                .any(|r| r.subkey_pubkey == revoked && r.signature == entry.signature),
+            "list: {revs:?}"
+        );
+        let p = paired.as_ref().ok_or("no paired device")?;
+        must!(
+            revoke_device(&p.identity, &revoked, &hubs, None, &call)
+                .await
+                .is_err(),
+            "a linked device signed a revocation"
+        );
+        Ok(format!("{} revocation(s)", revs.len()))
+    })
+    .await;
+
+    r.step("5 recovery policy, request, proofs, master cancel", async {
+        let phrases = [RecoveryPhrase::generate(), RecoveryPhrase::generate()];
+        let factors = phrases
+            .iter()
+            .enumerate()
+            .map(|(i, p)| phrase_factor(&format!("phrase-{i}"), p))
+            .collect();
+        let (policy, fan) = publish_recovery_policy(
+            &keys_a,
+            PolicyDraft {
+                threshold: 2,
+                wait_seconds: 86_400,
+                home_hubs: policy_hubs(&hubs, &call).await?,
+                factors,
+                sequence: None,
+                issued_at: None,
+            },
+            &call,
+        )
+        .await?;
+        must!(
+            fan.accepted.len() == 1,
+            "the hub refused the policy: {:?}",
+            fan.failed
+        );
+        let attempt = start_recovery(
+            &id_a,
+            &hubs,
+            StartRecovery {
+                device_label: "smoke recovery".into(),
+                ..Default::default()
+            },
+            &call,
+        )
+        .await?;
+        for p in &phrases {
+            attempt.prove_phrase(p, &call).await?;
+        }
+        let view = attempt.status(&call).await?;
+        must!(
+            view.proven_factor_ids.len() == 2,
+            "proven: {:?}",
+            view.proven_factor_ids
+        );
+        must!(
+            view.vouch.is_none(),
+            "the hub vouched before the wait was over"
+        );
+        let (_, fan) = cancel_recovery(&keys_a, attempt.request_hash(), &hubs, None, &call).await?;
+        must!(fan.accepted.len() == 1, "the cancel was refused");
+        must!(
+            attempt.status(&call).await?.state == RequestState::Cancelled,
+            "the request is still open"
+        );
         Ok(format!(
-            "canonical = A's account key (master {} linked)",
-            &master_a[..12]
+            "policy v{}, request {} proven then cancelled",
+            policy.sequence,
+            &attempt.request_id()[..8]
         ))
     })
     .await;
 
-    r.step("5 home hub designation", async {
-        let list = ensure_home_hub_designation(&hub, &seed_a, now(), &call)
-            .await?
-            .ok_or("ensure published nothing for a fresh master")?;
-        let got = get_home_hub_designation(&hub, &master_a, &call)
-            .await?
-            .ok_or("designation not readable")?;
-        must!(
-            got.sequence == list.sequence && got.signature == list.signature,
-            "read back {got:?}"
-        );
-        must!(got.hubs == [hub.clone()], "hubs {:?}", got.hubs);
-        must!(
-            ensure_home_hub_designation(&hub, &seed_a, now(), &call)
-                .await?
-                .is_none(),
-            "second ensure published again"
-        );
-        Ok(format!("hubs {:?}", got.hubs))
-    })
-    .await;
-
-    r.step("6 prefs blob sync", async {
-        let targets =
-            resolve_prefs_targets(&hub, &master_a, &PrefsTargets::default(), &call).await?;
-        must!(targets == [hub.clone()], "targets {targets:?}");
-        let new_sync = || PrefsBlobSync::from_entropy(&seed_a, targets.clone(), call.clone());
-        let mut stale = new_sync()?;
-        let mut p1 = new_sync()?;
-        p1.pull().await?;
-        must!(
-            p1.push(|c| {
-                c.settings
-                    .get_or_insert_with(Default::default)
-                    .insert("smoke".into(), "v1".into());
-            })
-            .await?,
-            "first push refused"
-        );
-        let mut p2 = new_sync()?;
-        let snap = p2.pull().await?.ok_or("second client pulled nothing")?;
-        must!(
-            snap.contents.settings.as_ref().and_then(|s| s.get("smoke")) == Some(&"v1".into()),
-            "second client pulled {snap:?}"
-        );
+    r.step("6 prefs blob sync, any linked device", async {
+        let new_sync =
+            |id: &Identity| PrefsBlobSync::new(id.clone(), None, hubs.clone(), call.clone());
         let put = |v: &'static str| {
             move |c: &mut wavvon_sdk::prefs_blob::PrefsBlobContents| {
                 c.settings
@@ -425,6 +476,16 @@ async fn main() -> Result<(), E> {
                     .insert("smoke".into(), v.into());
             }
         };
+        let mut stale = new_sync(&keys_a)?;
+        let mut p1 = new_sync(&keys_a)?;
+        p1.pull().await?;
+        must!(p1.push(put("v1")).await?, "first push refused");
+        let mut p2 = new_sync(&keys_a)?;
+        let snap = p2.pull().await?.ok_or("second client pulled nothing")?;
+        must!(
+            snap.contents.settings.as_ref().and_then(|s| s.get("smoke")) == Some(&"v1".into()),
+            "second client pulled {snap:?}"
+        );
         must!(
             !stale.push(put("stale")).await?,
             "a stale push was accepted"
@@ -445,40 +506,37 @@ async fn main() -> Result<(), E> {
             "after retry: {again:?}"
         );
         let p = paired.as_ref().ok_or("no paired device")?;
-        let mut ro = PrefsBlobSync::read_only(
-            p.blob_key.ok_or("no blob key")?,
-            p.cert.master_pubkey.clone(),
-            targets.clone(),
-            call.clone(),
-        );
-        let got = ro.pull().await?.ok_or("paired device pulled nothing")?;
+        let mut pd = new_sync(&p.identity)?;
+        let got = pd.pull().await?.ok_or("paired device pulled nothing")?;
         must!(
             got.contents.settings.as_ref().and_then(|s| s.get("smoke")) == Some(&"v2".into()),
             "paired device pulled {got:?}"
         );
         must!(
-            ro.push(|_| {}).await.is_err(),
-            "a read-only device was allowed to push"
+            pd.push(put("v3")).await?,
+            "the paired device could not write"
         );
         Ok(format!(
-            "v{} -> stale refused -> v{}, paired device reads it, read-only cannot write",
+            "v{} -> stale refused -> v{}, the paired device reads and writes it",
             snap.version, again.version
         ))
     })
     .await;
 
     // DMs
-    let seed_b = seed();
-    let pub_b = public_key_of(&seed_b);
-    let seed_c = seed();
-    let pub_c = public_key_of(&seed_c);
+    let keys_b = new_identity("smoke B")?;
+    let id_b = keys_b.identity_id();
+    let keys_c = new_identity("smoke C")?;
+    let id_c = keys_c.identity_id();
     let mut b = None::<Client>;
     let mut c = None::<Client>;
     let mut conv = None::<String>;
     let mut conv_dc = None::<String>;
 
-    r.step("7a publish device keys", async {
-        b = Some(connect(&hub, Identity::from_seed(seed_b), &invite).await?);
+    r.step("7a publish device keys (the paired device's too)", async {
+        let cb = connect(&hub, keys_b.clone(), &invite).await?;
+        publish_home_hubs(&keys_b, &hubs, &[], &call).await?;
+        b = Some(cb);
         a.as_ref().ok_or("no A")?.devices().start().await?;
         b.as_ref().unwrap().devices().start().await?;
         d.as_ref()
@@ -486,13 +544,24 @@ async fn main() -> Result<(), E> {
             .devices()
             .start()
             .await?;
+        let own = a
+            .as_ref()
+            .unwrap()
+            .devices()
+            .list(&id_a, &wavvon_sdk::ListOptions::fresh())
+            .await?;
+        must!(
+            own.devices.len() == 2,
+            "A lists {} devices",
+            own.devices.len()
+        );
         Ok(String::new())
     })
     .await;
 
     r.step("7b A -> B, 3 ratchet messages", async {
         let (a, b) = (a.as_ref().ok_or("no A")?, b.as_ref().ok_or("no B")?);
-        let cv = a.dms().create_conversation(&pub_b).await?;
+        let cv = a.dms().create_conversation(&id_b).await?;
         for t in ["one", "two", "three"] {
             a.dms().send_text(&cv.id, t).await?;
         }
@@ -500,7 +569,7 @@ async fn main() -> Result<(), E> {
         let t = texts(&got);
         must!(sorted(t.clone()) == ["one", "three", "two"], "B read {t:?}");
         must!(
-            got.iter().all(|m| m.encrypted && m.sender == pub_a),
+            got.iter().all(|m| m.encrypted && m.sender == id_a),
             "not encrypted or wrong sender"
         );
         conv = Some(cv.id);
@@ -519,18 +588,18 @@ async fn main() -> Result<(), E> {
     })
     .await;
 
-    // The paired device is another device of A's account, with its own device key.
     r.step(
-        "7d C writes to A's account, the paired device reads",
+        "7d C writes to A's identity, the paired device reads",
         async {
             let d = d.as_ref().ok_or("no paired device client")?;
-            let cl = connect(&hub, Identity::from_seed(seed_c), &invite).await?;
+            let cl = connect(&hub, keys_c.clone(), &invite).await?;
+            publish_home_hubs(&keys_c, &hubs, &[], &call).await?;
             cl.devices().start().await?;
-            let cv = cl.dms().create_conversation(&pub_a).await?;
+            let cv = cl.dms().create_conversation(&id_a).await?;
             cl.dms().send_text(&cv.id, "hi paired device").await?;
             let got = d.dms().messages(&cv.id, &MessagesPage::default()).await?;
             must!(
-                got.len() == 1 && got[0].sender == pub_c,
+                got.len() == 1 && got[0].sender == id_c,
                 "D saw {:?}",
                 got.iter().map(|m| m.sender.clone()).collect::<Vec<_>>()
             );
@@ -546,7 +615,7 @@ async fn main() -> Result<(), E> {
     )
     .await;
 
-    r.step("7e paired device replies as the master, C reads", async {
+    r.step("7e paired device replies as the identity, C reads", async {
         let (d, cl) = (d.as_ref().ok_or("no D")?, c.as_ref().ok_or("no C")?);
         let cv = conv_dc.as_ref().ok_or("no D conversation")?;
         let sent = d.dms().send_text(cv, "from the paired device").await?;
@@ -558,7 +627,7 @@ async fn main() -> Result<(), E> {
             .filter(|m| m.id == sent.id)
             .collect();
         must!(
-            got.len() == 1 && got[0].sender == pub_a,
+            got.len() == 1 && got[0].sender == id_a,
             "C saw {:?}",
             got.iter().map(|m| m.sender.clone()).collect::<Vec<_>>()
         );
@@ -584,7 +653,7 @@ async fn main() -> Result<(), E> {
     )
     .await;
 
-    r.step("8 typed message / dm / dm_typing frames", async {
+    r.step("8 typed message / dm / dm_typing / control frames", async {
         let (a, b) = (a.as_ref().ok_or("no A")?, b.as_ref().ok_or("no B")?);
         let cv = conv.as_ref().ok_or("no conversation")?;
         let mut stream = open_socket(b).await?;
@@ -631,13 +700,13 @@ async fn main() -> Result<(), E> {
                     conversation_id,
                     sender,
                     ..
-                } if &conversation_id == cv && sender == pub_a => dm = true,
+                } if &conversation_id == cv && sender == id_a => dm = true,
                 Event::DmTyping {
                     conversation_id,
                     sender,
                     typing: t,
                     ..
-                } if &conversation_id == cv && sender == pub_a && t => typing = true,
+                } if &conversation_id == cv && sender == id_a && t => typing = true,
                 Event::Unknown { kind, .. } => unknown.push(kind),
                 _ => {}
             }
@@ -667,19 +736,64 @@ async fn main() -> Result<(), E> {
     })
     .await;
 
+    r.step("9 the master role moves to the paired device", async {
+        let p = paired.as_ref().ok_or("no paired device")?;
+        let (candidate, fan) = offer_to_become_master(&p.identity, &hubs, &call).await?;
+        must!(
+            fan.accepted.len() == 1,
+            "the candidate was refused: {:?}",
+            fan.failed
+        );
+        let waiting = controller_candidates(&keys_a, &hubs, &call).await?;
+        must!(
+            waiting
+                .iter()
+                .any(|w| w.candidate_pubkey == candidate.candidate_pubkey),
+            "the master does not see the candidate"
+        );
+        let done = transfer_control(&keys_a, &candidate, &hubs, Some(now()), &call).await?;
+        must!(done.fan_out.accepted.len() == 1, "the transfer was refused");
+        must!(
+            !keys_a.is_master(),
+            "the old master kept its controller key"
+        );
+        let seen = refresh_control(&p.identity, &hubs, &call).await?;
+        must!(
+            seen.change.became_master && p.identity.is_master(),
+            "the paired device did not become the master"
+        );
+        let chain = get_control_chain(&hub, &id_a, &call)
+            .await?
+            .ok_or("no chain after the transfer")?;
+        must!(
+            chain.sequence() == 1,
+            "the hub serves sequence {}",
+            chain.sequence()
+        );
+        Ok("transfer to the linked device, adopted by both".into())
+    })
+    .await;
+
     match std::env::var("WAVVON_SMOKE_TS_SDK") {
         Ok(ts) => {
-            r.step("9 cross-SDK DMs with the TypeScript SDK", async {
+            r.step("10 cross-SDK DMs with the TypeScript SDK", async {
                 cross_sdk(&hub, &invite, &ts).await
             })
             .await;
         }
-        Err(_) => println!("SKIP 9 cross-SDK DMs (set WAVVON_SMOKE_TS_SDK)"),
+        Err(_) => println!("SKIP 10 cross-SDK DMs (set WAVVON_SMOKE_TS_SDK)"),
     }
 
     let passed = r.results.iter().filter(|(_, ok)| *ok).count();
     println!("\n{passed}/{} passed", r.results.len());
     std::process::exit(if passed == r.results.len() { 0 } else { 1 })
+}
+
+fn new_identity(label: &str) -> Res<Identity> {
+    Ok(Identity::create(CreateIdentityOptions {
+        device_label: label.into(),
+        ..Default::default()
+    })?)
 }
 
 async fn connect_with(
@@ -697,9 +811,9 @@ async fn connect_with(
 }
 
 async fn cross_sdk(hub: &str, invite: &Option<String>, ts_sdk: &str) -> Res {
-    let seed_x = seed();
-    let seed_y = seed();
-    let (pub_x, pub_y) = (public_key_of(&seed_x), public_key_of(&seed_y));
+    let keys_x = new_identity("smoke X")?;
+    let pub_x = keys_x.identity_id();
+    let hubs = vec![hub.to_string()];
     let script = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/examples/smoke_tier2_ts_peer.mjs"
@@ -708,7 +822,6 @@ async fn cross_sdk(hub: &str, invite: &Option<String>, ts_sdk: &str) -> Res {
         .arg(script)
         .env("WAVVON_SMOKE_HUB", hub)
         .env("WAVVON_SMOKE_TS_SDK", ts_sdk)
-        .env("PEER_SEED", hex::encode(seed_y))
         .env("PEER_OTHER", &pub_x)
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -727,8 +840,9 @@ async fn cross_sdk(hub: &str, invite: &Option<String>, ts_sdk: &str) -> Res {
         }
     });
     let result = async {
-        next(&mut rx, "READY").await?;
-        let x = connect(hub, Identity::from_seed(seed_x), invite).await?;
+        let pub_y = next(&mut rx, "READY").await?;
+        let x = connect(hub, keys_x.clone(), invite).await?;
+        publish_home_hubs(&keys_x, &hubs, &[], &HubCallOptions::default()).await?;
         x.devices().start().await?;
         let cv = x.dms().create_conversation(&pub_y).await?;
         x.dms().send_text(&cv.id, "rust one").await?;

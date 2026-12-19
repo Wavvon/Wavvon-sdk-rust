@@ -17,8 +17,8 @@ use wavvon_sdk::pow::solve_security_level;
 use wavvon_sdk::retry::RetryPolicy;
 use wavvon_sdk::rotation::rotation_signing_bytes;
 use wavvon_sdk::{
-    AuthSession, CertificationProvider, Client, ConnectOptions, Error, Identity, RotationHook,
-    SessionHook,
+    AuthSession, CertificationProvider, Client, ConnectOptions, CreateIdentityOptions, Error,
+    Identity, RotationHook, SessionHook,
 };
 
 struct Mock {
@@ -154,30 +154,22 @@ fn fast() -> ConnectOptions {
     }
 }
 
-fn device(hub: &str) -> (Identity, SubkeyCert) {
-    let master = SigningKey::from_bytes(&[1; 32]);
-    let subkey = SigningKey::from_bytes(&[2; 32]);
-    let master_pub = hex::encode(master.verifying_key().to_bytes());
-    let subkey_pub = hex::encode(subkey.verifying_key().to_bytes());
-    let fallback_hubs = vec![hub.to_string()];
-    let bytes = SubkeyCert::signing_bytes(&master_pub, &subkey_pub, "", 1, None, &fallback_hubs);
-    let cert = SubkeyCert {
-        master_pubkey: master_pub,
-        subkey_pubkey: subkey_pub,
-        device_label: String::new(),
-        issued_at: 1,
-        not_after: None,
-        fallback_hubs,
-        signature: hex::encode(master.sign(&bytes).to_bytes()),
-    };
-    (Identity::device([2; 32], cert.clone()).unwrap(), cert)
+fn device(_hub: &str) -> (Identity, SubkeyCert) {
+    let id = Identity::create(CreateIdentityOptions {
+        device_label: "laptop".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    let cert = id.subkey_cert().unwrap();
+    (id, cert)
 }
 
 #[tokio::test]
 async fn a_paired_device_logs_in_with_its_cert_and_every_extra_field() {
     let (url, mock) = spawn(|_, _| {}, false, Some(&"cc".repeat(32)), Some("lobby")).await;
     let (id, cert) = device(&url);
-    let master = id.master_public_key_hex();
+    let identity_id = id.identity_id();
+    let id_chain = id.control_chain();
     let proof = solve_security_level(&id.public_key_hex(), 6);
     let seen = Arc::new(Mutex::new(Vec::<AuthSession>::new()));
     let ctx_seen = Arc::new(Mutex::new(None));
@@ -216,7 +208,11 @@ async fn a_paired_device_logs_in_with_its_cert_and_every_extra_field() {
         json!([{ "static": true }, { "fresh": true }])
     );
     let ctx = ctx_seen.lock().unwrap().clone().unwrap();
-    assert_eq!(ctx.master_public_key, master);
+    assert_eq!(ctx.identity_id, identity_id);
+    assert_eq!(
+        body["control_chain"],
+        serde_json::to_value(id_chain).unwrap()
+    );
     assert_eq!(ctx.public_key, cert.subkey_pubkey);
     assert_ne!(client.public_key(), client.canonical_pubkey().unwrap());
     assert_eq!(client.canonical_pubkey().unwrap(), "cc".repeat(32));

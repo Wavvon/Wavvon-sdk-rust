@@ -16,14 +16,13 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use ed25519_dalek::SigningKey;
 use serde_json::{json, Value};
-use wavvon_identity::{DeviceIdlePolicy, DeviceKeyRecord, DeviceKeyRetirement};
-use wavvon_sdk::auth::SubkeyCert;
+use wavvon_identity::{ControlRecord, DeviceIdlePolicy, DeviceKeyRecord, DeviceKeyRetirement};
 use wavvon_sdk::device_keys::DeviceEvent;
-use wavvon_sdk::identity_wire::{build_subkey_cert, SubkeyCertSpec};
-use wavvon_sdk::master::master_seed_from_entropy;
 use wavvon_sdk::retry::RetryPolicy;
-use wavvon_sdk::store::{MemoryStore, StateStore};
-use wavvon_sdk::{Client, ConnectOptions, DmError, Error, Identity, ListOptions};
+use wavvon_sdk::{
+    CertOptions, Client, ConnectOptions, CreateIdentityOptions, DmError, Error, Identity,
+    ListOptions,
+};
 
 #[derive(Clone)]
 struct DevRow {
@@ -37,8 +36,8 @@ struct DevRow {
 struct Hub {
     caps: Vec<&'static str>,
     tokens: Mutex<HashMap<String, (String, String)>>,
-    accounts: Mutex<HashMap<String, String>>,
-    certs: Mutex<HashMap<String, SubkeyCert>>,
+    chains: Mutex<HashMap<String, Vec<ControlRecord>>>,
+    designations: Mutex<HashMap<String, Value>>,
     devices: Mutex<HashMap<String, Vec<DevRow>>>,
     retirements: Mutex<HashMap<String, Vec<DeviceKeyRetirement>>>,
     members: Mutex<Vec<String>>,
@@ -50,17 +49,6 @@ struct Hub {
 type S = Arc<Hub>;
 
 impl Hub {
-    fn master_of(&self, key: &str) -> Option<String> {
-        if self.devices.lock().unwrap().contains_key(key) {
-            return Some(key.to_string());
-        }
-        self.certs
-            .lock()
-            .unwrap()
-            .get(key)
-            .map(|c| c.master_pubkey.clone())
-    }
-
     fn list(&self, master: &str) -> Value {
         let rows = self
             .devices
@@ -70,6 +58,7 @@ impl Hub {
             .cloned()
             .unwrap_or_default();
         json!({
+            "control": self.chains.lock().unwrap().get(master),
             "devices": rows.iter().filter(|r| r.detached_at.is_none())
                 .map(|r| json!({"record": r.record, "idle_policy": r.idle_policy, "last_seen_at": r.last_seen_at}))
                 .collect::<Vec<_>>(),
@@ -100,34 +89,30 @@ async fn challenge() -> Json<Value> {
 
 async fn verify(State(h): State<S>, Json(b): Json<Value>) -> Json<Value> {
     let key = b["public_key"].as_str().unwrap().to_string();
-    let canonical = b["subkey_cert"]["master_pubkey"]
+    let canonical = b["subkey_cert"]["identity_id"]
         .as_str()
-        .and_then(|m| h.accounts.lock().unwrap().get(m).cloned())
-        .unwrap_or_else(|| key.clone());
+        .map_or_else(|| key.clone(), str::to_string);
+    if let Ok(chain) = serde_json::from_value::<Vec<ControlRecord>>(b["control_chain"].clone()) {
+        h.chains
+            .lock()
+            .unwrap()
+            .entry(canonical.clone())
+            .or_insert(chain);
+    }
     let mut tokens = h.tokens.lock().unwrap();
     let token = format!("tok{}", tokens.len());
     tokens.insert(token.clone(), (canonical.clone(), key));
     Json(json!({ "token": token, "canonical_pubkey": canonical }))
 }
 
-async fn designation() -> StatusCode {
-    StatusCode::NOT_FOUND
+async fn designation(State(h): State<S>, Path(id): Path<String>) -> Response {
+    match h.designations.lock().unwrap().get(&id).cloned() {
+        Some(v) => Json(v).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 async fn put_designation() -> StatusCode {
-    StatusCode::OK
-}
-
-async fn post_cert(State(h): State<S>, hd: HeaderMap, Json(c): Json<SubkeyCert>) -> StatusCode {
-    let Some((canonical, _)) = h.who(&hd) else {
-        return StatusCode::UNAUTHORIZED;
-    };
-    h.accounts
-        .lock()
-        .unwrap()
-        .entry(c.master_pubkey.clone())
-        .or_insert(canonical);
-    h.certs.lock().unwrap().insert(c.subkey_pubkey.clone(), c);
     StatusCode::OK
 }
 
@@ -135,20 +120,30 @@ async fn get_keys(State(h): State<S>, Path(key): Path<String>) -> Response {
     if h.lists_down.load(Ordering::SeqCst) {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    match h.master_of(&key) {
-        Some(m) => Json(h.list(&m)).into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
+    if h.chains.lock().unwrap().contains_key(&key) || h.devices.lock().unwrap().contains_key(&key) {
+        Json(h.list(&key)).into_response()
+    } else {
+        StatusCode::NOT_FOUND.into_response()
     }
 }
 
 async fn put_keys(State(h): State<S>, Json(b): Json<Value>) -> Response {
     let record: DeviceKeyRecord = serde_json::from_value(b["record"].clone()).unwrap();
-    if record.verify().is_err() {
+    let Some(chain) = h
+        .chains
+        .lock()
+        .unwrap()
+        .get(&record.identity_id)
+        .and_then(|c| wavvon_sdk::control::chain_of(&record.identity_id, c).ok())
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if record.verify(&chain).is_err() {
         return StatusCode::BAD_REQUEST.into_response();
     }
     let policy: Option<DeviceIdlePolicy> = serde_json::from_value(b["idle_policy"].clone()).ok();
     let mut all = h.devices.lock().unwrap();
-    let rows = all.entry(record.master_pubkey.clone()).or_default();
+    let rows = all.entry(record.identity_id.clone()).or_default();
     match rows
         .iter_mut()
         .find(|r| r.record.device_id == record.device_id)
@@ -179,13 +174,13 @@ async fn put_keys(State(h): State<S>, Json(b): Json<Value>) -> Response {
 }
 
 async fn retire(State(h): State<S>, Json(r): Json<DeviceKeyRetirement>) -> StatusCode {
-    if let Some(rows) = h.devices.lock().unwrap().get_mut(&r.master_pubkey) {
+    if let Some(rows) = h.devices.lock().unwrap().get_mut(&r.identity_id) {
         rows.retain(|d| d.record.device_id != r.device_id);
     }
     h.retirements
         .lock()
         .unwrap()
-        .entry(r.master_pubkey.clone())
+        .entry(r.identity_id.clone())
         .or_default()
         .push(r);
     StatusCode::OK
@@ -194,7 +189,7 @@ async fn retire(State(h): State<S>, Json(r): Json<DeviceKeyRetirement>) -> Statu
 async fn idle(State(h): State<S>, Json(p): Json<DeviceIdlePolicy>) -> StatusCode {
     let mut all = h.devices.lock().unwrap();
     match all
-        .get_mut(&p.master_pubkey)
+        .get_mut(&p.identity_id)
         .and_then(|rows| rows.iter_mut().find(|r| r.record.device_id == p.device_id))
     {
         Some(r) => {
@@ -259,12 +254,12 @@ async fn post_msg(State(h): State<S>, hd: HeaderMap, body: Bytes) -> Response {
             return (StatusCode::CONFLICT, "message_id_taken").into_response();
         }
         let mut masters: Vec<String> = Vec::new();
-        if let Some(m) = env["signer_cert"]["master_pubkey"].as_str() {
+        if let Some(m) = env["signer_cert"]["identity_id"].as_str() {
             masters.push(m.to_string());
         }
         for m in h.members.lock().unwrap().iter().filter(|m| **m != me) {
-            if let Some(master) = h.master_of(m) {
-                masters.push(master);
+            if h.devices.lock().unwrap().contains_key(m) {
+                masters.push(m.clone());
             }
         }
         let mut out = serde_json::Map::new();
@@ -339,7 +334,6 @@ async fn spawn(caps: Vec<&'static str>) -> (String, S) {
             "/identity/{pk}/designation",
             get(designation).post(put_designation),
         )
-        .route("/identity/{pk}/devices", post(post_cert))
         .route("/identity/{pk}/device-keys", get(get_keys).put(put_keys))
         .route("/identity/{pk}/device-keys/{id}/retire", post(retire))
         .route("/identity/{pk}/device-keys/{id}/idle-policy", put(idle))
@@ -376,23 +370,44 @@ fn pk(seed: u8) -> String {
     )
 }
 
-fn master_of(seed: u8) -> String {
-    wavvon_sdk::master::public_key_of(&master_seed_from_entropy(&[seed; 32]).unwrap())
+/// A new identity whose home hub is `url`, its designation held by the hub.
+fn new_identity(url: &str, hub: &Hub) -> Identity {
+    let id = Identity::create(CreateIdentityOptions {
+        device_label: "laptop".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    let list = id
+        .sign_home_hub_list(vec![url.to_string()], 1, Some(2))
+        .unwrap();
+    hub.designations
+        .lock()
+        .unwrap()
+        .insert(id.identity_id(), serde_json::to_value(list).unwrap());
+    id
 }
 
-/// A device paired to the account behind entropy `seed`.
-fn paired(seed: u8, subkey_seed: u8) -> Identity {
-    let cert = build_subkey_cert(
-        &master_seed_from_entropy(&[seed; 32]).unwrap(),
-        SubkeyCertSpec {
-            subkey_pubkey: pk(subkey_seed),
-            device_label: "phone".into(),
-            issued_at: 1,
-            not_after: None,
-            fallback_hubs: vec![],
-        },
-    );
-    Identity::device([subkey_seed; 32], cert).unwrap()
+/// A second device of `master`'s identity: its own subkey under a cert the
+/// master signed.
+fn linked(master: &Identity, subkey_seed: u8) -> Identity {
+    let cert = master
+        .issue_cert(
+            &pk(subkey_seed),
+            "phone",
+            CertOptions {
+                issued_at: Some(3),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    Identity::from_pairing(
+        [subkey_seed; 32],
+        cert,
+        &master.control_chain(),
+        "phone",
+        None,
+    )
+    .unwrap()
 }
 
 async fn started(url: &str, id: Identity) -> Client {
@@ -401,12 +416,34 @@ async fn started(url: &str, id: Identity) -> Client {
     c
 }
 
-async fn setup() -> (String, S, Client, Client) {
+struct World {
+    url: String,
+    hub: S,
+    alice: Client,
+    bob: Client,
+    alice_id: Identity,
+    bob_id: Identity,
+}
+
+async fn setup() -> World {
     let (url, hub) = spawn(CAPS.to_vec()).await;
-    let alice = started(&url, Identity::from_seed([1; 32])).await;
-    let bob = started(&url, Identity::from_seed([2; 32])).await;
-    alice.dms().create_conversation(&pk(2)).await.unwrap();
-    (url, hub, alice, bob)
+    let alice_id = new_identity(&url, &hub);
+    let bob_id = new_identity(&url, &hub);
+    let alice = started(&url, alice_id.clone()).await;
+    let bob = started(&url, bob_id.clone()).await;
+    alice
+        .dms()
+        .create_conversation(&bob_id.identity_id())
+        .await
+        .unwrap();
+    World {
+        url,
+        hub,
+        alice,
+        bob,
+        alice_id,
+        bob_id,
+    }
 }
 
 async fn texts(c: &Client) -> Vec<Option<String>> {
@@ -425,30 +462,32 @@ fn s(v: &[&str]) -> Vec<Option<String>> {
 
 #[tokio::test]
 async fn messages_round_trip_out_of_order_and_across_a_ratchet_step() {
-    let (_url, hub, alice, bob) = setup().await;
+    let w = setup().await;
+    let (hub, alice, bob) = (&w.hub, &w.alice, &w.bob);
     alice.dms().send_text("conv1", "one").await.unwrap();
     alice.dms().send_text("conv1", "two").await.unwrap();
     hub.rows.lock().unwrap().reverse();
-    assert_eq!(texts(&bob).await, s(&["two", "one"]));
+    assert_eq!(texts(bob).await, s(&["two", "one"]));
     bob.dms().send_text("conv1", "reply").await.unwrap();
     alice.dms().send_text("conv1", "again").await.unwrap();
-    assert_eq!(texts(&alice).await, s(&["two", "one", "reply", "again"]));
-    assert_eq!(texts(&bob).await, s(&["two", "one", "reply", "again"]));
+    assert_eq!(texts(alice).await, s(&["two", "one", "reply", "again"]));
+    assert_eq!(texts(bob).await, s(&["two", "one", "reply", "again"]));
     let env = &hub.rows.lock().unwrap()[0]["encrypted_envelope"];
     assert_eq!(env["v"], 3);
     assert_eq!(env["slots"].as_array().unwrap().len(), 1);
-    assert_eq!(env["signer_cert"]["master_pubkey"], master_of(1));
+    assert_eq!(env["signer_cert"]["identity_id"], w.alice_id.identity_id());
 }
 
 #[tokio::test]
 async fn every_device_of_both_users_reads_and_writes() {
-    let (url, hub, alice, bob) = setup().await;
+    let w = setup().await;
+    let (hub, alice, bob) = (&w.hub, &w.alice, &w.bob);
     let mut events = alice.devices().subscribe();
     alice.dms().send_text("conv1", "first").await.unwrap();
-    let phone = started(&url, paired(1, 3)).await;
-    let bob_phone = started(&url, paired(2, 4)).await;
-    alice.devices().invalidate(&master_of(1));
-    alice.devices().invalidate(&master_of(2));
+    let phone = started(&w.url, linked(&w.alice_id, 3)).await;
+    let bob_phone = started(&w.url, linked(&w.bob_id, 4)).await;
+    alice.devices().invalidate(&w.alice_id.identity_id());
+    alice.devices().invalidate(&w.bob_id.identity_id());
 
     alice.dms().send_text("conv1", "laptop").await.unwrap();
     bob.dms().send_text("conv1", "bob").await.unwrap();
@@ -459,7 +498,7 @@ async fn every_device_of_both_users_reads_and_writes() {
         .await
         .unwrap();
     let all = ["laptop", "bob", "phone", "bob phone"];
-    for c in [&alice, &bob] {
+    for c in [alice, bob] {
         let mut want = s(&["first"]);
         want.extend(s(&all));
         assert_eq!(texts(c).await, want);
@@ -479,7 +518,6 @@ async fn every_device_of_both_users_reads_and_writes() {
             Err(Error::Dm(DmError::NotForThisDevice))
         ));
     }
-    // Laptop to its peer's two devices and its own phone.
     assert_eq!(
         hub.rows.lock().unwrap()[1]["encrypted_envelope"]["slots"]
             .as_array()
@@ -502,12 +540,13 @@ async fn every_device_of_both_users_reads_and_writes() {
 
 #[tokio::test]
 async fn devices_changed_refreshes_and_seals_again() {
-    let (url, hub, alice, bob) = setup().await;
-    alice.dms().send_text("conv1", "before").await.unwrap();
-    let bob_phone = started(&url, paired(2, 4)).await;
-    let sent = alice.dms().send_text("conv1", "after").await.unwrap();
+    let w = setup().await;
+    w.alice.dms().send_text("conv1", "before").await.unwrap();
+    let bob_phone = started(&w.url, linked(&w.bob_id, 4)).await;
+    let sent = w.alice.dms().send_text("conv1", "after").await.unwrap();
     assert_eq!(sent.devices, 2);
-    let tries = hub
+    let tries = w
+        .hub
         .posts
         .lock()
         .unwrap()
@@ -516,16 +555,16 @@ async fn devices_changed_refreshes_and_seals_again() {
         .count();
     assert_eq!(tries, 2);
     assert_eq!(texts(&bob_phone).await, vec![None, Some("after".into())]);
-    assert_eq!(texts(&bob).await, s(&["before", "after"]));
+    assert_eq!(texts(&w.bob).await, s(&["before", "after"]));
 }
 
 #[tokio::test]
 async fn history_from_pairing_renders_what_was_sealed_before_the_device() {
-    let (url, _hub, alice, bob) = setup().await;
-    bob.dms().send_text("conv1", "old news").await.unwrap();
-    let phone = started(&url, paired(1, 3)).await;
+    let w = setup().await;
+    w.bob.dms().send_text("conv1", "old news").await.unwrap();
+    let phone = started(&w.url, linked(&w.alice_id, 3)).await;
     assert_eq!(texts(&phone).await, vec![None]);
-    let history = alice.dms().export_history(None).await.unwrap();
+    let history = w.alice.dms().export_history(None).await.unwrap();
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].content, "old news");
     assert_eq!(phone.dms().import_history(&history).unwrap(), 1);
@@ -534,56 +573,82 @@ async fn history_from_pairing_renders_what_was_sealed_before_the_device() {
 
 #[tokio::test]
 async fn both_devices_starting_at_once_keep_reading_each_other() {
-    let (_url, _hub, alice, bob) = setup().await;
+    let w = setup().await;
+    let (alice, bob) = (&w.alice, &w.bob);
     alice.dms().send_text("conv1", "a1").await.unwrap();
     bob.dms().send_text("conv1", "b1").await.unwrap();
-    assert_eq!(texts(&alice).await, s(&["a1", "b1"]));
-    assert_eq!(texts(&bob).await, s(&["a1", "b1"]));
+    assert_eq!(texts(alice).await, s(&["a1", "b1"]));
+    assert_eq!(texts(bob).await, s(&["a1", "b1"]));
     alice.dms().send_text("conv1", "a2").await.unwrap();
     bob.dms().send_text("conv1", "b2").await.unwrap();
     alice.dms().send_text("conv1", "a3").await.unwrap();
     let all = s(&["a1", "b1", "a2", "b2", "a3"]);
-    assert_eq!(texts(&bob).await, all);
-    assert_eq!(texts(&alice).await, all);
+    assert_eq!(texts(bob).await, all);
+    assert_eq!(texts(alice).await, all);
 }
 
 #[tokio::test]
 async fn no_device_and_no_answer_both_refuse_and_post_nothing() {
     let (url, hub) = spawn(CAPS.to_vec()).await;
-    let alice = started(&url, Identity::from_seed([1; 32])).await;
-    alice.dms().create_conversation(&pk(2)).await.unwrap();
+    let alice_id = new_identity(&url, &hub);
+    let alice = started(&url, alice_id.clone()).await;
+    let stranger = Identity::create(CreateIdentityOptions::default()).unwrap();
+    alice
+        .dms()
+        .create_conversation(&stranger.identity_id())
+        .await
+        .unwrap();
     let e = alice.dms().send_text("conv1", "secret").await.unwrap_err();
     assert!(matches!(e, Error::RecipientHasNoDevices { .. }), "{e:?}");
 
-    let _bob = started(&url, Identity::from_seed([2; 32])).await;
+    let _bob = started(&url, new_identity(&url, &hub)).await;
     hub.lists_down.store(true, Ordering::SeqCst);
-    alice.devices().invalidate(&master_of(1));
+    alice.devices().invalidate(&alice_id.identity_id());
     let e = alice.dms().send_text("conv1", "secret").await.unwrap_err();
     assert!(matches!(e, Error::Transient { .. }), "{e:?}");
     assert!(hub.posts.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
+async fn a_device_cannot_start_without_a_home_hub_and_none_is_chosen_for_it() {
+    let (url, hub) = spawn(CAPS.to_vec()).await;
+    let id = Identity::create(CreateIdentityOptions::default()).unwrap();
+    let c = Client::connect(&url, id, fast()).await.unwrap();
+    let e = c.devices().start().await.unwrap_err();
+    assert!(matches!(e, Error::NoHomeHub), "{e:?}");
+    assert!(hub.devices.lock().unwrap().is_empty());
+    assert!(hub.designations.lock().unwrap().is_empty());
+}
+
+/// Replaces `who`'s record on the hub with one carrying another DM key.
+fn swap_dh_key(hub: &Hub, who: &Identity, device_of: &Identity, only_signer: bool) -> String {
+    let mut all = hub.devices.lock().unwrap();
+    let rows = all.get_mut(&who.identity_id()).unwrap();
+    let row = rows
+        .iter_mut()
+        .find(|d| !only_signer || d.record.signer_pubkey == device_of.public_key_hex())
+        .unwrap();
+    let r = row.record.clone();
+    row.record = wavvon_sdk::device_keys::build_device_key_record(
+        device_of,
+        r.signer_cert.clone(),
+        &r.device_id,
+        &"11".repeat(32),
+        &r.label,
+        r.issued_at,
+    );
+    r.device_id
+}
+
+#[tokio::test]
 async fn a_known_device_with_another_key_is_left_out_until_accepted() {
-    let (_url, hub, alice, _bob) = setup().await;
+    let w = setup().await;
+    let alice = &w.alice;
     let mut events = alice.devices().subscribe();
     alice.dms().send_text("conv1", "hello").await.unwrap();
-    let bob_master = master_of(2);
-    let device_id = {
-        let mut all = hub.devices.lock().unwrap();
-        let row = &mut all.get_mut(&bob_master).unwrap()[0];
-        let r = row.record.clone();
-        row.record = wavvon_sdk::device_keys::build_device_key_record(
-            &SigningKey::from_bytes(&[2; 32]),
-            r.signer_cert.clone(),
-            &r.device_id,
-            &"11".repeat(32),
-            &r.label,
-            r.issued_at,
-        );
-        r.device_id
-    };
-    alice.devices().invalidate(&bob_master);
+    let bob_identity = w.bob_id.identity_id();
+    let device_id = swap_dh_key(&w.hub, &w.bob_id, &w.bob_id, false);
+    alice.devices().invalidate(&bob_identity);
     let e = alice.dms().send_text("conv1", "x").await.unwrap_err();
     assert!(matches!(e, Error::RecipientHasNoDevices { .. }), "{e:?}");
     let mut changed = false;
@@ -595,7 +660,7 @@ async fn a_known_device_with_another_key_is_left_out_until_accepted() {
     assert!(changed);
     alice
         .dms()
-        .accept_device_key(&bob_master, &device_id)
+        .accept_device_key(&bob_identity, &device_id)
         .unwrap();
     assert_eq!(
         alice.dms().send_text("conv1", "y").await.unwrap().devices,
@@ -605,37 +670,20 @@ async fn a_known_device_with_another_key_is_left_out_until_accepted() {
 
 #[tokio::test]
 async fn a_blocked_device_of_two_is_named_and_the_other_still_reads() {
-    let (url, hub, alice, _bob) = setup().await;
-    let bob_phone = started(&url, paired(2, 4)).await;
-    alice.dms().send_text("conv1", "hello").await.unwrap();
-    let bob_master = master_of(2);
-    let blocked = {
-        let mut all = hub.devices.lock().unwrap();
-        let row = all
-            .get_mut(&bob_master)
-            .unwrap()
-            .iter_mut()
-            .find(|d| d.record.signer_pubkey == pk(2))
-            .unwrap();
-        let r = row.record.clone();
-        row.record = wavvon_sdk::device_keys::build_device_key_record(
-            &SigningKey::from_bytes(&[2; 32]),
-            r.signer_cert.clone(),
-            &r.device_id,
-            &"11".repeat(32),
-            &r.label,
-            r.issued_at,
-        );
-        r.device_id
-    };
-    alice.devices().invalidate(&bob_master);
-    let sent = alice
+    let w = setup().await;
+    let bob_phone = started(&w.url, linked(&w.bob_id, 4)).await;
+    w.alice.dms().send_text("conv1", "hello").await.unwrap();
+    let bob_identity = w.bob_id.identity_id();
+    let blocked = swap_dh_key(&w.hub, &w.bob_id, &w.bob_id, true);
+    w.alice.devices().invalidate(&bob_identity);
+    let sent = w
+        .alice
         .dms()
         .send_text("conv1", "to the phone")
         .await
         .unwrap();
     assert_eq!(sent.devices, 1);
-    let last = hub.posts.lock().unwrap().last().unwrap().clone();
+    let last = w.hub.posts.lock().unwrap().last().unwrap().clone();
     assert_eq!(last["left_out_devices"], json!([blocked]));
     assert!(!last["encrypted_envelope"]["slots"]
         .as_array()
@@ -646,50 +694,154 @@ async fn a_blocked_device_of_two_is_named_and_the_other_still_reads() {
 }
 
 #[tokio::test]
-async fn another_master_blocks_the_conversation_until_accepted() {
-    let (url, hub) = spawn(CAPS.to_vec()).await;
-    let store: Arc<dyn StateStore> = Arc::new(MemoryStore::default());
-    let alice = Client::connect(
-        &url,
-        Identity::from_seed([1; 32]),
-        ConnectOptions {
-            store: Some(store.clone()),
-            ..fast()
-        },
-    )
-    .await
-    .unwrap();
-    alice.devices().start().await.unwrap();
-    let _bob = started(&url, Identity::from_seed([2; 32])).await;
-    alice.dms().create_conversation(&pk(2)).await.unwrap();
+async fn a_transfer_moves_the_pin_and_two_transfers_block_the_conversation_until_accepted() {
+    let w = setup().await;
+    let (alice, hub) = (&w.alice, &w.hub);
+    let bob_identity = w.bob_id.identity_id();
     alice.dms().send_text("conv1", "hello").await.unwrap();
-    // Pin another master for Bob, as if his devices had changed hands.
-    store
-        .put(&format!("master/{}", pk(2)), "ff".repeat(32).as_bytes())
+
+    let d1 = linked(&w.bob_id, 5);
+    let d2 = linked(&w.bob_id, 6);
+    let transfer = |d: &Identity| {
+        let candidate = d.offer_controller_candidate().unwrap();
+        let record = w
+            .bob_id
+            .sign_transfer(&candidate, &[], &[], Some(10))
+            .unwrap();
+        let mut chain = w.bob_id.control_chain();
+        chain.push(record);
+        chain
+    };
+    let (chain_a, chain_b) = (transfer(&d1), transfer(&d2));
+
+    let mut events = alice.devices().subscribe();
+    hub.chains
+        .lock()
+        .unwrap()
+        .insert(bob_identity.clone(), chain_a);
+    alice.devices().invalidate(&bob_identity);
+    alice
+        .dms()
+        .send_text("conv1", "after a transfer")
+        .await
         .unwrap();
-    alice.devices().invalidate(&master_of(2));
+    let mut moved = false;
+    while let Ok(e) = events.try_recv() {
+        if let DeviceEvent::IdentityChanged {
+            own: false,
+            sequence: 1,
+            ..
+        } = e
+        {
+            moved = true;
+        }
+    }
+    assert!(moved);
+
+    hub.chains
+        .lock()
+        .unwrap()
+        .insert(bob_identity.clone(), chain_b);
+    alice.devices().invalidate(&bob_identity);
     let e = alice.dms().send_text("conv1", "x").await.unwrap_err();
-    assert!(matches!(e, Error::MasterChanged { .. }), "{e:?}");
+    assert!(matches!(e, Error::IdentityConflict { .. }), "{e:?}");
     let c = alice.dms().conversation("conv1").await.unwrap();
-    assert!(alice.dms().peer_master_changed(&c).await.is_some());
-    alice.dms().accept_master(&pk(2)).await.unwrap();
+    assert!(alice.dms().peer_identity_conflict(&c).await.is_some());
+    alice
+        .dms()
+        .accept_identity_head(&bob_identity)
+        .await
+        .unwrap();
     alice.dms().send_text("conv1", "y").await.unwrap();
-    assert_eq!(hub.rows.lock().unwrap().len(), 2);
+    assert_eq!(hub.rows.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn a_chain_below_the_pin_is_refused_and_flagged_behind() {
+    let w = setup().await;
+    let (alice, hub) = (&w.alice, &w.hub);
+    let bob_identity = w.bob_id.identity_id();
+    let genesis = w.bob_id.control_chain();
+    let d1 = linked(&w.bob_id, 5);
+    let candidate = d1.offer_controller_candidate().unwrap();
+    let record = w
+        .bob_id
+        .sign_transfer(&candidate, &[], &[], Some(10))
+        .unwrap();
+    let mut advanced = genesis.clone();
+    advanced.push(record);
+    hub.chains
+        .lock()
+        .unwrap()
+        .insert(bob_identity.clone(), advanced);
+    alice.devices().invalidate(&bob_identity);
+    alice
+        .dms()
+        .send_text("conv1", "pins the transfer")
+        .await
+        .unwrap();
+
+    let mut events = alice.devices().subscribe();
+    hub.chains
+        .lock()
+        .unwrap()
+        .insert(bob_identity.clone(), genesis);
+    alice.devices().invalidate(&bob_identity);
+    let list = alice
+        .devices()
+        .list(&bob_identity, &ListOptions::fresh())
+        .await
+        .unwrap();
+    assert_eq!(list.chain.sequence(), 1, "the pinned chain is kept");
+    let mut behind = false;
+    while let Ok(e) = events.try_recv() {
+        if matches!(
+            e,
+            DeviceEvent::ControlBehind {
+                served_sequence: 0,
+                ..
+            }
+        ) {
+            behind = true;
+        }
+    }
+    assert!(behind);
 }
 
 #[tokio::test]
 async fn an_envelope_its_sender_did_not_sign_is_that_messages_error() {
-    let (_url, hub, alice, bob) = setup().await;
-    alice.dms().send_text("conv1", "hello").await.unwrap();
+    let w = setup().await;
+    w.alice.dms().send_text("conv1", "hello").await.unwrap();
     {
-        let mut rows = hub.rows.lock().unwrap();
+        let mut rows = w.hub.rows.lock().unwrap();
         let ct = rows[0]["encrypted_envelope"]["body_ct_hex"]
             .as_str()
             .unwrap()
             .to_string();
         rows[0]["encrypted_envelope"]["body_ct_hex"] = json!(format!("00{}", &ct[2..]));
     }
-    let m = bob
+    let m = w
+        .bob
+        .dms()
+        .messages("conv1", &Default::default())
+        .await
+        .unwrap();
+    assert!(matches!(
+        m[0].content,
+        Err(Error::Dm(DmError::NotSignedBySender))
+    ));
+}
+
+#[tokio::test]
+async fn a_cert_of_another_identity_is_not_the_senders() {
+    let w = setup().await;
+    w.alice.dms().send_text("conv1", "hello").await.unwrap();
+    {
+        let mut rows = w.hub.rows.lock().unwrap();
+        rows[0]["encrypted_envelope"]["signer_cert"]["identity_id"] = json!("ee".repeat(32));
+    }
+    let m = w
+        .bob
         .dms()
         .messages("conv1", &Default::default())
         .await
@@ -722,32 +874,54 @@ async fn plaintext_is_explicit_and_signed() {
 }
 
 #[tokio::test]
-async fn publishes_with_the_default_idle_setting_and_changes_it() {
-    let (_url, hub, alice, _bob) = setup().await;
-    let devices = alice.devices();
-    let own = devices.own_key().unwrap();
-    let row = |h: &Hub| {
-        h.devices.lock().unwrap()[&master_of(1)]
+async fn the_master_signs_the_default_idle_limit_of_a_new_device_and_changes_it() {
+    let w = setup().await;
+    let phone = started(&w.url, linked(&w.alice_id, 3)).await;
+    let phone_id = phone.devices().own_key().unwrap().device_id;
+    let alice_identity = w.alice_id.identity_id();
+    let row = |h: &Hub, id: &str| {
+        h.devices.lock().unwrap()[&alice_identity]
             .iter()
-            .find(|r| r.record.device_id == own.device_id)
+            .find(|r| r.record.device_id == id)
             .cloned()
             .unwrap()
     };
-    assert_eq!(row(&hub).idle_policy.unwrap().max_idle_days, 90);
-    assert_eq!(row(&hub).last_seen_at, 2);
-    assert_eq!(devices.idle_days(None).await.unwrap(), 90);
-    devices.set_idle_days(30, None).await.unwrap();
-    let p = row(&hub).idle_policy.unwrap();
+    let devices = w.alice.devices();
+    devices
+        .list(&alice_identity, &ListOptions::fresh())
+        .await
+        .unwrap();
+    assert_eq!(
+        row(&w.hub, &phone_id).idle_policy.unwrap().max_idle_days,
+        90
+    );
+    assert_eq!(row(&w.hub, &phone_id).last_seen_at, 2);
+    assert_eq!(devices.idle_days(Some(&phone_id)).await.unwrap(), 90);
+    devices.set_idle_days(&phone_id, 30).await.unwrap();
+    let p = row(&w.hub, &phone_id).idle_policy.unwrap();
     assert_eq!((p.max_idle_days, p.sequence), (30, 2));
-    assert_eq!(devices.idle_days(None).await.unwrap(), 30);
+    assert_eq!(devices.idle_days(Some(&phone_id)).await.unwrap(), 30);
+    let laptop = devices.own_key().unwrap().device_id;
+    assert!(
+        devices.set_idle_days(&laptop, 30).await.is_err(),
+        "the master device is exempt"
+    );
+    let e = phone
+        .devices()
+        .set_idle_days(&phone_id, 7)
+        .await
+        .unwrap_err();
+    assert!(matches!(e, Error::NotMaster(_)), "{e:?}");
 }
 
 #[tokio::test]
-async fn a_detached_device_gives_itself_up_and_a_paired_one_must_relink() {
-    let (url, hub, alice, _bob) = setup().await;
+async fn a_detached_device_gives_itself_up_and_a_linked_one_must_relink() {
+    let w = setup().await;
+    let alice = &w.alice;
+    let identity = w.alice_id.identity_id();
     let before = alice.devices().own_key().unwrap();
     let detach = |id: &str| {
-        for r in hub.devices.lock().unwrap().get_mut(&master_of(1)).unwrap() {
+        for r in w.hub.devices.lock().unwrap().get_mut(&identity).unwrap() {
             if r.record.device_id == id {
                 r.detached_at = Some(5);
             }
@@ -771,7 +945,7 @@ async fn a_detached_device_gives_itself_up_and_a_paired_one_must_relink() {
         before.device_id
     );
 
-    let phone = started(&url, paired(1, 3)).await;
+    let phone = started(&w.url, linked(&w.alice_id, 3)).await;
     detach(&phone.devices().own_key().unwrap().device_id);
     let e = phone.devices().seen().await.unwrap_err();
     assert!(
@@ -787,32 +961,33 @@ async fn a_detached_device_gives_itself_up_and_a_paired_one_must_relink() {
 }
 
 #[tokio::test]
-async fn the_phrase_retires_another_device_and_a_paired_device_cannot() {
-    let (url, _hub, alice, _bob) = setup().await;
-    let phone = started(&url, paired(1, 3)).await;
+async fn the_master_retires_another_device_and_a_linked_device_cannot() {
+    let w = setup().await;
+    let phone = started(&w.url, linked(&w.alice_id, 3)).await;
     let phone_id = phone.devices().own_key().unwrap().device_id;
-    alice.devices().retire(Some(&phone_id)).await.unwrap();
-    let list = alice
+    w.alice.devices().retire(Some(&phone_id)).await.unwrap();
+    let list = w
+        .alice
         .devices()
-        .list(&master_of(1), &ListOptions::fresh())
+        .list(&w.alice_id.identity_id(), &ListOptions::fresh())
         .await
         .unwrap();
     assert!(!list.devices.iter().any(|d| d.record.device_id == phone_id));
     assert!(list.retired.contains(&phone_id));
-    let laptop = alice.devices().own_key().unwrap().device_id;
+    let laptop = w.alice.devices().own_key().unwrap().device_id;
     assert!(phone.devices().retire(Some(&laptop)).await.is_err());
 }
 
 #[tokio::test]
 async fn dm_devices_changed_reads_the_list_again() {
-    let (url, _hub, alice, _bob) = setup().await;
-    alice.dms().send_text("conv1", "hi").await.unwrap();
-    let mut events = alice.devices().subscribe();
-    let _bob_phone = started(&url, paired(2, 4)).await;
-    alice
+    let w = setup().await;
+    w.alice.dms().send_text("conv1", "hi").await.unwrap();
+    let mut events = w.alice.devices().subscribe();
+    let _bob_phone = started(&w.url, linked(&w.bob_id, 4)).await;
+    w.alice
         .devices()
         .handle_event(&wavvon_sdk::Event::DmDevicesChanged {
-            master: master_of(2),
+            master: w.bob_id.identity_id(),
         })
         .await;
     let mut seen = (false, false);

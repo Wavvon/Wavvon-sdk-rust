@@ -177,6 +177,18 @@ fn fixtures() -> Vec<(Value, &'static str)> {
             "DmDevicesChanged",
         ),
         (
+            json!({"type":"identity_control_changed","identity_id":PK,"sequence":2}),
+            "IdentityControlChanged",
+        ),
+        (
+            json!({"type":"identity_recovery_requested","identity_id":PK,"request_id":"r","request_hash":"aa","running_hub":"https://h","device_label":"phone","opened_at":1,"wait_ends_at":99}),
+            "IdentityRecoveryRequested",
+        ),
+        (
+            json!({"type":"recovery_approval_requested","friend_id":PK,"identity_id":PK,"request_id":"r","request_hash":"aa","factor_id":"f","salt":"bb","running_hub_url":"https://h","device_label":"phone","opened_at":1}),
+            "RecoveryApprovalRequested",
+        ),
+        (
             json!({"type":"voice_move","target_channel_id":"t","target_channel_name":"Lounge","source_channel_id":null,"event_id":null,"auto":false}),
             "VoiceMove",
         ),
@@ -286,7 +298,7 @@ fn fixtures() -> Vec<(Value, &'static str)> {
 #[test]
 fn every_frame_decodes_to_its_own_variant() {
     let all = fixtures();
-    assert!(all.len() >= 67, "one fixture per frame type");
+    assert!(all.len() >= 70, "one fixture per frame type");
     let mut types = std::collections::BTreeSet::new();
     for (frame, variant) in all {
         types.insert(frame["type"].as_str().unwrap().to_string());
@@ -299,7 +311,7 @@ fn every_frame_decodes_to_its_own_variant() {
             "{frame} decoded as {dbg}, wanted {variant}"
         );
     }
-    assert_eq!(types.len(), 67);
+    assert_eq!(types.len(), 70);
 }
 
 #[test]
@@ -477,6 +489,7 @@ fn client_messages_serialize_as_the_hub_reads_them() {
             ClientMessage::VoiceJoin {
                 channel_id: s("c"),
                 device_record: None,
+                device_chain: None,
             },
             json!({"type":"voice_join","channel_id":"c"}),
         ),

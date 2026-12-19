@@ -1,51 +1,42 @@
-//! The home hub designation: the hubs an identity named as home, signed by its
-//! master (home-hub.md, "The designation"). The hub takes a designation with
-//! no session, but only for a master it has met.
+//! The home hub designation: the hubs the user (or the program's operator)
+//! named as home, signed by the controller key (home-hub.md). Nothing here
+//! designates a hub by itself: the master calls [`publish_home_hubs`].
 
-use ed25519_dalek::{Signer, SigningKey};
 use reqwest::Method;
 use serde_json::Value;
+use wavvon_identity::ControlChain;
 
 use crate::client::encode;
+use crate::control::{get_control_chain, post_control_chain, to_every_hub, FanOut};
 use crate::error::{Error, Result};
 use crate::hub_http::{hub_base, hub_call, HubCallOptions};
-use crate::master::{master_seed_from_entropy, public_key_of};
+use crate::identity::Identity;
 
 pub use wavvon_identity::HomeHubList;
 
-/// A master-signed `HomeHubList` ready to publish (`home_hub_list` vector).
-/// `sequence` is strictly increasing; a consumer rejects a lower one than it
-/// has seen.
-pub fn build_home_hub_list(
-    master_seed: &[u8; 32],
-    hubs: Vec<String>,
-    issued_at: u64,
-    sequence: u64,
-) -> HomeHubList {
-    let master_pubkey = public_key_of(master_seed);
-    let bytes = HomeHubList::signing_bytes(&master_pubkey, &hubs, issued_at, sequence);
-    HomeHubList {
-        master_pubkey,
-        hubs,
-        issued_at,
-        sequence,
-        signature: hex::encode(SigningKey::from_bytes(master_seed).sign(&bytes).to_bytes()),
-    }
+/// The hash a control record carries to keep this list alive across a transfer.
+pub fn home_hub_list_hash(list: &HomeHubList) -> Result<String> {
+    list.record_hash()
+        .map_err(|e| Error::ControlChain(e.to_string()))
 }
 
-pub fn verify_home_hub_list(list: &HomeHubList) -> bool {
-    list.verify().is_ok()
+/// Signed by the controller of its era, and live at the chain's head (signed
+/// in its era, or carried).
+pub fn verify_home_hub_list(list: &HomeHubList, chain: &ControlChain) -> bool {
+    chain.verify_home_hub_list(list).is_ok()
 }
 
-/// The designation `hub` holds for a master, or `None` when it holds none
-/// (404). A list that is not signed by the master it was asked for is an
-/// `Error::Status` carrying the hub's status: the hub is not trusted with it.
+/// The list `hub` holds for an identity, or `None` when it holds none (404).
+/// It is checked against `chain` (or the chain the same hub serves): a list
+/// that is not live under it is an `Error::Status` carrying the hub's status;
+/// the hub is not trusted with it.
 pub async fn get_home_hub_designation(
     hub: &str,
-    master_pubkey: &str,
+    identity_id: &str,
+    chain: Option<&ControlChain>,
     opts: &HubCallOptions,
 ) -> Result<Option<HomeHubList>> {
-    let path = format!("/identity/{}/designation", encode(master_pubkey));
+    let path = format!("/identity/{}/designation", encode(identity_id));
     let resp = hub_call(hub, Method::GET, &path, None, &[404], opts).await?;
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
@@ -55,48 +46,120 @@ pub async fn get_home_hub_designation(
         .json()
         .await
         .map_err(|e| Error::Decode(e.to_string()))?;
-    if list.master_pubkey != master_pubkey || !verify_home_hub_list(&list) {
+    let fetched;
+    let chain = match chain {
+        Some(c) => Some(c),
+        None => {
+            fetched = get_control_chain(hub, identity_id, opts).await?;
+            fetched.as_ref()
+        }
+    };
+    if list.identity_id != identity_id || !chain.is_some_and(|c| verify_home_hub_list(&list, c)) {
         return Err(Error::Status {
             status,
-            body: "the designation is not signed by the master it was asked for".into(),
+            body: "the home hub list is not live under the identity's control chain".into(),
         });
     }
     Ok(Some(list))
 }
 
-/// Publishes a master-signed `HomeHubList` to one hub.
+/// Publishes a signed `HomeHubList` to one hub. The hub must hold the
+/// identity's chain (409 otherwise) and have met it (403).
 pub async fn put_home_hub_designation(
     hub: &str,
     list: &HomeHubList,
     opts: &HubCallOptions,
 ) -> Result<()> {
-    let path = format!("/identity/{}/designation", encode(&list.master_pubkey));
+    let path = format!("/identity/{}/designation", encode(&list.identity_id));
     let body: Value = serde_json::to_value(list).map_err(|e| Error::Request(e.to_string()))?;
     hub_call(hub, Method::POST, &path, Some(&body), &[], opts)
         .await
         .map(|_| ())
 }
 
-/// The first hub an account signs in to becomes its home hub: personal state
-/// (the prefs blob, the DM inbox) needs a published list to live in. A no-op
-/// once a designation exists, including a deliberately emptied one, so it never
-/// overrides the user's choice. Needs the entropy the master derives from, so a
-/// paired device (which holds a subkey only) cannot call it. Returns the list it
-/// published, or `None` when one already existed.
-pub async fn ensure_home_hub_designation(
-    hub: &str,
-    entropy: &[u8; 32],
-    now: u64,
+/// The newest home hub list any of `hubs` holds for the identity, verified
+/// against `chain`; `None` when none holds one. A hub that cannot be read is
+/// skipped; when none answered at all this is the last error.
+pub async fn read_home_hubs(
+    hubs: &[String],
+    chain: &ControlChain,
     opts: &HubCallOptions,
 ) -> Result<Option<HomeHubList>> {
-    let master_seed = master_seed_from_entropy(entropy)?;
-    if get_home_hub_designation(hub, &public_key_of(&master_seed), opts)
-        .await?
-        .is_some()
-    {
-        return Ok(None);
+    let mut best: Option<HomeHubList> = None;
+    let mut answered = false;
+    let mut last = None;
+    for hub in hubs {
+        match get_home_hub_designation(hub, chain.identity_id(), Some(chain), opts).await {
+            Ok(list) => {
+                answered = true;
+                if let Some(l) = list {
+                    if best.as_ref().is_none_or(|b| l.sequence > b.sequence) {
+                        best = Some(l);
+                    }
+                }
+            }
+            Err(e) => last = Some(e),
+        }
     }
-    let list = build_home_hub_list(&master_seed, vec![hub_base(hub)?], now, 1);
-    put_home_hub_designation(hub, &list, opts).await?;
-    Ok(Some(list))
+    match (answered, last) {
+        (false, Some(e)) => Err(e),
+        _ => Ok(best),
+    }
+}
+
+#[derive(Debug)]
+pub struct PublishHomeHubs {
+    pub list: HomeHubList,
+    pub fan_out: FanOut,
+}
+
+/// The master signs the home hub list the user (or the program's operator)
+/// chose and writes it to every hub in it, after the chain, which a hub needs
+/// to check the signature. Each hub must have met the identity (signed in
+/// once). An existing recovery policy names the home hubs too: re-sign it
+/// after changing the list, or the hubs refuse it. `previous` are hubs that
+/// held the old list, read for the sequence.
+pub async fn publish_home_hubs(
+    identity: &Identity,
+    hubs: &[String],
+    previous: &[String],
+    opts: &HubCallOptions,
+) -> Result<PublishHomeHubs> {
+    let mut urls: Vec<String> = Vec::new();
+    for h in hubs {
+        let u = hub_base(h)?;
+        if !urls.contains(&u) {
+            urls.push(u);
+        }
+    }
+    if urls.is_empty() {
+        return Err(Error::Request("name at least one home hub".into()));
+    }
+    let chain = identity
+        .chain()
+        .ok_or_else(|| Error::Request("a bare key has no identity".into()))?;
+    let mut read_from = urls.clone();
+    for p in previous {
+        let u = hub_base(p)?;
+        if !read_from.contains(&u) {
+            read_from.push(u);
+        }
+    }
+    let current = read_home_hubs(&read_from, &chain, opts)
+        .await
+        .ok()
+        .flatten();
+    let list =
+        identity.sign_home_hub_list(urls.clone(), current.map_or(0, |l| l.sequence) + 1, None)?;
+    let records = identity.control_chain();
+    let id = identity.identity_id();
+    let fan_out = to_every_hub(&urls, |hub| {
+        let (records, id, list) = (records.clone(), id.clone(), list.clone());
+        async move {
+            post_control_chain(&hub, &id, &records, opts).await?;
+            put_home_hub_designation(&hub, &list, opts).await
+        }
+    })
+    .await;
+    Ok(PublishHomeHubs { list, fan_out })
 }

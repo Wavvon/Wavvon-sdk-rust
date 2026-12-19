@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use wavvon_identity::dm as crypto;
 use wavvon_identity::{
     federated_plaintext_dm_signing_bytes, federated_plaintext_dm_v2_signing_bytes,
-    verify_signature, DmEnvelopeV3, DmSlot,
+    verify_signature, ControlChain, DmEnvelopeV3, DmSlot,
 };
 
 use crate::client::{encode, Client};
@@ -133,8 +133,6 @@ pub struct Sent {
 #[derive(Clone, Debug)]
 pub struct Via {
     pub hub_url: String,
-    /// Their master key, when known.
-    pub master_pubkey: Option<String>,
 }
 
 /// What [`Client::dms`] leaves to the program; see [`Dms::new`].
@@ -327,14 +325,16 @@ impl DrSession {
 // ---------------------------------------------------------------------------
 
 /// Whether `sender` (the member the hub names) signed this envelope: directly,
-/// or through a cert whose master signature is valid and whose subkey signed
-/// the envelope. Returns the signing key and the cert's master. The hub
-/// checked too; a program does not rely on that.
+/// or through a cert live under `chain` (the sender's chain, as pinned)
+/// whose subkey signed the envelope. Returns the signing key. Which device
+/// signed is the caller's check. The hub checked too; a program does not rely
+/// on that.
 fn verify_envelope(
     conv: &str,
     env: &DmEnvelopeV3,
     sender: &str,
-) -> std::result::Result<(String, Option<String>), DmError> {
+    chain: Option<&ControlChain>,
+) -> std::result::Result<String, DmError> {
     if env.v != 3 {
         return Err(DmError::Malformed("not an envelope v3".into()));
     }
@@ -342,18 +342,19 @@ fn verify_envelope(
         return Err(DmError::NotSignedBySender);
     }
     let sig = hex::decode(&env.signature_hex).map_err(|_| DmError::NotSignedBySender)?;
-    let (signer, master) = match &env.signer_cert {
-        None => (sender.to_string(), None),
+    let signer = match &env.signer_cert {
+        None => sender.to_string(),
         Some(cert) => {
-            if cert.verify().is_err() {
+            let chain = chain.ok_or(DmError::UnknownChain)?;
+            if cert.identity_id != sender || chain.verify_cert(cert).is_err() {
                 return Err(DmError::NotSignedBySender);
             }
-            (cert.subkey_pubkey.clone(), Some(cert.master_pubkey.clone()))
+            cert.subkey_pubkey.clone()
         }
     };
     verify_signature(&signer, &env.to_signing_bytes(), &sig)
         .map_err(|_| DmError::NotSignedBySender)?;
-    Ok((signer, master))
+    Ok(signer)
 }
 
 fn is_direct(c: &Conversation) -> bool {
@@ -368,7 +369,10 @@ fn parse_plaintext(bytes: &[u8]) -> std::result::Result<DmPlaintext, DmError> {
 pub(crate) fn per_message(e: &Error) -> bool {
     matches!(
         e,
-        Error::Dm(_) | Error::RecipientHasNoDevices { .. } | Error::MasterChanged { .. }
+        Error::Dm(_)
+            | Error::RecipientHasNoDevices { .. }
+            | Error::IdentityConflict { .. }
+            | Error::ControlRollback { .. }
     )
 }
 
@@ -501,7 +505,7 @@ impl Dms {
     }
 
     /// [`Dms::create_conversation`] for a person on another hub: where to
-    /// reach them and, when known, their master key (pinned).
+    /// reach them. `member` is their identity id.
     pub async fn create_conversation_via(&self, member: &str, via: &Via) -> Result<Conversation> {
         self.create(member, Some(via)).await
     }
@@ -510,17 +514,13 @@ impl Dms {
         let mut body = json!({ "members": [member] });
         if let Some(via) = via {
             body["member_hubs"] = json!({ member: via.hub_url });
-            if let Some(master) = &via.master_pubkey {
-                body["member_masters"] = json!({ member: master });
-            }
         }
         let c = self
             .client
             .json(Method::POST, "/conversations", &[], Some(&body), true)
             .await?;
         if let Some(via) = via {
-            self.devices
-                .remember_peer(member, Some(&via.hub_url), via.master_pubkey.as_deref())?;
+            self.devices.remember_peer(member, Some(&via.hub_url))?;
         }
         Ok(c)
     }
@@ -543,26 +543,27 @@ impl Dms {
         }
     }
 
-    /// `Some` when the conversation is blocked because the peer's master
-    /// changed (the whole-conversation warning). A failed lookup is not a
-    /// change: sending checks again and refuses then.
-    pub async fn peer_master_changed(&self, c: &Conversation) -> Option<Error> {
+    /// `Some` when the conversation is blocked by an identity conflict (two
+    /// transfers of the peer's identity: the whole-conversation warning). A
+    /// failed lookup is not a conflict: sending checks again and refuses then.
+    pub async fn peer_identity_conflict(&self, c: &Conversation) -> Option<Error> {
         let me = self.me();
         let peer = c.members.iter().find(|m| **m != me)?;
         match self.devices.list(peer, &ListOptions::default()).await {
-            Err(e @ Error::MasterChanged { .. }) => Some(e),
+            Err(e @ Error::IdentityConflict { .. }) => Some(e),
             _ => None,
         }
     }
 
-    /// The user checked with `pubkey` and accepts the master its devices now name.
-    pub async fn accept_master(&self, pubkey: &str) -> Result<()> {
-        self.devices.accept_master(pubkey).await
+    /// The user checked with the peer out of band and accepts the identity
+    /// chain served now.
+    pub async fn accept_identity_head(&self, identity_id: &str) -> Result<()> {
+        self.devices.accept_identity_head(identity_id).await
     }
 
     /// The user checked and accepts the new key of one known device.
-    pub fn accept_device_key(&self, master: &str, device_id: &str) -> Result<()> {
-        self.devices.accept_device_key(master, device_id)
+    pub fn accept_device_key(&self, identity_id: &str, device_id: &str) -> Result<()> {
+        self.devices.accept_device_key(identity_id, device_id)
     }
 
     // ---- send ----
@@ -574,7 +575,7 @@ impl Dms {
     /// Seals the message once and wraps its key for every live device of the
     /// peer and of this program's other devices, then sends. A
     /// `devices_changed` answer refreshes the lists and seals again. Fails
-    /// with `RecipientHasNoDevices`, `MasterChanged` or a hub error (a
+    /// with `RecipientHasNoDevices`, `IdentityConflict` or a hub error (a
     /// transient lookup failure included) rather than ever sending in the clear.
     pub async fn send(&self, conv: &str, message: &DmPlaintext) -> Result<Sent> {
         self.client.require("dms.devices")?;
@@ -587,13 +588,13 @@ impl Dms {
         let peer = self.peer_of(&c, &me)?;
         self.drop_legacy(conv)?;
         let plaintext = serde_json::to_vec(message).map_err(|e| Error::Request(e.to_string()))?;
-        let cert = self.devices.own_cert().await?;
-        let own_master = self.devices.own_master();
+        let cert = self.devices.own_cert()?;
+        let own_identity = self.devices.own_identity()?;
         let mut message_id = new_uuid();
         let mut fresh = false;
         for _ in 0..SEND_ATTEMPTS {
             let opts = ListOptions { hub: None, fresh };
-            let mine = self.devices.list(&own_master, &opts).await?;
+            let mine = self.devices.list(&own_identity, &opts).await?;
             let theirs = self.devices.list(&peer, &opts).await?;
             let mut env = {
                 let _guard = self.shared.lock.lock().await;
@@ -1051,14 +1052,16 @@ impl Dms {
         if env.message_id != row.id {
             return Err(DmError::NotSignedBySender.into());
         }
-        let (signer, cert_master) = verify_envelope(conv, &env, &row.sender)?;
+        let sender_chain = match &env.signer_cert {
+            Some(_) => Some(self.sender_chain(&row.sender, me).await?),
+            None => None,
+        };
+        let signer = verify_envelope(conv, &env, &row.sender, sender_chain.as_ref())?;
         let own = self.devices.own_key()?;
         if row.sender == me && env.sender_device_id == own.device_id {
             return Err(DmError::NotForThisDevice.into());
         }
-        let sender_dh = self
-            .sender_device(&row.sender, me, &env, &signer, cert_master.as_deref())
-            .await?;
+        let sender_dh = self.sender_device(&row.sender, me, &env, &signer).await?;
         let slot = env
             .slots
             .iter()
@@ -1083,40 +1086,56 @@ impl Dms {
         Ok(parse_plaintext(&bytes)?)
     }
 
-    /// The sending device's DM key: a device of the master pinned for the
-    /// sender, whose record is signed by the key that signed the envelope, and
-    /// not one whose key changed. One that has left the list since is read
-    /// from its pin.
+    /// The sender's chain as pinned (refreshed through its device list), to
+    /// check an envelope's cert against.
+    async fn sender_chain(&self, sender: &str, me: &str) -> Result<ControlChain> {
+        let id = if sender == me {
+            self.devices.own_identity()?
+        } else {
+            sender.to_string()
+        };
+        match self.devices.list(&id, &ListOptions::default()).await {
+            Ok(l) => return Ok(l.chain),
+            Err(Error::IdentityConflict { .. }) => return Err(DmError::IdentityConflict.into()),
+            Err(Error::RecipientHasNoDevices { .. } | Error::ControlRollback { .. }) => {}
+            Err(e) => return Err(e),
+        }
+        self.devices
+            .pinned_chain(&id)?
+            .ok_or_else(|| DmError::UnknownDevice.into())
+    }
+
+    /// The sending device's DM key: a device of the sender's identity, whose
+    /// record is signed by the key that signed the envelope, and not one
+    /// whose key changed. One that has left the list since is read from its pin.
     async fn sender_device(
         &self,
         sender: &str,
         me: &str,
         env: &DmEnvelopeV3,
         signer: &str,
-        cert_master: Option<&str>,
     ) -> Result<String> {
-        let own_master = self.devices.own_master();
-        let who = if sender == me {
-            own_master.clone()
+        let identity_id = if sender == me {
+            self.devices.own_identity()?
         } else {
             sender.to_string()
         };
-        let list = match self.devices.list(&who, &ListOptions::default()).await {
+        let list = match self
+            .devices
+            .list(&identity_id, &ListOptions::default())
+            .await
+        {
             Ok(l) => Some(l),
-            Err(Error::MasterChanged { .. }) => return Err(DmError::MasterChanged.into()),
+            Err(Error::IdentityConflict { .. }) => return Err(DmError::IdentityConflict.into()),
             Err(Error::RecipientHasNoDevices { .. }) => None,
             Err(e) => return Err(e),
         };
-        let master = match &list {
-            Some(l) => l.master.clone(),
-            None if sender == me => own_master,
-            None => match self.store().get(&format!("master/{sender}"))? {
-                Some(m) => String::from_utf8_lossy(&m).into_owned(),
-                None => return Err(DmError::UnknownDevice.into()),
-            },
-        };
-        if cert_master.is_some_and(|m| m != master) {
-            return Err(DmError::MasterChanged.into());
+        if env
+            .signer_cert
+            .as_ref()
+            .is_some_and(|c| c.identity_id != identity_id)
+        {
+            return Err(DmError::NotSignedBySender.into());
         }
         if let Some(live) = list.as_ref().and_then(|l| {
             l.devices
@@ -1139,7 +1158,9 @@ impl Dms {
                     .find(|d| d.record.device_id == env.sender_device_id)
             })
             .map(|d| d.record.clone());
-        let pin = self.devices.pinned_device(&master, &env.sender_device_id)?;
+        let pin = self
+            .devices
+            .pinned_device(&identity_id, &env.sender_device_id)?;
         if let Some(g) = gone {
             if pin.as_ref().is_none_or(|p| p.dh == g.dh_pubkey_hex) && g.signer_pubkey == signer {
                 return Ok(g.dh_pubkey_hex);

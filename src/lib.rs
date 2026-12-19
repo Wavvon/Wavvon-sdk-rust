@@ -12,6 +12,7 @@ pub mod backup;
 pub mod caps;
 mod client;
 pub mod connection_stats;
+pub mod control;
 pub mod device_keys;
 pub mod devices;
 pub mod directory;
@@ -27,12 +28,12 @@ pub mod generated;
 pub mod history;
 pub mod home_hub;
 pub mod hub_http;
+pub mod identity;
+pub mod identity_control;
 pub mod identity_wire;
-pub mod master;
 pub mod media;
 pub mod pager;
 pub mod pairing;
-pub mod phrase;
 pub mod pow;
 pub mod prefs_blob;
 pub mod recovery;
@@ -53,13 +54,26 @@ pub use client::{
     EventSender, EventStream, EventsOptions, HubResponse, RotationHook, SessionHook, SocketState,
 };
 pub use connection_stats::RttStats;
-pub use device_keys::{DeviceEvent, DeviceList, DeviceOptions, Devices, ListOptions};
+pub use control::{
+    compare_chains, get_control_chain, get_control_records, post_control_chain, read_control_chain,
+    to_every_hub, ChainVerdict, ControlAnswer, ControlSource, FanOut, ReadControlChain,
+};
+pub use device_keys::{ControlMove, DeviceEvent, DeviceList, DeviceOptions, Devices, ListOptions};
 pub use directory::{publish_listing, unpublish_listing, Contact, Listing};
 pub use dm::{DmMessage, DmPlaintext, Dms, DmsOptions, Sent, Via};
 pub use error::{BackupError, DmError, Error, PairingError, Result};
 pub use events::{ClientMessage, Event, HubEvent};
 pub use history::HistoryMessage;
+pub use home_hub::{publish_home_hubs, read_home_hubs, PublishHomeHubs};
 pub use hub_http::{hub_info, HubCallOptions, PublicClient};
+pub use identity::{
+    CertOptions, ChainChange, CreateIdentityOptions, IdentityKeyFile, RecoveryPolicyBody,
+    IDENTITY_KEYS_FORMAT,
+};
+pub use identity_control::{
+    controller_candidates, live_state, offer_to_become_master, refresh_control, transfer_control,
+    LiveState, RefreshControl, Transferred,
+};
 pub use pow::SecurityProof;
 pub use rotation::HubKeyRotation;
 pub use session::AuthSession;

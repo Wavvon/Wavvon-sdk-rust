@@ -63,11 +63,11 @@ pub struct ConnectOptions {
     /// The HTTP client to use, so a program keeps its own proxy, roots or timeouts.
     pub http: Option<reqwest::Client>,
     pub retry: RetryPolicy,
-    /// Where this install's device DM key, the master and device pins, the
+    /// Where this install's device DM key, the identity and device pins, the
     /// DM ratchet sessions and read plaintext live. In memory when unset, so
     /// the program is a new device on every start (see [`StateStore`]).
     pub store: Option<Arc<dyn StateStore>>,
-    /// This device's name and default idle setting ([`crate::Devices`]).
+    /// This device's name ([`crate::Devices`]).
     pub device: crate::device_keys::DeviceOptions,
 }
 
@@ -76,8 +76,8 @@ pub struct ConnectOptions {
 pub struct CertificationContext {
     /// The key `/auth/verify` presents: the device key for a paired device.
     pub public_key: String,
-    /// The master a paired device belongs to, else the key itself. Certificates are issued to it.
-    pub master_public_key: String,
+    /// The identity a device belongs to, else the key itself. Certificates are issued to it.
+    pub identity_id: String,
     /// The origin the login goes to (the hub, or its farm).
     pub auth_url: String,
 }
@@ -346,7 +346,8 @@ impl Client {
         Ok(client)
     }
 
-    pub(crate) fn identity(&self) -> &Identity {
+    /// The identity this client logs in with.
+    pub fn identity(&self) -> &Identity {
         &self.inner.identity
     }
 
@@ -375,8 +376,8 @@ impl Client {
         self.inner.identity.public_key_hex()
     }
 
-    /// The identity the hub attributes this session to: for a paired device the
-    /// master's key, not `public_key()`. `None` only if no session exists.
+    /// The identity the hub attributes this session to: for a device of a controlled
+    /// identity the identity id, not `public_key()`. `None` only if no session exists.
     pub fn canonical_pubkey(&self) -> Option<String> {
         self.session().map(|s| s.canonical_pubkey)
     }
@@ -873,7 +874,7 @@ impl Client {
             certifications.extend(
                 (provider.0)(CertificationContext {
                     public_key: pubkey.clone(),
-                    master_public_key: identity.master_public_key_hex(),
+                    identity_id: identity.identity_id(),
                     auth_url: auth_base.clone(),
                 })
                 .await,
@@ -919,7 +920,11 @@ impl Client {
                 body["security_level"] = json!(p.level);
             }
             if let Some(cert) = identity.subkey_cert() {
-                body["subkey_cert"] = to_value(cert)?;
+                body["subkey_cert"] = to_value(&cert)?;
+                let chain = identity.control_chain();
+                if !chain.is_empty() {
+                    body["control_chain"] = to_value(&chain)?;
+                }
             }
             if let Some(t) = &self.inner.challenge_token {
                 body["challenge_token"] = json!(t);
