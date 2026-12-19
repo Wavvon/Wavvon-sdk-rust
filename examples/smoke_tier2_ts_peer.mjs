@@ -2,24 +2,29 @@
 // to be run by hand: the Rust example spawns it.
 //
 //   WAVVON_SMOKE_HUB, WAVVON_SMOKE_TS_SDK (path to @wavvon/sdk dist/index.js),
-//   PEER_SEED (this peer's seed, hex), PEER_OTHER (the Rust side's public key)
+//   PEER_OTHER (the Rust side's identity id)
 //
-// Prints READY once its device key is published, waits for the Rust side's
+// Makes its own identity and names the hub as its home hub. Prints
+// `READY <identity id>` once its device key is published, waits for the Rust side's
 // conversation, reads it and answers, then opens a conversation of its own.
 
 import { pathToFileURL } from "node:url";
 
 const sdk = await import(pathToFileURL(process.env.WAVVON_SMOKE_TS_SDK).href);
-const { WavvonClient } = sdk;
+const { IdentityKeys, WavvonClient, publishHomeHubs } = sdk;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const text = (m) => m.content?.content ?? `ERR(${m.error?.kind ?? ""} ${m.error?.message})`;
 
-const client = new WavvonClient({ hubUrl: process.env.WAVVON_SMOKE_HUB, seed: process.env.PEER_SEED });
+const hubUrl = process.env.WAVVON_SMOKE_HUB;
+const keys = await IdentityKeys.create({ deviceLabel: "smoke TS peer" });
+const client = new WavvonClient({ hubUrl, identity: keys });
 await client.login();
+const published = await publishHomeHubs(keys, [hubUrl.replace(/\/+$/, "")]);
+if (published.accepted.length !== 1) throw new Error("the hub did not take the home hub list");
 await client.devices().start();
 const dms = client.dms();
 const other = process.env.PEER_OTHER;
-console.log("READY");
+console.log(`READY ${keys.identityId}`);
 
 let conv;
 for (let i = 0; i < 120 && !conv; i++) {

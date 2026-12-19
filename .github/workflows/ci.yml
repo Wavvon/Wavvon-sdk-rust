@@ -7,7 +7,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  WIRE_VECTORS_REF: 9d1842ff4655acef55dacfe6e4aef1b316314e26
+  WIRE_VECTORS_REF: e079a4bcd31cb0a13e2631899c6a719dcb27c126
 
 jobs:
   check:

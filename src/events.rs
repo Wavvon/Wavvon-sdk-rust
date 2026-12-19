@@ -95,6 +95,10 @@ pub struct VoiceParticipantInfo {
     /// key. Absent for a keyless join (nothing is wrapped to it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_record: Option<wavvon_identity::DeviceKeyRecord>,
+    /// The control chain presented with `device_record`; peers check the
+    /// record against it and their pin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_chain: Option<Vec<wavvon_identity::ControlRecord>>,
     #[serde(default)]
     pub display_name: Option<String>,
     #[serde(default)]
@@ -115,6 +119,10 @@ pub struct VoiceRosterEntry {
     pub public_key: String,
     #[serde(default)]
     pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_record: Option<wavvon_identity::DeviceKeyRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_chain: Option<Vec<wavvon_identity::ControlRecord>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -231,10 +239,45 @@ pub enum Event {
         sender_name: Option<String>,
         typing: bool,
     },
-    /// A device of `master` was added, retired or detached: its list is
+    /// A device of an identity was added, retired or detached: its list is
     /// fetched again ([`Devices::handle_event`](crate::Devices::handle_event)).
+    /// `master` is the identity id (the hub keeps the old field name).
     #[serde(rename = "dm_devices_changed")]
     DmDevicesChanged { master: String },
+    /// The identity's control chain moved (a transfer, a recovery or a new
+    /// controller): re-read it from the home hubs
+    /// ([`refresh_control`](crate::refresh_control)). Sent to the identity's
+    /// own sessions.
+    #[serde(rename = "identity_control_changed")]
+    IdentityControlChanged { identity_id: String, sequence: u64 },
+    /// A recovery request exists for this identity: the master shows Cancel, a
+    /// linked device shows the request and who can cancel it.
+    #[serde(rename = "identity_recovery_requested")]
+    IdentityRecoveryRequested {
+        identity_id: String,
+        request_id: String,
+        request_hash: String,
+        running_hub: String,
+        device_label: String,
+        opened_at: u64,
+        #[serde(default)]
+        wait_ends_at: Option<u64>,
+    },
+    /// This member is a recovery guardian of `identity_id` and a request needs
+    /// their approval. A hint: fetch the request from the running hub first
+    /// ([`approve_as_friend`](crate::approve_as_friend)).
+    #[serde(rename = "recovery_approval_requested")]
+    RecoveryApprovalRequested {
+        friend_id: String,
+        identity_id: String,
+        request_id: String,
+        request_hash: String,
+        factor_id: String,
+        salt: String,
+        running_hub_url: String,
+        device_label: String,
+        opened_at: u64,
+    },
     #[serde(rename = "dm_member_changed")]
     DmMemberChanged {
         conversation_id: String,
@@ -645,6 +688,9 @@ pub enum ClientMessage {
         channel_id: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         device_record: Option<wavvon_identity::DeviceKeyRecord>,
+        /// The control chain the record verifies under.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        device_chain: Option<Vec<wavvon_identity::ControlRecord>>,
     },
     #[serde(rename = "voice_leave")]
     VoiceLeave { channel_id: String },

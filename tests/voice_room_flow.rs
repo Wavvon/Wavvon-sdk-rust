@@ -15,14 +15,12 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
-use wavvon_identity::DeviceKeyRecord;
+use wavvon_identity::{ControlChain, DeviceKeyRecord};
 use wavvon_sdk::error::VoiceError;
 use wavvon_sdk::events::{ClientMessage, WhisperTarget};
-use wavvon_sdk::identity_wire::{build_subkey_cert, SubkeyCertSpec};
-use wavvon_sdk::master::master_seed_from_entropy;
 use wavvon_sdk::retry::RetryPolicy;
 use wavvon_sdk::voice::VoiceOptions;
-use wavvon_sdk::{Client, ConnectOptions, Error, EventsOptions, Identity};
+use wavvon_sdk::{Client, ConnectOptions, CreateIdentityOptions, Error, EventsOptions, Identity};
 
 #[derive(Default)]
 struct Hub {
@@ -34,6 +32,8 @@ struct Hub {
     ws_frames: Mutex<Vec<Value>>,
     records: Mutex<HashMap<String, DeviceKeyRecord>>,
     deny_kick: bool,
+    designation: Mutex<Option<Value>>,
+    chain: Mutex<Option<ControlChain>>,
 }
 
 type S = Arc<Hub>;
@@ -55,8 +55,12 @@ async fn verify(State(h): State<S>, Json(b): Json<Value>) -> Json<Value> {
     Json(json!({ "token": "tok" }))
 }
 
-async fn designation() -> StatusCode {
-    StatusCode::NOT_FOUND
+async fn designation(State(h): State<S>) -> Response {
+    use axum::response::IntoResponse;
+    match h.designation.lock().unwrap().clone() {
+        Some(v) => Json(v).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 async fn ok() -> StatusCode {
@@ -69,7 +73,8 @@ async fn put_keys(
     Json(b): Json<Value>,
 ) -> StatusCode {
     let record: DeviceKeyRecord = serde_json::from_value(b["record"].clone()).unwrap();
-    if record.verify().is_err() || record.master_pubkey != master {
+    let chain = h.chain.lock().unwrap().clone().unwrap();
+    if record.verify(&chain).is_err() || record.identity_id != master {
         return StatusCode::BAD_REQUEST;
     }
     note(&h, format!("PUT device-keys {master}"));
@@ -219,6 +224,25 @@ async fn connect(url: &str) -> Client {
         .unwrap()
 }
 
+/// A controlled identity whose home hub is `url`, published on the fake hub.
+fn controlled(url: &str, h: &Hub) -> Identity {
+    let id = Identity::create(CreateIdentityOptions {
+        device_label: "laptop".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    let list = id
+        .sign_home_hub_list(vec![url.to_string()], 1, Some(2))
+        .unwrap();
+    *h.designation.lock().unwrap() = Some(serde_json::to_value(list).unwrap());
+    *h.chain.lock().unwrap() = id.chain();
+    id
+}
+
+async fn connect_as(url: &str, id: Identity) -> Client {
+    Client::connect(url, id, fast()).await.unwrap()
+}
+
 fn calls(h: &Hub) -> Vec<String> {
     h.calls.lock().unwrap().clone()
 }
@@ -307,7 +331,8 @@ async fn alliance_pair(home_caps: &[&'static str], owner_caps: &[&'static str]) 
     let (owner_url, owner) = spawn(hub(owner_caps, &owner_key)).await;
     let (home_url, home) = spawn(hub(home_caps, &"ab".repeat(32))).await;
     *home.owner.lock().unwrap() = Some((owner_url, owner_key));
-    (connect(&home_url).await, home, owner)
+    let id = controlled(&home_url, &home);
+    (connect_as(&home_url, id).await, home, owner)
 }
 
 #[tokio::test]
@@ -329,7 +354,7 @@ async fn alliance_voice_logs_in_on_the_owner_with_the_grant_and_joins_there() {
         matches!(&e, Error::Voice(VoiceError::Refused(m)) if m == "no room"),
         "{e:?}"
     );
-    let master = master_of(5);
+    let master = client.identity().identity_id();
     // The record goes to the home hub; the owning hub only sees it in the join.
     assert_eq!(
         calls(&home),
@@ -397,7 +422,9 @@ async fn voice_rides_a_lent_stream_and_the_hub_sees_the_join_on_it() {
         "voice.devicekeys",
     ];
     let (url, h) = spawn(hub(&caps, &"ab".repeat(32))).await;
-    let c = connect(&url).await;
+    let id = controlled(&url, &h);
+    let iid = id.identity_id();
+    let c = connect_as(&url, id).await;
     let stream = c.events(EventsOptions::default());
     stream.when_open(Duration::from_secs(5)).await.unwrap();
     let e = c
@@ -408,11 +435,7 @@ async fn voice_rides_a_lent_stream_and_the_hub_sees_the_join_on_it() {
     assert!(matches!(&e, Error::Voice(VoiceError::Refused(_))), "{e:?}");
     let frames = h.ws_frames.lock().unwrap().clone();
     assert_eq!(frames.len(), 1);
-    assert_join(&frames[0], "ch1", &h.records.lock().unwrap()[&master_of(5)]);
-}
-
-fn master_of(seed: u8) -> String {
-    wavvon_sdk::master::public_key_of(&master_seed_from_entropy(&[seed; 32]).unwrap())
+    assert_join(&frames[0], "ch1", &h.records.lock().unwrap()[&iid]);
 }
 
 fn assert_join(frame: &Value, channel: &str, published: &DeviceKeyRecord) {
@@ -420,6 +443,9 @@ fn assert_join(frame: &Value, channel: &str, published: &DeviceKeyRecord) {
     assert_eq!(frame["channel_id"], channel);
     let sent: DeviceKeyRecord = serde_json::from_value(frame["device_record"].clone()).unwrap();
     assert_eq!(&sent, published, "the join carries the published record");
+    let chain: Vec<wavvon_identity::ControlRecord> =
+        serde_json::from_value(frame["device_chain"].clone()).unwrap();
+    assert_eq!(chain[0].identity_id, published.identity_id);
 }
 
 #[tokio::test]
@@ -434,7 +460,7 @@ async fn voice_needs_device_keys_on_the_hub() {
 }
 
 #[tokio::test]
-async fn a_paired_device_joins_with_its_own_record_under_its_master() {
+async fn a_controlled_identity_joins_with_its_record_and_chain_under_its_identity_id() {
     let caps = [
         "channels.voice",
         "voice.webrtc",
@@ -442,22 +468,31 @@ async fn a_paired_device_joins_with_its_own_record_under_its_master() {
         "voice.devicekeys",
     ];
     let (url, h) = spawn(hub(&caps, &"ab".repeat(32))).await;
-    let sub = Identity::from_seed([2; 32]).public_key_hex();
-    let cert = build_subkey_cert(
-        &master_seed_from_entropy(&[1; 32]).unwrap(),
-        SubkeyCertSpec {
-            subkey_pubkey: sub.clone(),
-            issued_at: 1,
-            ..Default::default()
-        },
-    );
-    let id = Identity::device([2; 32], cert).unwrap();
-    let client = Client::connect(&url, id, fast()).await.unwrap();
+    let id = controlled(&url, &h);
+    let iid = id.identity_id();
+    let sub = id.public_key_hex();
+    let client = connect_as(&url, id).await;
     let e = client.join_voice("ch1").await.err().unwrap();
     assert!(matches!(&e, Error::Voice(VoiceError::Refused(_))), "{e:?}");
-    let master = master_of(1);
-    assert_eq!(calls(&h), [format!("PUT device-keys {master}")]);
-    let record = h.records.lock().unwrap()[&master].clone();
+    assert_eq!(calls(&h), [format!("PUT device-keys {iid}")]);
+    let record = h.records.lock().unwrap()[&iid].clone();
     assert_eq!(record.signer_pubkey, sub);
     assert_join(&h.ws_frames.lock().unwrap()[0], "ch1", &record);
+}
+
+#[tokio::test]
+async fn voice_without_a_home_hub_fails_instead_of_designating_one() {
+    let caps = [
+        "channels.voice",
+        "voice.webrtc",
+        "dms.devices",
+        "voice.devicekeys",
+    ];
+    let (url, h) = spawn(hub(&caps, &"ab".repeat(32))).await;
+    let id = Identity::create(CreateIdentityOptions::default()).unwrap();
+    let client = connect_as(&url, id).await;
+    let e = client.join_voice("ch1").await.err().unwrap();
+    assert!(matches!(e, Error::NoHomeHub), "{e:?}");
+    assert!(calls(&h).is_empty());
+    assert!(h.ws_frames.lock().unwrap().is_empty());
 }

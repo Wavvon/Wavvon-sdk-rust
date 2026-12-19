@@ -38,15 +38,39 @@ pub enum Error {
     /// one left out because its key changed). Never sent in the clear instead.
     #[error("{pubkey} has no device a message can be sealed to")]
     RecipientHasNoDevices { pubkey: String },
-    /// The devices of `pubkey` belong to another master than the one pinned
-    /// for it: the whole conversation is blocked until the program accepts it
-    /// ([`Devices::accept_master`](crate::Devices::accept_master)).
-    #[error("the devices of {pubkey} belong to {fetched}, not the pinned master {pinned}")]
-    MasterChanged {
-        pubkey: String,
-        pinned: String,
-        fetched: String,
+    /// A control chain that does not verify, or a record that does not
+    /// extend one.
+    #[error("control chain: {0}")]
+    ControlChain(String),
+    /// A hub served a chain whose head is below the one this program has
+    /// seen: the hub is behind or hiding newer records. Refused.
+    #[error("{} served control sequence {served_sequence} for {identity_id}, below the {pinned_sequence} already seen", hub_url.as_deref().unwrap_or("a hub"))]
+    ControlRollback {
+        identity_id: String,
+        pinned_sequence: u64,
+        served_sequence: u64,
+        hub_url: Option<String>,
     },
+    /// Two transfers extend the same head of an identity: possible only with
+    /// a stolen controller key. The conversation is blocked until the program
+    /// accepts the head ([`Devices::accept_identity_head`](crate::Devices::accept_identity_head)).
+    #[error("two control records extend the same head of {identity_id}: an identity conflict")]
+    IdentityConflict {
+        identity_id: String,
+        pinned_head: String,
+        fetched_head: String,
+    },
+    /// This device is not the master: only the master signs certs, unlinks,
+    /// the home hub list, the recovery policy, transfers and cancels.
+    #[error("only the master device can {0}")]
+    NotMaster(String),
+    /// The identity has no home hub yet: DMs, linking a device, synced
+    /// preferences and recovery wait for one.
+    #[error("Choose a home hub first: this identity has none")]
+    NoHomeHub,
+    /// A program identity has one device and no recovery.
+    #[error("a program identity has one device and no recovery: it cannot {0}")]
+    ProgramIdentity(String),
     /// This device was unlinked (for going unused, or retired by another
     /// device). Its DM key is deleted. A paired device must be linked again
     /// (`must_relink`); an install that holds the phrase publishes a new
@@ -103,9 +127,12 @@ pub enum DmError {
     /// the program accepts it.
     #[error("the sending device's key changed since it was pinned")]
     DeviceBlocked,
-    /// The sender's devices belong to another master than the one pinned.
-    #[error("the sender's master changed")]
-    MasterChanged,
+    /// Two transfers of the sender's identity: blocked until accepted.
+    #[error("the sender's identity is in conflict")]
+    IdentityConflict,
+    /// No chain is known for the sender, so its cert cannot be checked.
+    #[error("the sender's control chain is not known")]
+    UnknownChain,
     /// The device lists kept changing while sending.
     #[error("the device lists kept changing while sending")]
     DevicesChanged,
@@ -165,8 +192,10 @@ pub enum AuthError {
     BadSeed,
     #[error("the subkey cert names a different device key")]
     CertNotForThisKey,
-    #[error("the subkey cert's master signature does not verify")]
+    #[error("the subkey cert is not signed by its era's controller")]
     CertSignatureInvalid,
+    #[error("the control chain does not verify, or is for another identity")]
+    BadChain,
 }
 
 /// Why a webhook delivery was not accepted.

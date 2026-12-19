@@ -220,9 +220,13 @@ struct Core {
     devices: Devices,
     /// This device's record, sent with every join.
     record: DeviceKeyRecord,
+    /// The control chain sent with the record, so peers can verify it.
+    chain: Vec<wavvon_identity::ControlRecord>,
     secret: [u8; 32],
     /// The record each participant joined with, by pubkey.
     records: Mutex<HashMap<String, DeviceKeyRecord>>,
+    /// The chain each participant presented with its record, by pubkey.
+    chains: Mutex<HashMap<String, Vec<wavvon_identity::ControlRecord>>>,
     /// Checked records, by `pubkey/device_id`: the peer's device DM key, or why it is skipped.
     checked: Mutex<HashMap<String, std::result::Result<[u8; 32], String>>>,
     /// Bundles and key requests that came before the record they need.
@@ -285,6 +289,7 @@ impl Client {
         // Without a record nobody wraps a voice key to this program and it
         // cannot unwrap theirs: it would be deaf and mute.
         let devices = self.devices();
+        let chain = devices.own_chain()?.records().to_vec();
         let record = devices.ensure_published().await?;
         let secret = devices.own_secret()?;
         // A socket of its own: the hub ties the room to the connection, so
@@ -308,8 +313,10 @@ impl Client {
             cmd,
             devices,
             record,
+            chain,
             secret,
             records: Mutex::new(HashMap::new()),
+            chains: Mutex::new(HashMap::new()),
             checked: Mutex::new(HashMap::new()),
             waiting: Mutex::new(HashMap::new()),
             #[cfg(feature = "voice-pcm")]
@@ -441,6 +448,7 @@ async fn establish(
         .send(ClientMessage::VoiceJoin {
             channel_id: channel_id.to_string(),
             device_record: Some(core.record.clone()),
+            device_chain: Some(core.chain.clone()),
         })
         .await?;
     let joined = step(async {
@@ -487,9 +495,14 @@ async fn establish(
     {
         let mut records = lock(&core.records);
         records.clear();
+        let mut chains = lock(&core.chains);
+        chains.clear();
         for p in &joined.participants {
             if let Some(r) = &p.device_record {
                 records.insert(p.public_key.clone(), r.clone());
+                if let Some(c) = &p.device_chain {
+                    chains.insert(p.public_key.clone(), c.clone());
+                }
             }
         }
         lock(&core.checked).clear();
@@ -604,7 +617,7 @@ impl Core {
     }
 
     /// The DM key of the device `pubkey` joined with, after its record is
-    /// verified against the master pinned for `pubkey` and the key pinned for
+    /// verified against the chain pinned for `pubkey` and the key pinned for
     /// that device. `None` when it joined without one (or its join is not
     /// seen yet); `Err` says why the peer is skipped.
     fn device_key(
@@ -624,13 +637,20 @@ impl Core {
         if let Some(hit) = lock(&self.checked).get(&tag) {
             return Ok(Some(hit.clone()));
         }
-        let out = match self.devices.check_presented(pubkey, &rec) {
+        let chain = lock(&self.chains).get(pubkey).cloned();
+        let out = match self.devices.check_presented(&rec, chain.as_deref()) {
             Ok(true) => hex::decode(&rec.dh_pubkey_hex)
                 .ok()
                 .and_then(|b| <[u8; 32]>::try_from(b).ok())
                 .ok_or_else(|| "the device key is not 32 bytes".to_string()),
             Ok(false) => Err("the device's key changed since it was pinned".to_string()),
-            Err(e @ (Error::MasterChanged { .. } | Error::Crypto(_))) => Err(e.to_string()),
+            Err(
+                e @ (Error::IdentityConflict { .. }
+                | Error::ControlRollback { .. }
+                | Error::RecipientHasNoDevices { .. }
+                | Error::ControlChain(_)
+                | Error::Crypto(_)),
+            ) => Err(e.to_string()),
             Err(e) => return Err(e),
         };
         lock(&self.checked).insert(tag, out.clone());
@@ -857,6 +877,11 @@ fn handle_event(core: &Arc<Core>, ev: Event) {
         } if ours(&channel_id) => {
             if let Some(rec) = &info.device_record {
                 lock(&core.records).insert(info.public_key.clone(), rec.clone());
+                match &info.device_chain {
+                    Some(c) => lock(&core.chains).insert(info.public_key.clone(), c.clone()),
+                    None => lock(&core.chains).remove(&info.public_key),
+                };
+                lock(&core.checked).retain(|k, _| !k.starts_with(&format!("{}/", info.public_key)));
                 let pending = lock(&core.waiting)
                     .remove(&info.public_key)
                     .unwrap_or_default();
@@ -903,6 +928,7 @@ fn handle_event(core: &Arc<Core>, ev: Event) {
                 }
                 st.remote.retain(|(pk, _), _| *pk != left);
                 lock(&core.records).remove(&left);
+                lock(&core.chains).remove(&left);
                 lock(&core.waiting).remove(&left);
                 // Whoever left kept the key: a new one for the rest.
                 let mut key = [0u8; 32];

@@ -163,20 +163,23 @@ with (`voice.devicekeys`); a participant whose device key changed is skipped wit
 
 ```rust
 client.devices().start().await?;           // on connect: publish the device key, report it seen, every 24 h after
+                                           // (needs a controlled identity and a home hub the master named: NoHomeHub otherwise)
 let dms = client.dms();
 let conv = dms.create_conversation(&peer).await?;
-dms.send_text(&conv.id, "hello").await?;   // RecipientHasNoDevices / MasterChanged, never plaintext
+dms.send_text(&conv.id, "hello").await?;   // RecipientHasNoDevices / IdentityConflict, never plaintext
 for m in dms.poll(&conv.id).await? { /* m.content is per message */ }
 ```
 
 Every linked device of both users reads and writes every conversation: a message is sealed once and its key wrapped
-for each live device (envelope v3). Pass each event to `client.devices().handle_event(&ev)` so `dm_devices_changed`
-drops the cached list; a send the hub answers with `devices_changed` is sealed again by itself.
+for each live device (envelope v3). Conversations name people by identity id. Pass each event to
+`client.devices().handle_event(&ev)` so `dm_devices_changed` and `identity_control_changed` drop the cached list; a send the hub answers with `devices_changed` is sealed again by itself.
 `client.devices().subscribe()` carries the notices: a new device of a known person (`DeviceAdded`), a known device with
-another key (`DeviceKeyChanged`, that device is left out until `Dms::accept_device_key`), a different master
-(`MasterChanged`, the conversation is blocked until `Dms::accept_master`), and this device detached for inactivity
-(`DeviceDetached`; a paired device must be linked again). `Devices::set_idle_days` sets the idle setting (7, 30, 90,
-180, 365 or 0 for never; default 90).
+another key (`DeviceKeyChanged`, that device is left out until `Dms::accept_device_key`), the identity's control chain
+moving (`IdentityChanged`: a transfer is silent for a contact, a recovery is a notice), two transfers of one head
+(`IdentityConflict`, the conversation is blocked until `Dms::accept_identity_head`), a hub serving a chain below the
+pin (`ControlBehind`), and this device detached for inactivity (`DeviceDetached`; a linked device must be linked
+again). Every peer chain is pinned (id, sequence, head) and never allowed to go back. The master sets the idle
+setting with `Devices::set_idle_days` (7, 30, 90, 180, 365 or 0 for never; default 90; the master device is exempt).
 
 A message sealed before a device was linked has no slot for it (`DmError::NotForThisDevice`), unless history came over
 at pairing: `Dms::export_history` on the old device into `ApprovePairing::history`, `Dms::import_history` with
@@ -200,32 +203,48 @@ verify_dispatch(&client.hub_public_key(), &headers, raw_body_bytes, unix_now())?
 Pass the hub key *you* trust (`Client::hub_public_key`), not the one in the request: a signature checked against a key
 the sender names proves nothing. Verify the raw bytes before parsing. The 300 s window is enforced.
 
-## Devices, pairing, recovery, backup (tier 2)
+## Identity control, devices, pairing, recovery, backup (tier 2)
 
-On top of `wavvon-identity`, mirroring the TypeScript SDK. Calls that carry no session take an explicit hub URL and a
-`HubCallOptions`; the one that needs a session (`devices::register_device_cert`, `ensure_self_device_cert`) takes the
-`Client`, and the hub accepts a cert only for the session's own key.
+On top of `wavvon-identity`, mirroring the TypeScript SDK. An identity id is the genesis public key; a hash-linked
+control chain says which controller key acts (the master device holds it), and a linked device holds a subkey plus a
+cert the master signed. Everything the controller signs is checked against the chain here, never against a key a hub
+supplies. **Nothing is chosen for the user**: the SDK never designates a home hub, makes a master or starts a recovery by
+itself; the program calls the explicit method. Calls that carry no session take an explicit hub URL and a
+`HubCallOptions`; the ones that need a session (`devices::register_device_cert`, guardian setup) take the `Client`.
 
-- `master`: master seed and pubkey from entropy, prefs-blob key.
-- `identity_wire`: build and verify subkey certs, revocations, pairing offers and claims, recovery proofs.
-- `devices`: list and register certs, list, post and sign revocations.
+- `Identity`: the login type. `Identity::from_seed` is a bare key (tier 1 bots). `Identity::create` /
+  `create_program`, `load`, `from_pairing`, `from_recovery` make a controlled one (a cheap-clone handle; clones see a
+  chain adopted by any of them); `to_json` / `on_change` persist it (the file holds secrets). Master-only signers return
+  `Error::NotMaster` on a linked device.
+- `control`: read, publish and compare chains (`read_control_chain` across hubs, the fork rule, `ControlRollback`,
+  `IdentityConflict`). `identity_control`: `refresh_control`, `offer_to_become_master`, `controller_candidates`,
+  `transfer_control`.
+- `identity_wire`: verify subkey certs, revocations, pairing offers and claims against a chain.
+- `devices`: list and register certs, list and post revocations, `revoke_device` (the master unlinks a device).
+- `home_hub`: read the master-signed designation, `publish_home_hubs` (master only, to every hub).
 - `pairing`: both sides of a pairing, with an optional message history sealed for the new device. The new device ends
-  in a `PairedDevice` whose `identity()` is `Identity::device(seed, cert)`.
-- `recovery`: contacts (session), rotation requests and attestations (no session).
-- `home_hub`: build, sign, read and publish the home hub designation; `ensure_home_hub_designation` makes the first hub home and never overrides a choice.
-- `prefs_blob`: derive, encrypt, sign, push and pull the prefs blob. `PrefsBlobSync` pulls the highest verified version from any home hub, pushes to all of them and recovers from a lost version race; a paired device reads with the handed-over key (`PrefsBlobSync::read_only`) and cannot write. `pull` returns `Ok(None)` only when at least one target answered without a readable blob; when none answered it is `Error::Transient`. Fields the SDK does not know are carried forward.
-- `backup`, `archive`, `phrase`, `ecies`: the `.wavvon-backup` and archive envelopes (Argon2id is heavy: call from
-  `spawn_blocking`), the 24-word phrase, the key wrap.
+  in a `PairedDevice` whose `identity` is ready to log in.
+- `recovery`: the guardian recovery flow (identity-recovery-guardians.md): `start_recovery` on the new device, proofs
+  (phrase, authenticator app, passkey, friend, hub admin), `RecoveryAttempt::complete`, `cancel_recovery` and
+  `publish_recovery_policy` on the master, `accept_guardian_role` / `approve_as_friend` on a friend. Typed frames:
+  `IdentityRecoveryRequested`, `RecoveryApprovalRequested`, `IdentityControlChanged`.
+- `prefs_blob`: encrypt, sign, push and pull the prefs blob. Any linked device reads and writes it with the blob key the
+  master made and pairing handed over (`PrefsBlobSync`); it pulls the highest verified version from any home hub, pushes
+  to all of them and recovers from a lost version race. `pull` returns `Ok(None)` only when at least one target answered
+  without a readable blob; when none answered it is `Error::Transient`. Fields the SDK does not know are carried forward.
+- `backup`, `archive`, `ecies`: the `.wavvon-backup` (identity id, label, home hubs) and archive envelopes (Argon2id is
+  heavy: call from `spawn_blocking`), the key wrap.
 
 ## Conformance
 
 `tests/conformance.rs` asserts the tier-1 vectors (`auth_challenge`, `webhook_delivery_hub`,
-`webhook_delivery_outgoing`) from `wire-vectors.json`, owned by Wavvon-server
+`webhook_delivery_outgoing`) and the identity-control ones (the chain, certs, home hub list, revocation, pairing, retire,
+recovery policy, cancel, phrase proof, guardian acceptance) from `wire-vectors.json`, owned by Wavvon-server
 (`crates/identity/wire-vectors.json`). It reads `WAVVON_WIRE_VECTORS`, else
 `../../server/crates/identity/wire-vectors.json`. A missing file fails when `CI` is set and prints a loud skip otherwise.
 
 Pin: the CI workflow fetches the vectors at `WIRE_VECTORS_REF` (`.github/workflows/ci.yml`), currently Wavvon-server
-`9d1842ff4655acef55dacfe6e4aef1b316314e26`; bump it in the PR that takes new vectors. The generated REST code is pinned to the Wavvon-docs commit in `src/generated/SPEC_COMMIT`.
+`e079a4bcd31cb0a13e2631899c6a719dcb27c126`; bump it in the PR that takes new vectors. The generated REST code is pinned to the Wavvon-docs commit in `src/generated/SPEC_COMMIT`.
 
 ## Regenerating the REST client
 

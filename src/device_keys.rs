@@ -1,59 +1,50 @@
-//! Multi-device DM keys (multi-device-dms.md): this install's own random
-//! X25519 device key, its publication on every home hub, use reports, the
-//! idle setting, and everyone's device lists, verified here so a hub can hide
-//! a device but never add one. The pins and the notices they raise live here
-//! too; [`Dms`](crate::Dms) and voice seal to what this hands them.
+//! Multi-device DM keys (multi-device-dms.md, identity-control.md §6 and §8):
+//! this install's own random X25519 device key, its publication on every home
+//! hub, use reports, the idle setting, and everyone's device lists, verified
+//! here against the identity's control chain so a hub can hide a device but
+//! never add one. Every chain is pinned (id, sequence, head) and never allowed
+//! to go back. The pins and the notices they raise live here too;
+//! [`Dms`](crate::Dms) and voice seal to what this hands them.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use ed25519_dalek::{Signer as _, SigningKey};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
 use wavvon_identity::{
-    DeviceIdlePolicy, DeviceKeyRecord, DeviceKeyRetirement, HomeHubList, RevocationEntry,
-    SubkeyCert,
+    ControlChain, ControlKind, ControlRecord, DeviceIdlePolicy, DeviceKeyRecord,
+    DeviceKeyRetirement, RevocationEntry, SubkeyCert,
 };
 
 use crate::client::{encode, Client};
-use crate::devices::{list_device_certs, post_device_revocation, register_device_cert};
+use crate::control::{chain_of, compare_chains, to_every_hub, ChainVerdict};
+use crate::devices::post_device_revocation;
 use crate::error::{Error, Result};
-use crate::home_hub::{build_home_hub_list, get_home_hub_designation, put_home_hub_designation};
+use crate::home_hub::get_home_hub_designation;
 use crate::hub_http::{hub_call, HubCallOptions};
-use crate::identity_wire::{build_revocation, build_subkey_cert, SubkeyCertSpec};
-use crate::master::public_key_of;
+use crate::identity::{unix_now, Identity};
 use crate::retry::RetryPolicy;
 use crate::store::{get_json, put_json, StateStore};
 
 /// The idle settings a user picks from, in days; 0 is never.
 pub const IDLE_DAY_CHOICES: [u32; 6] = [7, 30, 90, 180, 365, 0];
-/// What a newly published device carries.
+/// What a newly linked device carries when the user chose nothing.
 pub const DEFAULT_IDLE_DAYS: u32 = 90;
 
 const CACHE_FOR: Duration = Duration::from_secs(600);
 const SEEN_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 const WARN_BEFORE: u64 = 7 * 86_400;
 
-/// This device's name and default idle setting, set on
+/// This device's name, set on
 /// [`ConnectOptions::device`](crate::ConnectOptions::device).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct DeviceOptions {
-    /// This device's name in the user's other devices' lists.
-    pub label: String,
-    /// The idle setting a newly published device carries, in days (0 = never).
-    pub idle_days: u32,
-}
-
-impl Default for DeviceOptions {
-    fn default() -> Self {
-        Self {
-            label: String::new(),
-            idle_days: DEFAULT_IDLE_DAYS,
-        }
-    }
+    /// This device's name in the user's other devices' lists. Default: the
+    /// cert's device label.
+    pub label: Option<String>,
 }
 
 /// This install's device id and DM public key.
@@ -71,6 +62,8 @@ pub struct LiveDevice {
     pub idle_policy: Option<DeviceIdlePolicy>,
     /// Shown only to the user's own devices.
     pub last_seen_at: Option<u64>,
+    /// This device's subkey is the head's master subkey.
+    pub is_master: bool,
     /// Its key differs from the one pinned: left out until
     /// [`Devices::accept_device_key`].
     pub blocked: bool,
@@ -84,13 +77,21 @@ pub struct DetachedDevice {
     pub detached_at: u64,
 }
 
-/// A verified device list.
+/// An identity's devices as every reachable home hub reported them, each
+/// checked here against the control chain.
 #[derive(Clone, Debug)]
 pub struct DeviceList {
-    pub master: String,
+    pub identity_id: String,
+    /// The chain the list was checked against: the pinned one, or a newer one
+    /// adopted now.
+    pub chain: ControlChain,
     pub devices: Vec<LiveDevice>,
     pub detached: Vec<DetachedDevice>,
+    /// Device ids retired by a verified retirement from any home hub.
     pub retired: Vec<String>,
+    /// Home hubs that served a chain below what is pinned: behind, or hiding
+    /// newer records.
+    pub behind_hubs: Vec<String>,
 }
 
 /// Why a device stopped being live.
@@ -101,18 +102,28 @@ pub enum RemovedReason {
     Gone,
 }
 
-/// What the device layer tells the program; each is a notice for the user.
+/// What a chain move was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlMove {
+    Transfer,
+    Recovery,
+}
+
+/// What the device layer tells the program; each is a notice for the user,
+/// except `IdentityConflict` and `DeviceKeyChanged`, which need an answer.
 #[derive(Clone, Debug)]
 pub enum DeviceEvent {
-    /// A device appeared under a master already pinned: a notice, not a block.
+    /// A device appeared under an identity already pinned (the user's own or a
+    /// peer's): a notice, not a block.
     DeviceAdded {
-        master: String,
+        identity_id: String,
         own: bool,
         record: Box<DeviceKeyRecord>,
     },
-    /// A device stopped being live.
+    /// A device stopped being live: retired, detached for being unused,
+    /// unlinked by a recovery, or gone from every list.
     DeviceRemoved {
-        master: String,
+        identity_id: String,
         own: bool,
         device_id: String,
         label: String,
@@ -122,19 +133,37 @@ pub enum DeviceEvent {
     /// A known device id now carries another key: only that device is left
     /// out until [`Devices::accept_device_key`].
     DeviceKeyChanged {
-        master: String,
+        identity_id: String,
         own: bool,
         device_id: String,
         label: String,
         pinned: String,
         fetched: String,
     },
-    /// The devices of `pubkey` belong to another master: the conversation is
-    /// blocked until [`Devices::accept_master`].
-    MasterChanged {
-        pubkey: String,
-        pinned: String,
-        fetched: String,
+    /// The control chain moved past the pin. `Transfer`: the master device
+    /// changed (for a contact: show nothing). `Recovery`: the identity was
+    /// recovered, vouched by `vouched_by` (a contact shows a notice in the
+    /// conversation; the owner's old devices are unlinked).
+    IdentityChanged {
+        identity_id: String,
+        own: bool,
+        kind: ControlMove,
+        sequence: u64,
+        vouched_by: Option<String>,
+    },
+    /// Two transfers extend the same head: the conversation is blocked until
+    /// [`Devices::accept_identity_head`].
+    IdentityConflict {
+        identity_id: String,
+        pinned_head: String,
+        fetched_head: String,
+    },
+    /// A hub served a control chain below the pin: show it as behind or hiding.
+    ControlBehind {
+        identity_id: String,
+        hub_url: String,
+        pinned_sequence: u64,
+        served_sequence: u64,
     },
     /// This device was unlinked; its DM key is deleted.
     DeviceDetached {
@@ -148,15 +177,18 @@ pub enum DeviceEvent {
         label: String,
         detaches_at: u64,
     },
-    /// A detached paired device's subkey was revoked by this install, which
-    /// holds the phrase.
+    /// The master revoked a detached device's subkey.
     DeviceRevoked {
         device_id: String,
         label: String,
         subkey_pubkey: String,
     },
-    /// A list changed (`dm_devices_changed`, or a send the hub refused).
-    DevicesChanged { master: String },
+    /// The master signed the idle limit of a linked device that had none (the
+    /// user's choice at linking, else 90 days).
+    IdleLimitSet { device_id: String, days: u32 },
+    /// An identity's device list changed (`dm_devices_changed`, or a send the
+    /// hub refused with `devices_changed`).
+    DevicesChanged { identity_id: String },
 }
 
 /// What this program remembers of a device it has seen.
@@ -180,18 +212,22 @@ struct StoredKey {
     secret_hex: String,
     label: String,
     issued_at: u64,
+    /// The sequence of the last recovery in the chain when the key was made: a
+    /// recovery gives every device a new id.
+    #[serde(default)]
+    recovery_seq: u64,
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
-struct StoredIdle {
-    days: u32,
-    sequence: u64,
-    #[serde(default)]
-    published: bool,
+#[derive(Clone, Serialize, Deserialize)]
+struct StoredConflict {
+    pinned: String,
+    fetched: String,
 }
 
 #[derive(Clone, Default, Deserialize)]
 pub(crate) struct WireList {
+    #[serde(default)]
+    control: Option<Vec<ControlRecord>>,
     #[serde(default)]
     devices: Vec<WireDevice>,
     #[serde(default)]
@@ -223,7 +259,7 @@ pub(crate) type Pins = HashMap<String, PinnedDevice>;
 struct Shared {
     events: broadcast::Sender<DeviceEvent>,
     cache: Mutex<HashMap<String, (Instant, DeviceList)>>,
-    master_of_key: Mutex<HashMap<String, String>>,
+    identity_of_key: Mutex<HashMap<String, String>>,
     warned: Mutex<HashSet<String>>,
     publish: tokio::sync::Mutex<Option<DeviceKeyRecord>>,
     timer: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -234,7 +270,7 @@ impl Default for Shared {
         Self {
             events: broadcast::channel(256).0,
             cache: Mutex::default(),
-            master_of_key: Mutex::default(),
+            identity_of_key: Mutex::default(),
             warned: Mutex::default(),
             publish: tokio::sync::Mutex::new(None),
             timer: Mutex::default(),
@@ -261,13 +297,6 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or_default()
-}
-
 fn x_pub_hex(secret: &[u8; 32]) -> String {
     hex::encode(x25519_dalek::x25519(
         *secret,
@@ -283,13 +312,20 @@ fn is_conflict(e: &Error, what: &str) -> bool {
     matches!(e, Error::Status { status: 409, body } if body.contains(what))
 }
 
-fn sign_hex(key: &SigningKey, bytes: &[u8]) -> String {
-    hex::encode(key.sign(bytes).to_bytes())
+fn last_recovery(chain: &ControlChain) -> u64 {
+    chain
+        .records()
+        .iter()
+        .filter(|r| r.kind == ControlKind::Recovery)
+        .map(|r| r.sequence)
+        .next_back()
+        .unwrap_or(0)
 }
 
-/// A device record, its signature and the cert checked, the cert not expired at `now`.
-pub fn verify_device_record(record: &DeviceKeyRecord, now: u64) -> bool {
-    record.verify().is_ok()
+/// A device record verified against the chain (its cert live under it), the
+/// cert not expired at `now` (0 skips the expiry).
+pub fn verify_device_record(record: &DeviceKeyRecord, chain: &ControlChain, now: u64) -> bool {
+    record.verify(chain).is_ok()
         && record
             .signer_cert
             .not_after
@@ -298,16 +334,16 @@ pub fn verify_device_record(record: &DeviceKeyRecord, now: u64) -> bool {
 
 /// Builds and signs this device's record.
 pub fn build_device_key_record(
-    signer: &SigningKey,
+    identity: &Identity,
     cert: SubkeyCert,
     device_id: &str,
     dh_pubkey_hex: &str,
     label: &str,
     issued_at: u64,
 ) -> DeviceKeyRecord {
-    let signer_pubkey = hex::encode(signer.verifying_key().to_bytes());
+    let signer_pubkey = identity.public_key_hex();
     let bytes = DeviceKeyRecord::signing_bytes(
-        &cert.master_pubkey,
+        &cert.identity_id,
         device_id,
         &signer_pubkey,
         dh_pubkey_hex,
@@ -315,64 +351,22 @@ pub fn build_device_key_record(
         issued_at,
     );
     DeviceKeyRecord {
-        master_pubkey: cert.master_pubkey.clone(),
+        identity_id: cert.identity_id.clone(),
         device_id: device_id.to_string(),
         signer_pubkey,
         dh_pubkey_hex: dh_pubkey_hex.to_string(),
         label: label.to_string(),
         issued_at,
         signer_cert: cert,
-        signature: sign_hex(signer, &bytes),
-    }
-}
-
-/// A retirement of `device_id`, signed by the master or by the device itself.
-pub fn build_device_retirement(
-    signer: &SigningKey,
-    master: &str,
-    device_id: &str,
-    retired_at: u64,
-) -> DeviceKeyRetirement {
-    DeviceKeyRetirement {
-        master_pubkey: master.to_string(),
-        device_id: device_id.to_string(),
-        retired_at,
-        signer_pubkey: hex::encode(signer.verifying_key().to_bytes()),
-        signature: sign_hex(
-            signer,
-            &DeviceKeyRetirement::signing_bytes(master, device_id, retired_at),
-        ),
-    }
-}
-
-/// An idle setting for `device_id`, signed by the master or by the device itself.
-pub fn build_device_idle_policy(
-    signer: &SigningKey,
-    master: &str,
-    device_id: &str,
-    max_idle_days: u32,
-    sequence: u64,
-    issued_at: u64,
-) -> DeviceIdlePolicy {
-    DeviceIdlePolicy {
-        master_pubkey: master.to_string(),
-        device_id: device_id.to_string(),
-        max_idle_days,
-        sequence,
-        issued_at,
-        signer_pubkey: hex::encode(signer.verifying_key().to_bytes()),
-        signature: sign_hex(
-            signer,
-            &DeviceIdlePolicy::signing_bytes(master, device_id, max_idle_days, sequence, issued_at),
-        ),
+        signature: identity.sign_hex(&bytes),
     }
 }
 
 impl Client {
     /// This install's device DM key and everyone's device lists. Call
-    /// [`Devices::start`] on connect and pass `dm_devices_changed` frames to
-    /// [`Devices::handle_event`]. Every `Devices` over the client's store
-    /// shares one state.
+    /// [`Devices::start`] on connect and pass `dm_devices_changed` and
+    /// `identity_control_changed` frames to [`Devices::handle_event`]. Every
+    /// `Devices` over the client's store shares one state.
     pub fn devices(&self) -> Devices {
         Devices {
             shared: shared_for(&self.store_arc()),
@@ -393,15 +387,8 @@ impl Devices {
         self.client.store()
     }
 
-    fn signer(&self) -> SigningKey {
-        SigningKey::from_bytes(&self.client.identity().seed())
-    }
-
-    fn master_key(&self) -> Option<SigningKey> {
-        self.client
-            .identity()
-            .master_seed()
-            .map(|m| SigningKey::from_bytes(&m))
+    fn identity(&self) -> &Identity {
+        self.client.identity()
     }
 
     fn http(&self, retry: Option<RetryPolicy>) -> HubCallOptions {
@@ -432,65 +419,81 @@ impl Devices {
 
     // ---- own identity ----
 
-    /// The master this program belongs to.
-    pub fn own_master(&self) -> String {
-        let id = self.client.identity();
-        match (id.subkey_cert(), id.master_seed()) {
-            (Some(cert), _) => cert.master_pubkey.clone(),
-            (None, Some(seed)) => public_key_of(&seed),
-            (None, None) => id.public_key_hex(),
+    /// The identity this program belongs to. Errors for a bare key: devices
+    /// need a controlled identity.
+    pub fn own_identity(&self) -> Result<String> {
+        self.own_cert().map(|c| c.identity_id)
+    }
+
+    fn own_identity_opt(&self) -> Option<String> {
+        self.identity().subkey_cert().map(|c| c.identity_id)
+    }
+
+    /// This device's cert, as presented at login.
+    pub fn own_cert(&self) -> Result<SubkeyCert> {
+        self.identity().subkey_cert().ok_or_else(|| {
+            Error::Request(
+                "devices need a controlled identity: log in with an Identity made by create, load or pairing"
+                    .into(),
+            )
+        })
+    }
+
+    /// The own chain as this device holds it (the pin).
+    pub fn own_chain(&self) -> Result<ControlChain> {
+        self.identity()
+            .chain()
+            .ok_or_else(|| Error::Request("devices need a controlled identity".into()))
+    }
+
+    /// Whether this device is the master (holds the head's controller key).
+    pub fn is_master(&self) -> bool {
+        self.identity().is_master()
+    }
+
+    fn require_master(&self, what: &str) -> Result<()> {
+        if self.is_master() {
+            Ok(())
+        } else {
+            Err(Error::NotMaster(what.to_string()))
         }
     }
 
-    /// The cert that chains the signing key to the master: a paired device's
-    /// own, or the self-cert of an install with the phrase, made and
-    /// registered once.
-    pub async fn own_cert(&self) -> Result<SubkeyCert> {
-        let id = self.client.identity();
-        if let Some(cert) = id.subkey_cert() {
-            return Ok(cert.clone());
-        }
-        if let Some(stored) = get_json::<SubkeyCert>(self.store(), "device/cert")? {
-            if stored.subkey_pubkey == id.public_key_hex() {
-                return Ok(stored);
-            }
-        }
-        let master = id.master_seed().ok_or_else(|| {
-            Error::Request("the identity holds neither a cert nor the phrase".into())
-        })?;
-        let cert = build_subkey_cert(
-            &master,
-            SubkeyCertSpec {
-                subkey_pubkey: id.public_key_hex(),
-                device_label: self.client.device_options().label.clone(),
-                issued_at: unix_now(),
-                not_after: None,
-                fallback_hubs: vec![self.own_hub()],
-            },
-        );
-        put_json(self.store(), "device/cert", &cert)?;
-        register_device_cert(&self.client, &cert).await?;
-        Ok(cert)
-    }
-
-    /// The hubs the master designated; the program's own hub becomes the
-    /// first one when none is designated yet and this install holds the phrase.
+    /// The home hubs the identity's master chose, read from the program's hub
+    /// and checked against the chain. Nothing is chosen here: with none chosen
+    /// this is [`Error::NoHomeHub`], and the program asks its user or operator
+    /// (then [`publish_home_hubs`](crate::publish_home_hubs) on the master).
     pub async fn home_hubs(&self) -> Result<Vec<String>> {
-        let master = self.own_master();
-        let own = self.own_hub();
-        let list = get_home_hub_designation(&own, &master, &self.http(None)).await?;
-        if let Some(list) = &list {
-            if !list.hubs.is_empty() {
-                return Ok(list.hubs.iter().map(|h| trim_url(h)).collect());
+        let chain = self.own_chain()?;
+        let list = match get_home_hub_designation(
+            &self.own_hub(),
+            chain.identity_id(),
+            Some(&chain),
+            &self.http(None),
+        )
+        .await
+        {
+            Ok(l) => l,
+            Err(e) => {
+                if let Some(cached) = get_json::<Vec<String>>(self.store(), "home/own")? {
+                    if !cached.is_empty() {
+                        return Ok(cached);
+                    }
+                }
+                return Err(e);
             }
+        };
+        let hubs: Vec<String> = list
+            .map(|l| l.hubs)
+            .unwrap_or_default()
+            .iter()
+            .map(|h| trim_url(h))
+            .collect();
+        if hubs.is_empty() {
+            return Err(Error::NoHomeHub);
         }
-        if list.is_none() {
-            if let Some(seed) = self.client.identity().master_seed() {
-                let fresh = build_home_hub_list(&seed, vec![own.clone()], unix_now(), 1);
-                put_home_hub_designation(&own, &fresh, &self.http(None)).await?;
-            }
-        }
-        Ok(vec![own])
+        put_json(self.store(), "home/own", &hubs)?;
+        Ok(hubs)
     }
 
     fn with_own_hub(&self, hubs: Vec<String>) -> Vec<String> {
@@ -501,21 +504,31 @@ impl Devices {
     }
 
     fn stored_key(&self) -> Result<StoredKey> {
+        let era = last_recovery(&self.own_chain()?);
         if let Some(k) = get_json::<StoredKey>(self.store(), "device/self")? {
-            return Ok(k);
+            if k.recovery_seq == era {
+                return Ok(k);
+            }
         }
         let (secret, _) = wavvon_identity::dm::generate_device_dh_keypair();
         let k = StoredKey {
             device_id: wavvon_identity::dm::generate_device_id(),
             secret_hex: hex::encode(secret),
-            label: self.client.device_options().label.clone(),
+            label: self
+                .client
+                .device_options()
+                .label
+                .clone()
+                .unwrap_or(self.own_cert()?.device_label),
             issued_at: unix_now(),
+            recovery_seq: era,
         };
         put_json(self.store(), "device/self", &k)?;
         Ok(k)
     }
 
-    /// This install's device id and DM public key, made on first use.
+    /// This install's device id and DM public key, made on first use (and
+    /// again after a recovery).
     pub fn own_key(&self) -> Result<OwnDeviceKey> {
         let k = self.stored_key()?;
         Ok(OwnDeviceKey {
@@ -538,12 +551,11 @@ impl Devices {
     }
 
     /// This device's signed record.
-    pub async fn own_record(&self) -> Result<DeviceKeyRecord> {
+    pub fn own_record(&self) -> Result<DeviceKeyRecord> {
         let k = self.stored_key()?;
-        let cert = self.own_cert().await?;
         Ok(build_device_key_record(
-            &self.signer(),
-            cert,
+            self.identity(),
+            self.own_cert()?,
             &k.device_id,
             &x_pub_hex(&self.secret_of(&k)?),
             &k.label,
@@ -553,11 +565,11 @@ impl Devices {
 
     // ---- publication and use ----
 
-    /// Makes sure the device can seal and be sealed to: the self-cert and the
-    /// home hub designation where the program holds the phrase, the record
-    /// (with the default idle setting the first time) on every home hub, and
-    /// a use report. Done once; [`Devices::start`] forces it again. Fails with
-    /// `Error::DeviceDetached` when the hubs say this device was unlinked.
+    /// Makes sure the device can seal and be sealed to: its record on every
+    /// home hub and a use report. Done once; [`Devices::start`] forces it
+    /// again. Fails with [`Error::NoHomeHub`] while the identity has no home
+    /// hub and `Error::DeviceDetached` when the hubs say this device was
+    /// unlinked.
     pub async fn ensure_published(&self) -> Result<DeviceKeyRecord> {
         self.publish(false).await
     }
@@ -568,51 +580,28 @@ impl Devices {
             return Ok(r.clone());
         }
         self.client.require("dms.devices")?;
-        let record = self.own_record().await?;
-        let hubs = self.with_own_hub(self.home_hubs().await?);
-        let idle = get_json::<StoredIdle>(self.store(), "device/idle")?;
-        let policy = match &idle {
-            Some(i) if i.published => None,
-            _ => Some(build_device_idle_policy(
-                &self.signer(),
-                &record.master_pubkey,
-                &record.device_id,
-                idle.as_ref()
-                    .map_or(self.client.device_options().idle_days, |i| i.days),
-                idle.as_ref().map_or(1, |i| i.sequence.max(1)),
-                unix_now(),
-            )),
-        };
-        let mut body = json!({ "record": record });
-        if let Some(p) = &policy {
-            body["idle_policy"] =
-                serde_json::to_value(p).map_err(|e| Error::Request(e.to_string()))?;
+        let chain = self.own_chain()?;
+        if chain.verify_cert(&self.own_cert()?).is_err() {
+            *published = None;
+            return Err(self.detached(None, None).await);
         }
+        let hubs = self.with_own_hub(self.home_hubs().await?);
+        let record = self.own_record()?;
+        let body = json!({ "record": record });
         let own = self.own_hub();
-        let path = format!("/identity/{}/device-keys", encode(&record.master_pubkey));
+        let path = format!("/identity/{}/device-keys", encode(&record.identity_id));
         for hub in &hubs {
             if let Err(e) =
                 hub_call(hub, Method::PUT, &path, Some(&body), &[], &self.http(None)).await
             {
                 if is_conflict(&e, "device_detached") || is_conflict(&e, "device_retired") {
                     *published = None;
-                    return Err(self.detached(&record, None).await);
+                    return Err(self.detached(Some(&record), None).await);
                 }
                 if *hub == own {
                     return Err(e);
                 }
             }
-        }
-        if let Some(p) = policy {
-            put_json(
-                self.store(),
-                "device/idle",
-                &StoredIdle {
-                    days: p.max_idle_days,
-                    sequence: p.sequence,
-                    published: true,
-                },
-            )?;
         }
         if let Err(e) = self.report_seen(&record).await {
             *published = None;
@@ -632,7 +621,7 @@ impl Devices {
     async fn report_seen(&self, record: &DeviceKeyRecord) -> Result<()> {
         let path = format!(
             "/identity/{}/device-keys/{}/seen",
-            encode(&record.master_pubkey),
+            encode(&record.identity_id),
             encode(&record.device_id)
         );
         let resp = self.client.request(Method::POST, &path, &[], None).await?;
@@ -642,7 +631,7 @@ impl Devices {
         let body = resp.text();
         if resp.status == 409 && body.contains("device_detached") {
             *self.shared.publish.lock().await = None;
-            return Err(self.detached(record, None).await);
+            return Err(self.detached(Some(record), None).await);
         }
         Err(Error::Status {
             status: resp.status,
@@ -675,137 +664,143 @@ impl Devices {
         }
     }
 
-    /// Follows a `dm_devices_changed` frame: the list is fetched again and
-    /// its notices emitted. Other frames are ignored.
+    /// Follows a `dm_devices_changed` or `identity_control_changed` frame: the
+    /// list is fetched again (with its chain) and its notices emitted. Other
+    /// frames are ignored.
     pub async fn handle_event(&self, event: &crate::Event) {
-        if let crate::Event::DmDevicesChanged { master } = event {
-            self.invalidate(master);
-            self.emit(DeviceEvent::DevicesChanged {
-                master: master.clone(),
-            });
-            let _ = self.list(master, &ListOptions::default()).await;
+        match event {
+            crate::Event::DmDevicesChanged { master } => {
+                self.invalidate(master);
+                self.emit(DeviceEvent::DevicesChanged {
+                    identity_id: master.clone(),
+                });
+                let _ = self.list(master, &ListOptions::default()).await;
+            }
+            crate::Event::IdentityControlChanged { identity_id, .. } => {
+                self.invalidate(identity_id);
+                let _ = self.list(identity_id, &ListOptions::fresh()).await;
+            }
+            _ => {}
         }
     }
 
-    /// Forgets the cached list of `master`, so the next use fetches it.
-    pub fn invalidate(&self, master: &str) {
-        lock(&self.shared.cache).remove(master);
+    /// Forgets the cached list of `identity_id`, so the next use fetches it.
+    pub fn invalidate(&self, identity_id: &str) {
+        lock(&self.shared.cache).remove(identity_id);
     }
 
-    /// This device was unlinked: it gives itself up with its own signature,
-    /// deletes its DM key and says so. Returns the error to hand back.
-    async fn detached(&self, record: &DeviceKeyRecord, idle_days: Option<u32>) -> Error {
-        let ret = build_device_retirement(
-            &self.signer(),
-            &record.master_pubkey,
-            &record.device_id,
-            unix_now(),
-        );
-        let hubs = self.with_own_hub(self.home_hubs().await.unwrap_or_default());
-        let path = format!(
-            "/identity/{}/device-keys/{}/retire",
-            encode(&ret.master_pubkey),
-            encode(&ret.device_id)
-        );
-        if let Ok(body) = serde_json::to_value(&ret) {
-            for hub in &hubs {
-                let _ = hub_call(hub, Method::POST, &path, Some(&body), &[], &self.quick()).await;
+    /// This device was unlinked: it gives itself up with its own signature
+    /// (when its record still verifies), deletes its DM key and says so.
+    /// Returns the error to hand back. It must be linked again.
+    async fn detached(&self, record: Option<&DeviceKeyRecord>, idle_days: Option<u32>) -> Error {
+        let device_id = record
+            .map(|r| r.device_id.clone())
+            .or_else(|| {
+                get_json::<StoredKey>(self.store(), "device/self")
+                    .ok()
+                    .flatten()
+                    .map(|k| k.device_id)
+            })
+            .unwrap_or_default();
+        if let Some(record) = record {
+            if let Ok(ret) =
+                self.identity()
+                    .sign_retirement(&record.device_id, true, Some(unix_now()))
+            {
+                let hubs = self.with_own_hub(self.home_hubs().await.unwrap_or_default());
+                let path = format!(
+                    "/identity/{}/device-keys/{}/retire",
+                    encode(&ret.identity_id),
+                    encode(&ret.device_id)
+                );
+                if let Ok(body) = serde_json::to_value(&ret) {
+                    for hub in &hubs {
+                        let _ = hub_call(hub, Method::POST, &path, Some(&body), &[], &self.quick())
+                            .await;
+                    }
+                }
             }
         }
         let _ = self.store().delete("device/self");
-        let _ = self.store().delete("device/idle");
-        let must_relink = !self.client.identity().holds_master();
+        let must_relink = !self.is_master();
         self.emit(DeviceEvent::DeviceDetached {
-            device_id: record.device_id.clone(),
+            device_id: device_id.clone(),
             must_relink,
             idle_days,
         });
         Error::DeviceDetached {
-            device_id: record.device_id.clone(),
+            device_id,
             must_relink,
             idle_days,
         }
     }
 
-    // ---- settings of the user's own devices ----
+    // ---- the master's settings of the user's devices ----
 
-    /// Sets how long a device may go unused before its home hubs detach it
-    /// (0 = never; see [`IDLE_DAY_CHOICES`]). This device signs its own;
-    /// another device's needs the phrase. `device_id` `None` is this device.
-    pub async fn set_idle_days(
-        &self,
-        days: u32,
-        device_id: Option<&str>,
-    ) -> Result<DeviceIdlePolicy> {
-        let own = self.own_key()?;
-        let target = device_id.unwrap_or(&own.device_id).to_string();
-        let master = self.own_master();
-        let list = self.list(&master, &ListOptions::fresh()).await?;
-        let current = list
-            .devices
-            .iter()
-            .find(|d| d.record.device_id == target)
-            .and_then(|d| d.idle_policy.as_ref())
-            .map_or(0, |p| p.sequence);
-        let is_own = target == own.device_id;
-        let signer = if is_own {
-            self.signer()
-        } else {
-            self.master_key().ok_or_else(|| {
-                Error::Request("only the device itself or one that holds the phrase can change a device's idle setting".into())
-            })?
-        };
-        let stored = if is_own {
-            get_json::<StoredIdle>(self.store(), "device/idle")?.map_or(0, |i| i.sequence)
-        } else {
-            0
-        };
-        let policy = build_device_idle_policy(
-            &signer,
-            &master,
-            &target,
-            days,
-            current.max(stored) + 1,
-            unix_now(),
-        );
-        let body = serde_json::to_value(&policy).map_err(|e| Error::Request(e.to_string()))?;
-        let path = format!(
-            "/identity/{}/device-keys/{}/idle-policy",
-            encode(&master),
-            encode(&target)
-        );
-        let own_hub = self.own_hub();
+    /// Posts a retirement or idle policy to every home hub; the program's own
+    /// hub must take it.
+    async fn to_home_hubs(&self, method: Method, path: &str, body: &Value) -> Result<()> {
+        let own = self.own_hub();
         for hub in self.with_own_hub(self.home_hubs().await?) {
-            if let Err(e) =
-                hub_call(&hub, Method::PUT, &path, Some(&body), &[], &self.http(None)).await
+            if let Err(e) = hub_call(
+                &hub,
+                method.clone(),
+                path,
+                Some(body),
+                &[],
+                &self.http(None),
+            )
+            .await
             {
-                if hub == own_hub {
+                if hub == own {
                     return Err(e);
                 }
             }
         }
-        if is_own {
-            put_json(
-                self.store(),
-                "device/idle",
-                &StoredIdle {
-                    days,
-                    sequence: policy.sequence,
-                    published: true,
-                },
-            )?;
+        Ok(())
+    }
+
+    /// Sets how long a linked device may go unused before its home hubs detach
+    /// it (0 = never; see [`IDLE_DAY_CHOICES`]). Master only; the master device
+    /// itself is never detached.
+    pub async fn set_idle_days(&self, device_id: &str, days: u32) -> Result<DeviceIdlePolicy> {
+        self.require_master("set a device's idle limit")?;
+        let id = self.own_identity()?;
+        let list = self.list(&id, &ListOptions::fresh()).await?;
+        let device = list
+            .devices
+            .iter()
+            .find(|d| d.record.device_id == device_id);
+        if device.is_some_and(|d| d.is_master) {
+            return Err(Error::Request(
+                "the master device is never detached for being idle".into(),
+            ));
         }
-        self.invalidate(&master);
+        let sequence = device
+            .and_then(|d| d.idle_policy.as_ref())
+            .map_or(0, |p| p.sequence)
+            + 1;
+        let policy =
+            self.identity()
+                .sign_idle_policy(device_id, days, sequence, Some(unix_now()))?;
+        let path = format!(
+            "/identity/{}/device-keys/{}/idle-policy",
+            encode(&policy.identity_id),
+            encode(device_id)
+        );
+        let body = serde_json::to_value(&policy).map_err(|e| Error::Request(e.to_string()))?;
+        self.to_home_hubs(Method::PUT, &path, &body).await?;
+        self.invalidate(&id);
         Ok(policy)
     }
 
-    /// The idle setting of a device in days (0 = never: a device without a
+    /// The idle limit of a device in days (0 = never: a device without a
     /// policy is never detached). `None` is this device.
     pub async fn idle_days(&self, device_id: Option<&str>) -> Result<u32> {
         let own = self.own_key()?;
         let target = device_id.unwrap_or(&own.device_id);
         let list = self
-            .list(&self.own_master(), &ListOptions::default())
+            .list(&self.own_identity()?, &ListOptions::fresh())
             .await?;
         Ok(list
             .devices
@@ -815,121 +810,109 @@ impl Devices {
             .map_or(0, |p| p.max_idle_days))
     }
 
-    /// Retires a device for good. This device may always give itself up (its
-    /// DM key is then deleted); another device needs the phrase. `None` is
-    /// this device.
+    /// Retires a device's DM key for good. Any device may give itself up
+    /// ("Remove this device": its DM key is then deleted); another device's
+    /// needs the master. To end the device's link as well, the master also
+    /// unlinks its subkey ([`Devices::unlink`]). `None` is this device.
     pub async fn retire(&self, device_id: Option<&str>) -> Result<DeviceKeyRetirement> {
         let own = self.own_key()?;
         let target = device_id.unwrap_or(&own.device_id).to_string();
         let is_own = target == own.device_id;
-        let signer = if is_own {
-            self.signer()
-        } else {
-            self.master_key().ok_or_else(|| {
-                Error::Request(
-                    "only the device itself or one that holds the phrase can retire a device"
-                        .into(),
-                )
-            })?
-        };
-        let master = self.own_master();
-        let ret = build_device_retirement(&signer, &master, &target, unix_now());
-        let body = serde_json::to_value(&ret).map_err(|e| Error::Request(e.to_string()))?;
+        let ret = self
+            .identity()
+            .sign_retirement(&target, is_own, Some(unix_now()))?;
         let path = format!(
             "/identity/{}/device-keys/{}/retire",
-            encode(&master),
+            encode(&ret.identity_id),
             encode(&target)
         );
-        let own_hub = self.own_hub();
-        for hub in self.with_own_hub(self.home_hubs().await?) {
-            if let Err(e) = hub_call(
-                &hub,
-                Method::POST,
-                &path,
-                Some(&body),
-                &[],
-                &self.http(None),
-            )
-            .await
-            {
-                if hub == own_hub {
-                    return Err(e);
-                }
-            }
-        }
+        let body = serde_json::to_value(&ret).map_err(|e| Error::Request(e.to_string()))?;
+        self.to_home_hubs(Method::POST, &path, &body).await?;
         if is_own {
             self.store().delete("device/self")?;
-            self.store().delete("device/idle")?;
             *self.shared.publish.lock().await = None;
         }
-        self.invalidate(&master);
+        self.invalidate(&ret.identity_id);
         Ok(ret)
     }
 
-    /// The upgrade step for an install that holds the phrase: every subkey it
-    /// paired before multi-device DMs is revoked, once, so those devices are
-    /// linked again. A subkey that already published a device record is kept.
-    pub async fn revoke_legacy_pairings(&self) -> Result<Vec<RevocationEntry>> {
-        let Some(seed) = self.client.identity().master_seed() else {
-            return Ok(Vec::new());
-        };
-        if self.store().get("upgrade/v3")?.is_some() {
-            return Ok(Vec::new());
+    /// Master only: unlinks a device (revokes its subkey on every home hub)
+    /// and retires its DM key when it published one.
+    pub async fn unlink(&self, subkey_pubkey: &str) -> Result<RevocationEntry> {
+        self.require_master("unlink a device")?;
+        if subkey_pubkey == self.identity().public_key_hex() {
+            return Err(Error::Request(
+                "the master device cannot unlink itself: hand the master role over first".into(),
+            ));
         }
-        let master = public_key_of(&seed);
-        let certs = list_device_certs(&self.own_hub(), &master, &self.http(None)).await?;
-        let list = self.list(&master, &ListOptions::fresh()).await?;
-        let current: HashSet<String> = list
-            .devices
-            .iter()
-            .map(|d| d.record.signer_pubkey.clone())
-            .chain(list.detached.iter().map(|d| d.record.signer_pubkey.clone()))
-            .collect();
-        let me = self.client.identity().public_key_hex();
-        let mut out = Vec::new();
-        for cert in certs {
-            if cert.subkey_pubkey == me || current.contains(&cert.subkey_pubkey) {
+        let id = self.own_identity()?;
+        let list = self.list(&id, &ListOptions::fresh()).await?;
+        for d in &list.devices {
+            if d.record.signer_pubkey != subkey_pubkey {
                 continue;
             }
-            out.push(self.revoke_subkey(&seed, &cert.subkey_pubkey).await?);
+            let ret =
+                self.identity()
+                    .sign_retirement(&d.record.device_id, false, Some(unix_now()))?;
+            let path = format!(
+                "/identity/{}/device-keys/{}/retire",
+                encode(&ret.identity_id),
+                encode(&ret.device_id)
+            );
+            if let Ok(body) = serde_json::to_value(&ret) {
+                let _ = self.to_home_hubs(Method::POST, &path, &body).await;
+            }
         }
-        self.store().put("upgrade/v3", b"1")?;
-        Ok(out)
+        let entry = self.revoke_subkey(subkey_pubkey).await?;
+        self.invalidate(&id);
+        Ok(entry)
     }
 
-    async fn revoke_subkey(&self, seed: &[u8; 32], subkey: &str) -> Result<RevocationEntry> {
-        let entry = build_revocation(seed, subkey, unix_now());
-        let own_hub = self.own_hub();
-        for hub in self.with_own_hub(self.home_hubs().await?) {
-            if let Err(e) = post_device_revocation(&hub, &entry, &self.http(None)).await {
-                if hub == own_hub {
-                    return Err(e);
-                }
-            }
+    async fn revoke_subkey(&self, subkey: &str) -> Result<RevocationEntry> {
+        self.require_master("unlink a device")?;
+        let entry = self.identity().sign_revocation(subkey, Some(unix_now()))?;
+        let hubs = self.with_own_hub(self.home_hubs().await?);
+        let opts = self.http(None);
+        let out = to_every_hub(&hubs, |hub| {
+            let entry = entry.clone();
+            let opts = opts.clone();
+            async move { post_device_revocation(&hub, &entry, &opts).await }
+        })
+        .await;
+        let own = self.own_hub();
+        if let Some((_, e)) = out.failed.into_iter().find(|(h, _)| *h == own) {
+            return Err(e);
         }
         Ok(entry)
     }
 
     // ---- lists ----
 
-    /// The verified device list of `pubkey`: a master, or a member's roster
-    /// key, which the hub resolves to its master. Every record chain is
-    /// checked here, so a hub can hide a device but never add one;
-    /// retirements and detachments are the union of every home hub that
-    /// answers. Fails with `RecipientHasNoDevices` when the hub knows no
-    /// device for it, `MasterChanged` when the master differs from the one
-    /// pinned for `pubkey`.
+    /// The verified device list of `pubkey`: an identity id (a roster pubkey is
+    /// one, for anyone who presented a cert). The chain served with it is
+    /// verified and compared with the pin: a chain below it is refused
+    /// ([`DeviceList::behind_hubs`] names the hubs), two transfers are
+    /// [`Error::IdentityConflict`]. Every record's cert is checked against the
+    /// chain, so a hub can hide a device but never add one; retirements and
+    /// detachments are the union of every home hub that answers. Fails with
+    /// `RecipientHasNoDevices` when no hub knows a device for it.
     pub async fn list(&self, pubkey: &str, opts: &ListOptions) -> Result<DeviceList> {
-        let known = lock(&self.shared.master_of_key)
+        let known = lock(&self.shared.identity_of_key)
             .get(pubkey)
             .cloned()
             .unwrap_or_else(|| pubkey.to_string());
+        if let Some(c) = get_json::<StoredConflict>(self.store(), &format!("conflict/{known}"))? {
+            return Err(Error::IdentityConflict {
+                identity_id: known,
+                pinned_head: c.pinned,
+                fetched_head: c.fetched,
+            });
+        }
         let hit = lock(&self.shared.cache)
             .get(&known)
             .filter(|(at, _)| !opts.fresh && at.elapsed() < CACHE_FOR)
             .map(|(_, l)| l.clone());
         if let Some(list) = hit {
-            self.check_master_pin(pubkey, &list.master)?;
             return Ok(list);
         }
         let hub = match &opts.hub {
@@ -964,32 +947,134 @@ impl Devices {
         self.ingest(pubkey, wire, hub.as_deref()).await
     }
 
-    /// The lists a hub sent with a 409 `devices_changed`, keyed by master.
+    /// The lists a hub sent with a 409 `devices_changed`, keyed by identity id.
     pub(crate) async fn ingest_from_conflict(
         &self,
-        masters: &serde_json::Map<String, Value>,
+        lists: &serde_json::Map<String, Value>,
     ) -> Result<()> {
-        for (master, list) in masters {
-            self.invalidate(master);
+        for (id, list) in lists {
+            self.invalidate(id);
             self.emit(DeviceEvent::DevicesChanged {
-                master: master.clone(),
+                identity_id: id.clone(),
             });
             let wire: WireList = serde_json::from_value(list.clone()).unwrap_or_default();
-            self.ingest(master, wire, None).await?;
+            self.ingest(id, wire, None).await?;
         }
         Ok(())
     }
 
-    fn own_master_opt(&self) -> Option<String> {
-        let id = self.client.identity();
-        (id.subkey_cert().is_some() || id.holds_master()).then(|| self.own_master())
+    /// The pinned chain of an identity, or `None` for one never seen.
+    pub fn pinned_chain(&self, identity_id: &str) -> Result<Option<ControlChain>> {
+        if self.own_identity_opt().as_deref() == Some(identity_id) {
+            return self.own_chain().map(Some);
+        }
+        match get_json::<Vec<ControlRecord>>(self.store(), &format!("control/{identity_id}"))? {
+            Some(records) => chain_of(identity_id, &records).map(Some),
+            None => Ok(None),
+        }
     }
 
-    fn is_master_key(&self, pubkey: &str) -> bool {
-        lock(&self.shared.cache).contains_key(pubkey)
-            || lock(&self.shared.master_of_key)
-                .values()
-                .any(|m| m == pubkey)
+    /// Checks a chain served for `identity_id` against the pin and adopts it
+    /// when it advances or wins a fork. Returns the chain to trust. Emits
+    /// `IdentityChanged`, `ControlBehind` and `IdentityConflict`.
+    pub fn check_chain(
+        &self,
+        identity_id: &str,
+        records: Option<&[ControlRecord]>,
+        served_by: Option<&str>,
+    ) -> Result<ControlChain> {
+        let pinned = self.pinned_chain(identity_id)?;
+        let Some(records) = records.filter(|r| !r.is_empty()) else {
+            return pinned.ok_or_else(|| Error::RecipientHasNoDevices {
+                pubkey: identity_id.to_string(),
+            });
+        };
+        let fetched = chain_of(identity_id, records)?;
+        let Some(pinned) = pinned else {
+            put_json(
+                self.store(),
+                &format!("control/{identity_id}"),
+                &fetched.records().to_vec(),
+            )?;
+            return Ok(fetched);
+        };
+        let own = self.own_identity_opt().as_deref() == Some(identity_id);
+        let hub_url = served_by.map_or_else(|| self.own_hub(), str::to_string);
+        let behind = |me: &Self| {
+            me.emit(DeviceEvent::ControlBehind {
+                identity_id: identity_id.to_string(),
+                hub_url: hub_url.clone(),
+                pinned_sequence: pinned.sequence(),
+                served_sequence: fetched.sequence(),
+            });
+        };
+        let verdict = match compare_chains(&pinned, &fetched, served_by) {
+            Ok(v) => v,
+            Err(Error::ControlRollback { .. }) => {
+                behind(self);
+                return Ok(pinned);
+            }
+            Err(Error::IdentityConflict {
+                pinned_head,
+                fetched_head,
+                ..
+            }) => {
+                put_json(
+                    self.store(),
+                    &format!("conflict/{identity_id}"),
+                    &StoredConflict {
+                        pinned: pinned_head.clone(),
+                        fetched: fetched_head.clone(),
+                    },
+                )?;
+                self.emit(DeviceEvent::IdentityConflict {
+                    identity_id: identity_id.to_string(),
+                    pinned_head: pinned_head.clone(),
+                    fetched_head: fetched_head.clone(),
+                });
+                return Err(Error::IdentityConflict {
+                    identity_id: identity_id.to_string(),
+                    pinned_head,
+                    fetched_head,
+                });
+            }
+            Err(e) => return Err(e),
+        };
+        let from = match verdict {
+            ChainVerdict::Same => return Ok(pinned),
+            ChainVerdict::Loses => {
+                behind(self);
+                return Ok(pinned);
+            }
+            ChainVerdict::Replaced { at } => at,
+            ChainVerdict::Advances => pinned.sequence() + 1,
+        };
+        if own {
+            self.identity().adopt_chain(fetched.records(), served_by)?;
+        } else {
+            put_json(
+                self.store(),
+                &format!("control/{identity_id}"),
+                &fetched.records().to_vec(),
+            )?;
+        }
+        for r in fetched.records().iter().skip(from as usize) {
+            let kind = match r.kind {
+                ControlKind::Transfer => ControlMove::Transfer,
+                ControlKind::Recovery => ControlMove::Recovery,
+                ControlKind::Genesis => continue,
+            };
+            self.emit(DeviceEvent::IdentityChanged {
+                identity_id: identity_id.to_string(),
+                own,
+                kind,
+                sequence: r.sequence,
+                vouched_by: (kind == ControlMove::Recovery)
+                    .then(|| r.evidence.as_ref().map(|e| e.vouch.hub_pubkey.clone()))
+                    .flatten(),
+            });
+        }
+        Ok(fetched)
     }
 
     async fn ingest(
@@ -998,40 +1083,50 @@ impl Devices {
         primary: WireList,
         hint: Option<&str>,
     ) -> Result<DeviceList> {
-        let own = self.own_master_opt();
-        let fetched = primary
+        let first_record = primary
             .devices
             .iter()
             .map(|d| &d.record)
             .chain(primary.detached.iter().map(|d| &d.record))
             .filter_map(|v| serde_json::from_value::<DeviceKeyRecord>(v.clone()).ok())
-            .find(|r| verify_device_record(r, 0))
-            .map(|r| r.master_pubkey);
-        let master = if own.as_deref() == Some(pubkey) {
-            pubkey.to_string()
-        } else if let Some(m) = fetched {
-            m
-        } else {
-            match self.store().get(&format!("master/{pubkey}"))? {
-                Some(p) => String::from_utf8_lossy(&p).into_owned(),
-                None if self.is_master_key(pubkey) => pubkey.to_string(),
-                None => {
-                    return Err(Error::RecipientHasNoDevices {
-                        pubkey: pubkey.to_string(),
-                    })
-                }
-            }
-        };
-        if pubkey != master {
-            self.check_master_pin(pubkey, &master)?;
+            .map(|r| r.identity_id)
+            .next();
+        let identity_id = primary
+            .control
+            .as_ref()
+            .and_then(|c| c.first())
+            .map(|r| r.identity_id.clone())
+            .or(first_record)
+            .or_else(|| lock(&self.shared.identity_of_key).get(pubkey).cloned())
+            .unwrap_or_else(|| pubkey.to_string());
+        if pubkey != identity_id {
+            lock(&self.shared.identity_of_key).insert(pubkey.to_string(), identity_id.clone());
         }
 
-        let mut sources = vec![primary];
-        for hub in self.other_home_hubs(&master, hint).await {
-            let path = format!("/identity/{}/device-keys", encode(&master));
-            if let Ok(resp) = hub_call(&hub, Method::GET, &path, None, &[], &self.quick()).await {
-                if let Ok(list) = resp.json::<WireList>().await {
-                    sources.push(list);
+        let mut chain = self.check_chain(&identity_id, primary.control.as_deref(), hint)?;
+        let mut sources: Vec<(WireList, Option<String>)> =
+            vec![(primary, hint.map(str::to_string))];
+        for hub in self.other_home_hubs(&identity_id, &chain, hint).await {
+            let path = format!("/identity/{}/device-keys", encode(&identity_id));
+            let Ok(resp) = hub_call(&hub, Method::GET, &path, None, &[], &self.quick()).await
+            else {
+                continue;
+            };
+            let Ok(list) = resp.json::<WireList>().await else {
+                continue;
+            };
+            match self.check_chain(&identity_id, list.control.as_deref(), Some(&hub)) {
+                Ok(c) => chain = c,
+                Err(e @ Error::IdentityConflict { .. }) => return Err(e),
+                Err(_) => continue,
+            }
+            sources.push((list, Some(hub)));
+        }
+        let mut behind_hubs = Vec::new();
+        for (list, hub) in &sources {
+            if let Some(control) = &list.control {
+                if (control.len() as u64).saturating_sub(1) < chain.sequence() {
+                    behind_hubs.push(hub.clone().unwrap_or_else(|| self.own_hub()));
                 }
             }
         }
@@ -1041,25 +1136,27 @@ impl Devices {
         let mut live: Vec<LiveDevice> = Vec::new();
         let mut detached: Vec<DetachedDevice> = Vec::new();
         let mut retired: Vec<String> = Vec::new();
-        for src in &sources {
+        for (src, _) in &sources {
             for d in &src.devices {
                 let Ok(record) = serde_json::from_value::<DeviceKeyRecord>(d.record.clone()) else {
                     continue;
                 };
-                if record.master_pubkey != master || !verify_device_record(&record, now) {
+                if record.identity_id != identity_id || !verify_device_record(&record, &chain, now)
+                {
                     continue;
                 }
                 let policy = d
                     .idle_policy
                     .as_ref()
                     .and_then(|p| serde_json::from_value::<DeviceIdlePolicy>(p.clone()).ok())
-                    .filter(|p| p.verify(Some(&record)).is_ok());
+                    .filter(|p| p.device_id == record.device_id && p.verify(&chain).is_ok());
                 records.insert(record.device_id.clone(), record.clone());
                 match live
                     .iter_mut()
                     .find(|l| l.record.device_id == record.device_id)
                 {
                     None => live.push(LiveDevice {
+                        is_master: record.signer_pubkey == chain.head().controller_subkey,
                         record,
                         idle_policy: policy,
                         last_seen_at: d.last_seen_at,
@@ -1085,7 +1182,7 @@ impl Devices {
                 let Ok(record) = serde_json::from_value::<DeviceKeyRecord>(d.record.clone()) else {
                     continue;
                 };
-                if record.master_pubkey != master || !verify_device_record(&record, 0) {
+                if record.identity_id != identity_id || !verify_device_record(&record, &chain, 0) {
                     continue;
                 }
                 records.insert(record.device_id.clone(), record.clone());
@@ -1104,13 +1201,13 @@ impl Devices {
                 }
             }
         }
-        for src in &sources {
+        for (src, _) in &sources {
             for r in &src.retirements {
                 let Ok(r) = serde_json::from_value::<DeviceKeyRetirement>(r.clone()) else {
                     continue;
                 };
-                if r.master_pubkey == master
-                    && r.verify(records.get(&r.device_id)).is_ok()
+                if r.identity_id == identity_id
+                    && r.verify(&chain, records.get(&r.device_id)).is_ok()
                     && !retired.contains(&r.device_id)
                 {
                     retired.push(r.device_id);
@@ -1125,26 +1222,30 @@ impl Devices {
         });
         detached.retain(|d| !retired.contains(&d.record.device_id));
 
-        if pubkey != master {
-            lock(&self.shared.master_of_key).insert(pubkey.to_string(), master.clone());
-        }
         let mut list = DeviceList {
-            master: master.clone(),
+            identity_id: identity_id.clone(),
+            chain,
             devices: live,
             detached,
             retired,
+            behind_hubs,
         };
         self.pin_devices(&mut list)?;
-        lock(&self.shared.cache).insert(master.clone(), (Instant::now(), list.clone()));
-        if own.as_deref() == Some(master.as_str()) {
+        lock(&self.shared.cache).insert(identity_id.clone(), (Instant::now(), list.clone()));
+        if self.own_identity_opt().as_deref() == Some(identity_id.as_str()) {
             self.own_housekeeping(&list).await?;
         }
         Ok(list)
     }
 
-    async fn other_home_hubs(&self, master: &str, hint: Option<&str>) -> Vec<String> {
+    async fn other_home_hubs(
+        &self,
+        identity_id: &str,
+        chain: &ControlChain,
+        hint: Option<&str>,
+    ) -> Vec<String> {
         let own_hub = self.own_hub();
-        if self.own_master_opt().as_deref() == Some(master) {
+        if self.own_identity_opt().as_deref() == Some(identity_id) {
             return self
                 .home_hubs()
                 .await
@@ -1153,9 +1254,11 @@ impl Devices {
                 .filter(|h| *h != own_hub)
                 .collect();
         }
-        let mut list: Option<HomeHubList> = None;
+        let mut list = None;
         for hub in std::iter::once(own_hub.as_str()).chain(hint) {
-            if let Ok(Some(l)) = get_home_hub_designation(hub, master, &self.quick()).await {
+            if let Ok(Some(l)) =
+                get_home_hub_designation(hub, identity_id, Some(chain), &self.quick()).await
+            {
                 list = Some(l);
                 break;
             }
@@ -1164,60 +1267,22 @@ impl Devices {
             .unwrap_or_default()
             .iter()
             .map(|h| trim_url(h))
-            .filter(|h| *h != own_hub)
+            .filter(|h| *h != own_hub && Some(h.as_str()) != hint)
             .collect()
     }
 
-    fn check_master_pin(&self, pubkey: &str, master: &str) -> Result<()> {
-        let own = self.own_master_opt();
-        if pubkey == master || own.as_deref() == Some(pubkey) {
-            return Ok(());
-        }
-        if Some(pubkey.to_string()) == self.client.canonical_pubkey()
-            || pubkey == self.client.public_key()
-        {
-            let own = self.own_master();
-            if master != own {
-                return Err(Error::MasterChanged {
-                    pubkey: pubkey.to_string(),
-                    pinned: own,
-                    fetched: master.to_string(),
-                });
-            }
-            return Ok(());
-        }
-        let key = format!("master/{pubkey}");
-        match self.store().get(&key)? {
-            None => Ok(self.store().put(&key, master.as_bytes())?),
-            Some(p) if p == master.as_bytes() => Ok(()),
-            Some(p) => {
-                let pinned = String::from_utf8_lossy(&p).into_owned();
-                self.emit(DeviceEvent::MasterChanged {
-                    pubkey: pubkey.to_string(),
-                    pinned: pinned.clone(),
-                    fetched: master.to_string(),
-                });
-                Err(Error::MasterChanged {
-                    pubkey: pubkey.to_string(),
-                    pinned,
-                    fetched: master.to_string(),
-                })
-            }
-        }
-    }
-
-    pub(crate) fn pins(&self, master: &str) -> Result<Option<Pins>> {
-        get_json::<Pins>(self.store(), &format!("devs/{master}"))
+    pub(crate) fn pins(&self, identity_id: &str) -> Result<Option<Pins>> {
+        get_json::<Pins>(self.store(), &format!("devs/{identity_id}"))
     }
 
     fn pin_devices(&self, list: &mut DeviceList) -> Result<()> {
-        let own = self.own_master_opt().as_deref() == Some(list.master.as_str());
+        let own = self.own_identity_opt().as_deref() == Some(list.identity_id.as_str());
         let own_id = if own {
             get_json::<StoredKey>(self.store(), "device/self")?.map(|k| k.device_id)
         } else {
             None
         };
-        let pins = self.pins(&list.master)?;
+        let pins = self.pins(&list.identity_id)?;
         let had = pins.is_some();
         let mut next = pins.unwrap_or_default();
         for d in &mut list.devices {
@@ -1235,7 +1300,7 @@ impl Devices {
                     );
                     if had && own_id.as_deref() != Some(id.as_str()) {
                         self.emit(DeviceEvent::DeviceAdded {
-                            master: list.master.clone(),
+                            identity_id: list.identity_id.clone(),
                             own,
                             record: Box::new(d.record.clone()),
                         });
@@ -1245,7 +1310,7 @@ impl Devices {
                     d.blocked = true;
                     if pin.blocked.as_deref() != Some(d.record.dh_pubkey_hex.as_str()) {
                         self.emit(DeviceEvent::DeviceKeyChanged {
-                            master: list.master.clone(),
+                            identity_id: list.identity_id.clone(),
                             own,
                             device_id: id.clone(),
                             label: pin.label.clone(),
@@ -1296,7 +1361,7 @@ impl Devices {
             };
             if had && own_id.as_deref() != Some(id.as_str()) {
                 self.emit(DeviceEvent::DeviceRemoved {
-                    master: list.master.clone(),
+                    identity_id: list.identity_id.clone(),
                     own,
                     device_id: id.clone(),
                     label: pin.label.clone(),
@@ -1307,11 +1372,12 @@ impl Devices {
                 });
             }
         }
-        put_json(self.store(), &format!("devs/{}", list.master), &next)
+        put_json(self.store(), &format!("devs/{}", list.identity_id), &next)
     }
 
-    /// Own list: is this device still in it, should a detached paired subkey
-    /// be revoked, is any device about to go.
+    /// Own list: is this device still in it; on the master, revoke detached
+    /// subkeys and sign the idle limit of linked devices that have none; warn
+    /// about devices about to go.
     async fn own_housekeeping(&self, list: &DeviceList) -> Result<()> {
         let me = get_json::<StoredKey>(self.store(), "device/self")?;
         if let Some(me) = &me {
@@ -1319,33 +1385,71 @@ impl Devices {
                 .detached
                 .iter()
                 .find(|d| d.record.device_id == me.device_id);
-            if det.is_some() || list.retired.contains(&me.device_id) {
-                let record = match det {
-                    Some(d) => d.record.clone(),
-                    None => self.own_record().await?,
-                };
+            if det.is_some()
+                || list.retired.contains(&me.device_id)
+                || list.chain.verify_cert(&self.own_cert()?).is_err()
+            {
                 *self.shared.publish.lock().await = None;
+                let record = match det {
+                    Some(d) => Some(d.record.clone()),
+                    None => self.own_record().ok(),
+                };
                 let idle = det
                     .and_then(|d| d.idle_policy.as_ref())
                     .map(|p| p.max_idle_days);
-                let _ = self.detached(&record, idle).await;
+                let _ = self.detached(record.as_ref(), idle).await;
             }
         }
-        if let Some(seed) = self.client.identity().master_seed() {
-            let me_key = self.client.identity().public_key_hex();
+        if self.is_master() {
+            let me_key = self.identity().public_key_hex();
             for d in &list.detached {
                 let subkey = &d.record.signer_pubkey;
                 let key = format!("revoked/{subkey}");
                 if *subkey == me_key || self.store().get(&key)?.is_some() {
                     continue;
                 }
-                match self.revoke_subkey(&seed, subkey).await {
+                match self.revoke_subkey(subkey).await {
                     Ok(_) => {
                         self.store().put(&key, b"1")?;
                         self.emit(DeviceEvent::DeviceRevoked {
                             device_id: d.record.device_id.clone(),
                             label: d.record.label.clone(),
                             subkey_pubkey: subkey.clone(),
+                        });
+                    }
+                    Err(Error::Status { .. } | Error::Transient { .. }) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            for d in &list.devices {
+                if d.is_master || d.idle_policy.is_some() || d.record.signer_pubkey == me_key {
+                    continue;
+                }
+                let pending_key = format!("idle/pending/{}", d.record.signer_pubkey);
+                let days = self
+                    .store()
+                    .get(&pending_key)?
+                    .and_then(|b| String::from_utf8_lossy(&b).parse::<u32>().ok())
+                    .unwrap_or(DEFAULT_IDLE_DAYS);
+                let policy = self.identity().sign_idle_policy(
+                    &d.record.device_id,
+                    days,
+                    1,
+                    Some(unix_now()),
+                )?;
+                let path = format!(
+                    "/identity/{}/device-keys/{}/idle-policy",
+                    encode(&policy.identity_id),
+                    encode(&d.record.device_id)
+                );
+                let body =
+                    serde_json::to_value(&policy).map_err(|e| Error::Request(e.to_string()))?;
+                match self.to_home_hubs(Method::PUT, &path, &body).await {
+                    Ok(()) => {
+                        self.store().delete(&pending_key)?;
+                        self.emit(DeviceEvent::IdleLimitSet {
+                            device_id: d.record.device_id.clone(),
+                            days,
                         });
                     }
                     Err(Error::Status { .. } | Error::Transient { .. }) => {}
@@ -1359,9 +1463,10 @@ impl Devices {
             let (Some(seen), true) = (d.last_seen_at, days > 0) else {
                 continue;
             };
-            if me
-                .as_ref()
-                .is_some_and(|m| m.device_id == d.record.device_id)
+            if d.is_master
+                || me
+                    .as_ref()
+                    .is_some_and(|m| m.device_id == d.record.device_id)
             {
                 continue;
             }
@@ -1382,63 +1487,67 @@ impl Devices {
 
     // ---- decisions the user makes ----
 
-    /// The user checked and accepts the master now served for `pubkey`.
-    pub async fn accept_master(&self, pubkey: &str) -> Result<()> {
-        self.store().delete(&format!("master/{pubkey}"))?;
-        lock(&self.shared.master_of_key).remove(pubkey);
-        self.list(pubkey, &ListOptions::fresh()).await.map(|_| ())
+    /// After an identity conflict: the user checked (out of band) and accepts
+    /// the chain the hub serves now. The pin is replaced and the conversation
+    /// unblocked.
+    pub async fn accept_identity_head(&self, identity_id: &str) -> Result<()> {
+        self.store().delete(&format!("conflict/{identity_id}"))?;
+        self.store().delete(&format!("control/{identity_id}"))?;
+        self.invalidate(identity_id);
+        self.list(identity_id, &ListOptions::fresh())
+            .await
+            .map(|_| ())
     }
 
-    /// The user checked and accepts the new key of a known device of `master`.
-    pub fn accept_device_key(&self, master: &str, device_id: &str) -> Result<()> {
-        let mut pins = self.pins(master)?.unwrap_or_default();
+    /// The user checked and accepts the new key of a known device of `identity_id`.
+    pub fn accept_device_key(&self, identity_id: &str, device_id: &str) -> Result<()> {
+        let mut pins = self.pins(identity_id)?.unwrap_or_default();
         if let Some(pin) = pins.get_mut(device_id) {
             if let Some(key) = pin.blocked.take() {
                 pin.dh = key;
                 pin.signer = None;
             }
         }
-        put_json(self.store(), &format!("devs/{master}"), &pins)?;
-        self.invalidate(master);
+        put_json(self.store(), &format!("devs/{identity_id}"), &pins)?;
+        self.invalidate(identity_id);
         Ok(())
     }
 
-    /// Where a member of another hub is reached, and (when the program knows
-    /// it) the master it belongs to.
-    pub fn remember_peer(
-        &self,
-        pubkey: &str,
-        hub_url: Option<&str>,
-        master_pubkey: Option<&str>,
-    ) -> Result<()> {
+    /// Where an identity on another hub is reached.
+    pub fn remember_peer(&self, pubkey: &str, hub_url: Option<&str>) -> Result<()> {
         if let Some(h) = hub_url {
             self.store()
                 .put(&format!("hub/{pubkey}"), trim_url(h).as_bytes())?;
-        }
-        if let Some(m) = master_pubkey {
-            let key = format!("master/{pubkey}");
-            if self.store().get(&key)?.is_none() {
-                self.store().put(&key, m.as_bytes())?;
-            }
         }
         Ok(())
     }
 
     /// The pinned key of a known device, for reading what it sent after it
     /// left the list.
-    pub fn pinned_device(&self, master: &str, device_id: &str) -> Result<Option<PinnedDevice>> {
-        Ok(self.pins(master)?.and_then(|mut p| p.remove(device_id)))
+    pub fn pinned_device(
+        &self,
+        identity_id: &str,
+        device_id: &str,
+    ) -> Result<Option<PinnedDevice>> {
+        Ok(self
+            .pins(identity_id)?
+            .and_then(|mut p| p.remove(device_id)))
     }
 
-    /// A record a peer presented inline (a voice roster), verified and
-    /// checked against the pins: `Ok(true)` to use it, `Ok(false)` when the
-    /// device's key changed since it was pinned.
-    pub fn check_presented(&self, pubkey: &str, record: &DeviceKeyRecord) -> Result<bool> {
-        if !verify_device_record(record, unix_now()) {
+    /// A record a peer presented inline (a voice roster), with the chain it
+    /// came with: the chain is checked against the pin, the record against the
+    /// chain, the key against the device pins. `Ok(true)` to use it,
+    /// `Ok(false)` when the device's key changed since it was pinned.
+    pub fn check_presented(
+        &self,
+        record: &DeviceKeyRecord,
+        control: Option<&[ControlRecord]>,
+    ) -> Result<bool> {
+        let chain = self.check_chain(&record.identity_id, control, None)?;
+        if !verify_device_record(record, &chain, unix_now()) {
             return Err(Error::Crypto("the device record does not verify".into()));
         }
-        self.check_master_pin(pubkey, &record.master_pubkey)?;
-        let mut pins = self.pins(&record.master_pubkey)?.unwrap_or_default();
+        let mut pins = self.pins(&record.identity_id)?.unwrap_or_default();
         match pins.get(&record.device_id) {
             Some(pin) => Ok(pin.dh == record.dh_pubkey_hex),
             None => {
@@ -1451,11 +1560,7 @@ impl Devices {
                         ..Default::default()
                     },
                 );
-                put_json(
-                    self.store(),
-                    &format!("devs/{}", record.master_pubkey),
-                    &pins,
-                )?;
+                put_json(self.store(), &format!("devs/{}", record.identity_id), &pins)?;
                 Ok(true)
             }
         }
@@ -1465,7 +1570,7 @@ impl Devices {
 /// How [`Devices::list`] reads a list.
 #[derive(Clone, Debug, Default)]
 pub struct ListOptions {
-    /// Where a member of another hub lives (default: what
+    /// Where an identity on another hub lives (default: what
     /// [`Devices::remember_peer`] stored).
     pub hub: Option<String>,
     /// Skip the ten-minute cache.

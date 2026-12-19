@@ -125,7 +125,8 @@ fn has_unsupported_body(op: &Mapping) -> bool {
 }
 
 /// Optional `nullable: true` properties of request bodies, as (generated type, field) pairs. Typify gives an inline
-/// body the name `<OperationId>Body`; component schemas are followed through every `$ref` below a body.
+/// body the name `<OperationId>Body` and a nested inline object the parent's name plus the field (plus `Item` for an
+/// array's elements); component schemas are followed through every `$ref` below a body.
 fn tri_state_fields(spec: &Value) -> BTreeSet<(String, String)> {
     let mut found = BTreeSet::new();
     let schemas = spec.get("components").and_then(|c| c.get("schemas"));
@@ -199,11 +200,21 @@ fn collect_tri_state(
             {
                 found.insert((name.to_string(), field.to_string()));
             }
-            collect_tri_state("", prop, schemas, seen, found);
+            let child = if name.is_empty() {
+                String::new()
+            } else {
+                format!("{name}{}", pascal(field))
+            };
+            collect_tri_state(&child, prop, schemas, seen, found);
         }
     }
     if let Some(items) = schema.get("items") {
-        collect_tri_state("", items, schemas, seen, found);
+        let child = if name.is_empty() {
+            String::new()
+        } else {
+            format!("{name}Item")
+        };
+        collect_tri_state(&child, items, schemas, seen, found);
     }
     for key in ["allOf", "oneOf", "anyOf"] {
         if let Some(Value::Sequence(parts)) = schema.get(key) {

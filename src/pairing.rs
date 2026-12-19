@@ -1,24 +1,29 @@
-//! Pairing a new device to an identity (multi-device.md). All calls go to an
-//! explicit hub and carry no session: the offer and the claim carry their own
-//! signatures and the token gates the rest.
+//! Pairing a new device to an identity (multi-device.md, identity-control.md
+//! §8). Only the master links a device. All calls go to an explicit hub and
+//! carry no session: the offer and the claim carry their own signatures and the
+//! token gates the rest.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rand::RngExt;
 use reqwest::Method;
+use wavvon_identity::ControlChain;
 
 use crate::client::encode;
+use crate::control::{get_control_chain, to_every_hub};
+use crate::ecies;
 use crate::error::{Error, PairingError, Result};
 use crate::history::{
     download_history, open_history, seal_history, upload_history, HistoryMessage,
 };
 use crate::hub_http::{hub_base, hub_call, hub_json, HubCallOptions};
+use crate::identity::{unix_now, CertOptions, Identity};
 use crate::identity_wire::{
-    build_pairing_claim, build_pairing_offer, build_subkey_cert, verify_pairing_offer,
-    PairingClaim, PairingComplete, PairingOffer, PairingStatus, SubkeyCert, SubkeyCertSpec,
+    build_pairing_claim, verify_pairing_offer, PairingClaim, PairingComplete, PairingOffer,
+    PairingStatus, SubkeyCert,
 };
-use crate::master::{master_seed_from_entropy, public_key_of};
-use crate::{ecies, Identity};
+use crate::store::StateStore;
 
 #[derive(Clone, Debug)]
 pub struct PairingPollOptions {
@@ -37,12 +42,6 @@ impl Default for PairingPollOptions {
             timeout: Duration::from_secs(320),
         }
     }
-}
-
-fn now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 pub async fn post_pairing_offer(
@@ -90,21 +89,24 @@ pub async fn get_pairing_status(
     hub_json(hub, Method::GET, &path, None, opts).await
 }
 
-async fn poll_status(
-    hub: &str,
+async fn poll_status_any(
+    hubs: &[String],
     token: &str,
     done: impl Fn(&PairingStatus) -> bool,
     opts: &PairingPollOptions,
-) -> Result<PairingStatus> {
+) -> Result<(String, PairingStatus)> {
     let deadline = Instant::now() + opts.timeout;
     loop {
-        match get_pairing_status(hub, token, &opts.call).await {
-            Ok(PairingStatus::Expired) => return Err(PairingError::Expired.into()),
-            Ok(status) if done(&status) => return Ok(status),
-            Ok(_) => {}
-            // "not now" is not an answer: keep polling until the offer lapses
-            Err(Error::Transient { .. }) => {}
-            Err(e) => return Err(e),
+        for hub in hubs {
+            match get_pairing_status(hub, token, &opts.call).await {
+                Ok(PairingStatus::Expired) => return Err(PairingError::Expired.into()),
+                Ok(status) if done(&status) => return Ok((hub.clone(), status)),
+                Ok(_) => {}
+                // "not now" is not an answer: keep polling until the offer lapses
+                Err(Error::Transient { .. }) => {}
+                Err(e) if hubs.len() == 1 => return Err(e),
+                Err(_) => {}
+            }
         }
         if Instant::now() >= deadline {
             return Err(PairingError::Timeout.into());
@@ -131,7 +133,7 @@ pub fn generate_subkey_seed() -> [u8; 32] {
 /// device's key as `ab:cd:...`. The new device shows its own, the existing one
 /// shows the claim's, and the user approves only when they match; otherwise a
 /// hub relaying the offer could post a claim of its own and be handed a
-/// master-signed cert and the wrapped DM key.
+/// controller-signed cert and the wrapped DM key.
 pub fn device_fingerprint(pubkey_hex: &str) -> String {
     let lower = pubkey_hex.to_lowercase();
     lower
@@ -143,20 +145,21 @@ pub fn device_fingerprint(pubkey_hex: &str) -> String {
         .join(":")
 }
 
-// --- Existing device ---
+// --- Master ---
 
 #[derive(Clone, Debug)]
 pub struct PairingHost {
     pub offer: PairingOffer,
     /// The pairing code to show: the signed offer, verbatim JSON.
     pub code: String,
+    /// The first home hub that took the offer (updated to the one that took the claim).
     pub hub_url: String,
+    /// Every home hub that took it: the new device claims on one of them.
+    pub hubs: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
 pub struct CreatePairingOffer {
-    /// Hubs the new device may claim on. Default: just `hub`.
-    pub home_hubs: Option<Vec<String>>,
     /// Seconds the offer lives. Default 300.
     pub ttl_seconds: u64,
     pub now: u64,
@@ -167,36 +170,54 @@ pub struct CreatePairingOffer {
 impl Default for CreatePairingOffer {
     fn default() -> Self {
         Self {
-            home_hubs: None,
             ttl_seconds: 300,
-            now: now_secs(),
+            now: unix_now(),
             token: None,
         }
     }
 }
 
-/// Existing device, step 1: signs an offer as the master and posts it to
-/// `hub`. `entropy` is the seed of the identity that holds the master.
+/// Master, step 1: signs an offer against the head and posts it to every home
+/// hub (the new device may claim on any). `home_hubs` is the identity's home
+/// hub list: linking needs one ([`Error::NoHomeHub`] when it is empty). Errors
+/// when no hub took the offer.
 pub async fn create_pairing_offer(
-    hub: &str,
-    entropy: &[u8; 32],
+    identity: &Identity,
+    home_hubs: &[String],
     spec: CreatePairingOffer,
     opts: &HubCallOptions,
 ) -> Result<PairingHost> {
-    let hub_url = hub_base(hub)?;
-    let offer = build_pairing_offer(
-        &master_seed_from_entropy(entropy)?,
-        spec.home_hubs.unwrap_or_else(|| vec![hub_url.clone()]),
+    let hubs = home_hubs
+        .iter()
+        .map(|h| hub_base(h))
+        .collect::<Result<Vec<_>>>()?;
+    if hubs.is_empty() {
+        return Err(Error::NoHomeHub);
+    }
+    let offer = identity.sign_pairing_offer(
+        hubs.clone(),
         &spec.token.unwrap_or_else(generate_pairing_token),
         spec.now,
         spec.now + spec.ttl_seconds,
-    );
-    post_pairing_offer(&hub_url, &offer, opts).await?;
+    )?;
+    let out = to_every_hub(&hubs, |hub| {
+        let offer = offer.clone();
+        async move { post_pairing_offer(&hub, &offer, opts).await }
+    })
+    .await;
+    if out.accepted.is_empty() {
+        return Err(out
+            .failed
+            .into_iter()
+            .next()
+            .map_or(PairingError::Unreachable.into(), |(_, e)| e));
+    }
     let code = serde_json::to_string(&offer).map_err(|e| Error::Request(e.to_string()))?;
     Ok(PairingHost {
         offer,
         code,
-        hub_url,
+        hub_url: out.accepted[0].clone(),
+        hubs: out.accepted,
     })
 }
 
@@ -208,14 +229,19 @@ pub struct PairingClaimInfo {
     pub fingerprint: String,
 }
 
-/// Existing device, step 2: waits for the new device's claim. Errors with
-/// `PairingError::{Expired, Timeout}`.
+/// Master, step 2: waits for the new device's claim on any home hub that took
+/// the offer. Errors with `PairingError::{Expired, Timeout}`.
 pub async fn await_pairing_claim(
-    host: &PairingHost,
+    host: &mut PairingHost,
     opts: &PairingPollOptions,
 ) -> Result<PairingClaimInfo> {
-    let status = poll_status(
-        &host.hub_url,
+    let hubs = if host.hubs.is_empty() {
+        vec![host.hub_url.clone()]
+    } else {
+        host.hubs.clone()
+    };
+    let (hub, status) = poll_status_any(
+        &hubs,
         &host.offer.pairing_token,
         |s| matches!(s, PairingStatus::Claimed { .. }),
         opts,
@@ -228,6 +254,7 @@ pub async fn await_pairing_claim(
     else {
         return Err(PairingError::WrongIdentity.into());
     };
+    host.hub_url = hub;
     Ok(PairingClaimInfo {
         fingerprint: device_fingerprint(&subkey_pubkey),
         subkey_pubkey,
@@ -235,60 +262,73 @@ pub async fn await_pairing_claim(
     })
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ApprovePairing {
     pub now: u64,
-    /// A prefs-blob key ([`derive_prefs_blob_key`](crate::master::derive_prefs_blob_key))
-    /// to hand over too; otherwise the new device starts fresh.
-    pub blob_key: Option<[u8; 32]>,
+    /// Hand the prefs-blob key this identity holds to the new device (default
+    /// true); otherwise the new device starts fresh.
+    pub hand_blob_key: bool,
     /// "Transfer message history?": what this device can show of every
     /// conversation ([`Dms::export_history`](crate::Dms::export_history)),
     /// sealed and uploaded for the new device. `None` sends none.
     pub history: Option<Vec<HistoryMessage>>,
     /// Keep attachments in the history bundle; drop them when it would be too large.
     pub include_attachments: bool,
+    /// The idle limit the user chose in the link dialog, in days (0 = never).
+    /// Kept in `store` (the one the device layer uses) until the new device
+    /// publishes its record; the master's device layer then signs it. Without
+    /// a choice it signs `DEFAULT_IDLE_DAYS`.
+    pub idle_days: Option<u32>,
+    pub store: Option<Arc<dyn StateStore>>,
 }
 
 impl Default for ApprovePairing {
     fn default() -> Self {
         Self {
-            now: now_secs(),
-            blob_key: None,
+            now: unix_now(),
+            hand_blob_key: true,
             history: None,
             include_attachments: true,
+            idle_days: None,
+            store: None,
         }
     }
 }
 
-/// Existing device, step 3, after the user has matched the fingerprints:
-/// issues the new device a master-signed cert, wraps the prefs-blob key for
-/// it and, when asked, uploads the message history sealed under a fresh key
-/// wrapped for it. Returns the cert.
+/// Master, step 3, after the user has matched the fingerprints: issues the new
+/// device a cert in the head's era and, when asked, uploads the message
+/// history sealed under a fresh key wrapped for the new device. The new device
+/// makes its own DM key. Returns the cert.
 pub async fn approve_pairing(
     host: &PairingHost,
-    entropy: &[u8; 32],
+    identity: &Identity,
     claim: &PairingClaimInfo,
     spec: ApprovePairing,
     opts: &HubCallOptions,
 ) -> Result<SubkeyCert> {
-    let cert = build_subkey_cert(
-        &master_seed_from_entropy(entropy)?,
-        SubkeyCertSpec {
-            subkey_pubkey: claim.subkey_pubkey.clone(),
-            device_label: claim.device_label.clone(),
-            issued_at: spec.now,
+    let cert = identity.issue_cert(
+        &claim.subkey_pubkey,
+        &claim.device_label,
+        CertOptions {
+            issued_at: Some(spec.now),
             not_after: None,
             fallback_hubs: vec![host.hub_url.clone()],
         },
-    );
-    let wrapped_blob_key_hex = match &spec.blob_key {
-        Some(key) => ecies::wrap_blob_key(key, &claim.subkey_pubkey)?,
-        None => String::new(),
-    };
+    )?;
+    if let (Some(days), Some(store)) = (spec.idle_days, &spec.store) {
+        store.put(
+            &format!("idle/pending/{}", claim.subkey_pubkey),
+            days.to_string().as_bytes(),
+        )?;
+    }
+    let blob_key = spec.hand_blob_key.then(|| identity.blob_key()).flatten();
     let mut complete = PairingComplete {
         pairing_token: host.offer.pairing_token.clone(),
         cert: cert.clone(),
-        wrapped_blob_key_hex,
+        wrapped_blob_key_hex: match blob_key {
+            Some(key) => ecies::wrap_blob_key(&key, &claim.subkey_pubkey)?,
+            None => String::new(),
+        },
         wrapped_history_key_hex: None,
         history_sha256: None,
     };
@@ -312,16 +352,15 @@ pub async fn approve_pairing(
 
 // --- New device ---
 
-/// Reads and checks a pairing code: JSON, a valid master signature, not
-/// expired at `now` (unix seconds). Errors with `PairingError::{InvalidCode, Expired}`.
+/// Reads a pairing code: JSON of the right shape, not expired at `now` (unix
+/// seconds). The signature is checked by [`claim_pairing`] against the
+/// identity's chain, which it reads first. Errors with
+/// `PairingError::{InvalidCode, Expired}`.
 pub fn parse_pairing_code(code: &str, now: u64) -> Result<PairingOffer> {
     let offer: PairingOffer =
         serde_json::from_str(code.trim()).map_err(|_| PairingError::InvalidCode)?;
-    if offer.pairing_token.is_empty()
-        || offer.master_pubkey.is_empty()
-        || offer.home_hubs.is_empty()
-        || !verify_pairing_offer(&offer)
-    {
+    let hex64 = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if offer.pairing_token.is_empty() || !hex64(&offer.identity_id) || offer.home_hubs.is_empty() {
         return Err(PairingError::InvalidCode.into());
     }
     if offer.expires_at <= now {
@@ -332,6 +371,9 @@ pub fn parse_pairing_code(code: &str, now: u64) -> Result<PairingOffer> {
 
 pub struct ClaimedPairing {
     pub offer: PairingOffer,
+    /// The chain the offer verified under (read from the claiming hub,
+    /// self-certifying from the id in the code).
+    pub chain: ControlChain,
     pub subkey_seed: [u8; 32],
     pub subkey_pubkey: String,
     pub device_label: String,
@@ -350,10 +392,13 @@ impl std::fmt::Debug for ClaimedPairing {
     }
 }
 
-/// New device, step 1: claims the offer on its first reachable home hub with a
-/// fresh subkey (any of them can take it, so one hostile or down hub does not
-/// block pairing). `subkey_seed` supplies the seed instead of drawing one.
-/// Errors with `PairingError::Unreachable` when no hub takes it.
+/// New device, step 1: on its first reachable home hub, reads the identity's
+/// chain, checks the offer was signed by the head's controller against that
+/// head, and claims it with a fresh subkey (any home hub can take it, so one
+/// hostile or down hub does not block pairing). `subkey_seed` supplies the
+/// seed instead of drawing one. Errors with `PairingError::WrongIdentity` when
+/// no hub serves a chain the offer verifies under, `Unreachable` when none
+/// answers.
 pub async fn claim_pairing(
     offer: &PairingOffer,
     device_label: &str,
@@ -361,32 +406,53 @@ pub async fn claim_pairing(
     opts: &HubCallOptions,
 ) -> Result<ClaimedPairing> {
     let seed = subkey_seed.unwrap_or_else(generate_subkey_seed);
-    let subkey_pubkey = public_key_of(&seed);
+    let subkey_pubkey = hex::encode(
+        ed25519_dalek::SigningKey::from_bytes(&seed)
+            .verifying_key()
+            .to_bytes(),
+    );
     let label = match device_label.trim() {
         "" => "New device",
         l => l,
     }
     .to_string();
     let claim = build_pairing_claim(&seed, &offer.pairing_token, &subkey_pubkey, &label);
+    let mut mismatch = false;
     for hub in &offer.home_hubs {
-        if post_pairing_claim(hub, &claim, opts).await.is_ok() {
-            return Ok(ClaimedPairing {
-                offer: offer.clone(),
-                subkey_seed: seed,
-                fingerprint: device_fingerprint(&subkey_pubkey),
-                subkey_pubkey,
-                device_label: label,
-                hub_url: hub.trim_end_matches('/').to_string(),
-            });
+        let Ok(Some(chain)) = get_control_chain(hub, &offer.identity_id, opts).await else {
+            continue;
+        };
+        if !verify_pairing_offer(offer, &chain) {
+            mismatch = true;
+            continue;
         }
+        if post_pairing_claim(hub, &claim, opts).await.is_err() {
+            continue;
+        }
+        return Ok(ClaimedPairing {
+            offer: offer.clone(),
+            chain,
+            subkey_seed: seed,
+            fingerprint: device_fingerprint(&subkey_pubkey),
+            subkey_pubkey,
+            device_label: label,
+            hub_url: hub.trim_end_matches('/').to_string(),
+        });
     }
-    Err(PairingError::Unreachable.into())
+    Err(if mismatch {
+        PairingError::WrongIdentity
+    } else {
+        PairingError::Unreachable
+    }
+    .into())
 }
 
 pub struct PairedDevice {
-    pub subkey_seed: [u8; 32],
+    /// This device's keys: a linked device of the identity, ready to log in.
+    /// Persist `identity.to_json()`.
+    pub identity: Identity,
     pub cert: SubkeyCert,
-    /// The prefs-blob key, when the other device handed it over.
+    /// The prefs-blob key, when the master handed it over (also stored in `identity`).
     pub blob_key: Option<[u8; 32]>,
     /// The message history the other device sent, checked against its hash:
     /// import it with [`Dms::import_history`](crate::Dms::import_history).
@@ -403,23 +469,16 @@ impl std::fmt::Debug for PairedDevice {
     }
 }
 
-impl PairedDevice {
-    /// A login-ready identity: the device key, presenting the cert.
-    pub fn identity(&self) -> Result<Identity> {
-        Ok(Identity::device(self.subkey_seed, self.cert.clone())?)
-    }
-}
-
-/// New device, step 2: waits for the existing device to approve, then checks
-/// what came back. The cert must name the master the code named and this
-/// device's subkey with a valid signature: the hub must not pick which identity
-/// this device joins (`PairingError::WrongIdentity` otherwise).
+/// New device, step 2: waits for the master to approve, then checks what came
+/// back. The cert must name the identity the code named and this device's
+/// subkey, signed by the head's controller: the hub must not pick which
+/// identity this device joins (`PairingError::WrongIdentity` otherwise).
 pub async fn await_pairing_complete(
     claimed: &ClaimedPairing,
     opts: &PairingPollOptions,
 ) -> Result<PairedDevice> {
-    let status = poll_status(
-        &claimed.hub_url,
+    let (_, status) = poll_status_any(
+        std::slice::from_ref(&claimed.hub_url),
         &claimed.offer.pairing_token,
         |s| matches!(s, PairingStatus::Complete { .. }),
         opts,
@@ -434,9 +493,9 @@ pub async fn await_pairing_complete(
     else {
         return Err(PairingError::WrongIdentity.into());
     };
-    if cert.master_pubkey != claimed.offer.master_pubkey
+    if cert.identity_id != claimed.offer.identity_id
         || cert.subkey_pubkey != claimed.subkey_pubkey
-        || cert.verify().is_err()
+        || claimed.chain.verify_cert(&cert).is_err()
     {
         return Err(PairingError::WrongIdentity.into());
     }
@@ -466,8 +525,15 @@ pub async fn await_pairing_complete(
     let blob_key = Some(wrapped_blob_key_hex)
         .filter(|w| !w.is_empty())
         .and_then(|w| ecies::unwrap_blob_key(&w, &claimed.subkey_seed).ok());
+    let identity = Identity::from_pairing(
+        claimed.subkey_seed,
+        cert.clone(),
+        claimed.chain.records(),
+        &claimed.device_label,
+        blob_key,
+    )?;
     Ok(PairedDevice {
-        subkey_seed: claimed.subkey_seed,
+        identity,
         cert,
         blob_key,
         history,

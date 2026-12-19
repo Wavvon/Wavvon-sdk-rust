@@ -5,14 +5,7 @@ use std::path::PathBuf;
 
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::Value;
-use wavvon_identity::{
-    DeviceIdlePolicy, DeviceKeyRecord, DeviceKeyRetirement, DmEnvelopeV3, DmSlot,
-};
-use wavvon_sdk::auth::{Identity, SubkeyCert};
-use wavvon_sdk::device_keys::{
-    build_device_idle_policy, build_device_key_record, build_device_retirement,
-    verify_device_record,
-};
+use wavvon_identity::{DmEnvelopeV3, DmSlot};
 
 struct Vectors {
     root: Value,
@@ -80,20 +73,6 @@ fn n32(v: &Value) -> u32 {
 
 fn x_pub(secret: &[u8; 32]) -> [u8; 32] {
     x25519_dalek::x25519(*secret, x25519_dalek::X25519_BASEPOINT_BYTES)
-}
-
-fn subkey_cert(vectors: &Vectors) -> SubkeyCert {
-    let v = vectors.vector("subkey_cert");
-    let i = &v["inputs"];
-    SubkeyCert {
-        master_pubkey: s(&i["master_pubkey"]).into(),
-        subkey_pubkey: s(&i["subkey_pubkey"]).into(),
-        device_label: s(&i["device_label"]).into(),
-        issued_at: i["issued_at"].as_u64().unwrap(),
-        not_after: None,
-        fallback_hubs: vec![],
-        signature: s(&v["signature"]).into(),
-    }
 }
 
 fn check_signed(vectors: &Vectors, name: &str, signing: Vec<u8>) {
@@ -188,100 +167,6 @@ fn plaintext_dm_signatures() {
             &members,
         ),
     );
-}
-
-fn device_record(vectors: &Vectors) -> DeviceKeyRecord {
-    let v = vectors.vector("device_dh_key");
-    let i = &v["inputs"];
-    build_device_key_record(
-        &SigningKey::from_bytes(&b32(&i["signer_seed"])),
-        subkey_cert(vectors),
-        s(&i["device_id"]),
-        s(&i["dh_pubkey"]),
-        s(&i["label"]),
-        i["issued_at"].as_u64().unwrap(),
-    )
-}
-
-#[test]
-fn device_dh_key() {
-    let Some(vectors) = load() else { return };
-    let v = vectors.vector("device_dh_key");
-    let i = &v["inputs"];
-    check_signed(
-        &vectors,
-        "device_dh_key",
-        DeviceKeyRecord::signing_bytes(
-            s(&i["master_pubkey"]),
-            s(&i["device_id"]),
-            s(&i["signer_pubkey"]),
-            s(&i["dh_pubkey"]),
-            s(&i["label"]),
-            i["issued_at"].as_u64().unwrap(),
-        ),
-    );
-    let record = device_record(&vectors);
-    assert_eq!(record.signature, s(&v["signature"]));
-    assert!(verify_device_record(&record, 0));
-    let mut relabelled = record.clone();
-    relabelled.label = "phone".into();
-    assert!(!verify_device_record(&relabelled, 0));
-    let mut foreign = record;
-    foreign.signer_cert.signature = s(&v["signature"]).into();
-    assert!(!verify_device_record(&foreign, 0));
-    let alice = b32(&vectors.vector("dr_session_v3")["inputs"]["alice_device_scalar"]);
-    assert_eq!(
-        hex::encode(wavvon_identity::dm::device_dh_public(&alice)),
-        s(&i["dh_pubkey"])
-    );
-}
-
-#[test]
-fn device_retire_and_idle() {
-    let Some(vectors) = load() else { return };
-    let record = device_record(&vectors);
-    for name in ["device_retire", "device_idle"] {
-        let v = vectors.vector(name);
-        let i = &v["inputs"];
-        let master = SigningKey::from_bytes(&b32(&i["signer_seed"]));
-        let device = SigningKey::from_bytes(&b32(&i["device_signer_seed"]));
-        let (mk, id) = (s(&i["master_pubkey"]), s(&i["device_id"]));
-        if name == "device_retire" {
-            let at = i["retired_at"].as_u64().unwrap();
-            check_signed(
-                &vectors,
-                name,
-                DeviceKeyRetirement::signing_bytes(mk, id, at),
-            );
-            let by_master = build_device_retirement(&master, mk, id, at);
-            let by_device = build_device_retirement(&device, mk, id, at);
-            assert_eq!(by_master.signature, s(&v["signature"]));
-            assert_eq!(by_device.signature, s(&v["signature_by_device"]));
-            by_master.verify(None).unwrap();
-            by_device.verify(Some(&record)).unwrap();
-            assert!(by_device.verify(None).is_err());
-        } else {
-            let (days, seq, at) = (
-                n32(&i["max_idle_days"]),
-                i["sequence"].as_u64().unwrap(),
-                i["issued_at"].as_u64().unwrap(),
-            );
-            check_signed(
-                &vectors,
-                name,
-                DeviceIdlePolicy::signing_bytes(mk, id, days, seq, at),
-            );
-            let by_master = build_device_idle_policy(&master, mk, id, days, seq, at);
-            let by_device = build_device_idle_policy(&device, mk, id, days, seq, at);
-            assert_eq!(by_master.signature, s(&v["signature"]));
-            assert_eq!(by_device.signature, s(&v["signature_by_device"]));
-            by_master.verify(None).unwrap();
-            by_device.verify(Some(&record)).unwrap();
-            let mut changed = by_device;
-            changed.max_idle_days = 7;
-            assert!(changed.verify(Some(&record)).is_err());
-        }
-    }
 }
 
 #[test]
@@ -405,45 +290,4 @@ fn history_wrap() {
         .try_into()
         .unwrap();
     assert_eq!(unwrap_blob_key(&wrapped, &subkey_seed).unwrap(), key);
-}
-
-#[test]
-fn device_identity_over_the_subkey_cert_vector() {
-    use wavvon_sdk::auth::AUTH_CHALLENGE_SCHEME;
-    use wavvon_sdk::error::AuthError;
-    let Some(vectors) = load() else { return };
-    let v = vectors.vector("subkey_cert");
-    let cert = subkey_cert(&vectors);
-    let fixtures = &vectors.root["fixtures"];
-    let seed32 = |name: &str| -> [u8; 32] { unhex(&fixtures[name]).try_into().unwrap() };
-
-    let device = Identity::device(seed32("subkey_seed"), cert.clone()).unwrap();
-    assert_eq!(device.public_key_hex(), s(&fixtures["subkey_pub"]));
-    assert_eq!(device.master_public_key_hex(), s(&fixtures["master_pub"]));
-    assert!(!device.holds_master());
-    assert_eq!(
-        device.subkey_cert().unwrap().to_signing_bytes(),
-        unhex(&v["signing_bytes"])
-    );
-    let plain = Identity::from_seed(seed32("subkey_seed"));
-    let challenge = "00".repeat(32);
-    assert_eq!(
-        device
-            .sign_challenge(&challenge, Some(AUTH_CHALLENGE_SCHEME), "")
-            .unwrap(),
-        plain
-            .sign_challenge(&challenge, Some(AUTH_CHALLENGE_SCHEME), "")
-            .unwrap()
-    );
-
-    assert_eq!(
-        Identity::device(seed32("master_seed"), cert.clone()).err(),
-        Some(AuthError::CertNotForThisKey)
-    );
-    let mut forged = cert;
-    forged.device_label = "tablet".into();
-    assert_eq!(
-        Identity::device(seed32("subkey_seed"), forged).err(),
-        Some(AuthError::CertSignatureInvalid)
-    );
 }

@@ -1,8 +1,8 @@
-//! The hub-synced prefs blob: settings encrypted under a key derived from the
-//! master seed and stored on the home hubs, which only ever hold ciphertext. The
-//! envelope is master-signed; the layout is the desktop's `prefs_blob.rs`.
+//! The hub-synced prefs blob: settings encrypted under a random key the
+//! master makes and pairing hands to every device, stored on the home hubs,
+//! which only ever hold ciphertext. Any linked device writes it: its subkey
+//! signs and its cert rides along (SignedPrefsBlob v2).
 
-use ed25519_dalek::{Signer, SigningKey};
 use rand::RngExt;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
@@ -11,9 +11,9 @@ use serde_json::{Map, Value};
 use crate::backup::{open, seal};
 use crate::client::encode;
 use crate::error::{Error, Result};
-use crate::home_hub::get_home_hub_designation;
-use crate::hub_http::{hub_base, hub_call, HubCallOptions};
-use crate::master::{derive_prefs_blob_key, master_seed_from_entropy, public_key_of};
+use crate::hub_http::{hub_call, HubCallOptions};
+use crate::identity::Identity;
+use wavvon_identity::ControlChain;
 
 pub use wavvon_identity::SignedPrefsBlob;
 
@@ -59,27 +59,40 @@ fn empty_object() -> Value {
     Value::Object(Map::new())
 }
 
-/// Master-signs a blob over its ciphertext (hex). `blob_version` must exceed
-/// what the hub holds, or it answers 409 (`prefs_blob` vector).
+/// Signs a blob with this device's subkey and cert. `blob_version` must
+/// exceed what the hub holds, or it answers 409 (`prefs_blob` vector).
 pub fn build_prefs_blob(
-    master_seed: &[u8; 32],
+    identity: &Identity,
     blob_version: u64,
     ciphertext_hex: &str,
 ) -> Result<SignedPrefsBlob> {
-    let master_pubkey = public_key_of(master_seed);
+    let cert = identity
+        .subkey_cert()
+        .ok_or_else(|| Error::Request("a bare key has no cert to sign a blob with".into()))?;
     let ciphertext = hex::decode(ciphertext_hex)
         .map_err(|_| Error::Crypto("the prefs blob ciphertext is not hex".into()))?;
-    let bytes = SignedPrefsBlob::signing_bytes(&master_pubkey, blob_version, &ciphertext);
+    let signer_pubkey = identity.public_key_hex();
+    let bytes = SignedPrefsBlob::signing_bytes(
+        &cert.identity_id,
+        blob_version,
+        &ciphertext,
+        &signer_pubkey,
+    );
     Ok(SignedPrefsBlob {
-        master_pubkey,
+        identity_id: cert.identity_id.clone(),
         blob_version,
         ciphertext_hex: ciphertext_hex.to_string(),
-        signature: hex::encode(SigningKey::from_bytes(master_seed).sign(&bytes).to_bytes()),
+        signer_pubkey,
+        signer_cert: cert,
+        signature: identity.sign_hex(&bytes),
     })
 }
 
-pub fn verify_prefs_blob(blob: &SignedPrefsBlob) -> bool {
-    blob.verify().is_ok()
+/// The signer's cert is live under `chain` and its subkey signed the blob.
+pub fn verify_prefs_blob(blob: &SignedPrefsBlob, chain: &ControlChain) -> bool {
+    blob.identity_id == chain.identity_id()
+        && chain.verify_cert(&blob.signer_cert).is_ok()
+        && blob.verify_signature().is_ok()
 }
 
 /// Ciphertext hex: `nonce[12] || AES-256-GCM(ciphertext + tag)`, the layout the
@@ -107,14 +120,14 @@ pub fn decrypt_prefs_blob(ciphertext_hex: &str, blob_key: &[u8; 32]) -> Result<P
     serde_json::from_slice(&plain).map_err(|e| Error::Decode(e.to_string()))
 }
 
-/// The blob one hub holds for a master, or `None` on a 404. The endpoint takes
-/// no session: the envelope carries its own signature.
+/// The blob one hub holds for an identity, or `None` on a 404. The endpoint
+/// takes no session: the envelope carries its own signature.
 pub async fn get_prefs_blob(
     hub: &str,
-    master_pubkey: &str,
+    identity_id: &str,
     opts: &HubCallOptions,
 ) -> Result<Option<SignedPrefsBlob>> {
-    let path = format!("/identity/{}/prefs", encode(master_pubkey));
+    let path = format!("/identity/{}/prefs", encode(identity_id));
     let resp = hub_call(hub, Method::GET, &path, None, &[404], opts).await?;
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
@@ -132,57 +145,11 @@ pub async fn put_prefs_blob(
     blob: &SignedPrefsBlob,
     opts: &HubCallOptions,
 ) -> Result<()> {
-    let path = format!("/identity/{}/prefs", encode(&blob.master_pubkey));
+    let path = format!("/identity/{}/prefs", encode(&blob.identity_id));
     let body = serde_json::to_value(blob).map_err(|e| Error::Request(e.to_string()))?;
     hub_call(hub, Method::PUT, &path, Some(&body), &[], opts)
         .await
         .map(|_| ())
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct PrefsTargets {
-    /// Hubs to use when no designation is published, so the sync works before
-    /// anything is set up. Default: just `hub`.
-    pub fallback_hubs: Option<Vec<String>>,
-    /// The hub to try first.
-    pub preferred: Option<String>,
-}
-
-fn add(urls: &mut Vec<String>, u: &str) {
-    let u = u.trim_end_matches('/').to_string();
-    if !urls.contains(&u) {
-        urls.push(u);
-    }
-}
-
-/// Where a master's blob lives: the hubs it designated as home, else the
-/// fallback hubs. The designation is read from `hub`; a hub that refuses or is
-/// too old to serve one counts as none.
-pub async fn resolve_prefs_targets(
-    hub: &str,
-    master_pubkey: &str,
-    spec: &PrefsTargets,
-    opts: &HubCallOptions,
-) -> Result<Vec<String>> {
-    let mut urls: Vec<String> = Vec::new();
-    match get_home_hub_designation(hub, master_pubkey, opts).await {
-        Ok(Some(list)) => list.hubs.iter().for_each(|u| add(&mut urls, u)),
-        Ok(None) | Err(Error::Status { .. } | Error::Transient { .. }) => {}
-        Err(e) => return Err(e),
-    }
-    if urls.is_empty() {
-        match &spec.fallback_hubs {
-            Some(hubs) => hubs.iter().for_each(|u| add(&mut urls, u)),
-            None => add(&mut urls, &hub_base(hub)?),
-        }
-    }
-    if let Some(first) = spec.preferred.as_deref().map(|p| p.trim_end_matches('/')) {
-        if let Some(i) = urls.iter().position(|u| u == first) {
-            let preferred = urls.remove(i);
-            urls.insert(0, preferred);
-        }
-    }
-    Ok(urls)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -193,12 +160,11 @@ pub struct PrefsSnapshot {
 
 /// The protocol half of cross-device settings: pull the highest verified
 /// version from any home hub, push a new one to all of them, and recover from
-/// losing the version race. It holds no app state; the caller decides what goes
-/// in the contents and when to push.
+/// losing the version race. Any linked device reads and writes. It holds no app
+/// state; the caller decides what goes in the contents and when to push.
 pub struct PrefsBlobSync {
-    master_pubkey: String,
+    identity: Identity,
     key: [u8; 32],
-    seed: Option<[u8; 32]>,
     targets: Vec<String>,
     call: HubCallOptions,
     version: u64,
@@ -206,57 +172,36 @@ pub struct PrefsBlobSync {
 }
 
 impl PrefsBlobSync {
-    /// For the device that holds the identity's entropy: it reads and writes.
-    /// `targets` come from [`resolve_prefs_targets`].
-    pub fn from_entropy(
-        entropy: &[u8; 32],
+    /// `targets` are the identity's home hubs: the blob lives there and
+    /// nowhere else. `blob_key` defaults to the one `identity` holds (made by
+    /// the master, handed over at pairing).
+    pub fn new(
+        identity: Identity,
+        blob_key: Option<[u8; 32]>,
         targets: Vec<String>,
         call: HubCallOptions,
     ) -> Result<Self> {
-        Ok(Self::from_master_seed(
-            master_seed_from_entropy(entropy)?,
-            targets,
-            call,
-        ))
-    }
-
-    pub fn from_master_seed(
-        master_seed: [u8; 32],
-        targets: Vec<String>,
-        call: HubCallOptions,
-    ) -> Self {
-        Self {
-            master_pubkey: public_key_of(&master_seed),
-            key: derive_prefs_blob_key(&master_seed),
-            seed: Some(master_seed),
+        let key = blob_key.or_else(|| identity.blob_key()).ok_or_else(|| {
+            Error::Request(
+                "PrefsBlobSync needs the blob key: the master makes it and pairing hands it over"
+                    .into(),
+            )
+        })?;
+        if targets.is_empty() {
+            return Err(Error::NoHomeHub);
+        }
+        Ok(Self {
+            identity,
+            key,
             targets,
             call,
             version: 0,
             base: PrefsBlobContents::default(),
-        }
+        })
     }
 
-    /// A paired device handed the key at pairing reads with `blob_key` and the
-    /// master pubkey of its cert; it holds no master seed, so it cannot write.
-    pub fn read_only(
-        blob_key: [u8; 32],
-        master_pubkey: String,
-        targets: Vec<String>,
-        call: HubCallOptions,
-    ) -> Self {
-        Self {
-            master_pubkey,
-            key: blob_key,
-            seed: None,
-            targets,
-            call,
-            version: 0,
-            base: PrefsBlobContents::default(),
-        }
-    }
-
-    pub fn master_pubkey(&self) -> &str {
-        &self.master_pubkey
+    pub fn identity_id(&self) -> String {
+        self.identity.identity_id()
     }
 
     /// The newest contents seen or written; what a push carries forward.
@@ -271,11 +216,16 @@ impl PrefsBlobSync {
     /// answered: when none did, this is `Error::Transient`, so "no blob
     /// anywhere" is never concluded from an outage.
     pub async fn pull(&mut self) -> Result<Option<PrefsSnapshot>> {
+        let id = self.identity.identity_id();
+        let chain = self
+            .identity
+            .chain()
+            .ok_or_else(|| Error::Request("a bare key has no identity".into()))?;
         let mut best: Option<PrefsSnapshot> = None;
         let mut answered = false;
         let mut last: Option<Error> = None;
         for hub in &self.targets {
-            let blob = match get_prefs_blob(hub, &self.master_pubkey, &self.call).await {
+            let blob = match get_prefs_blob(hub, &id, &self.call).await {
                 Ok(blob) => blob,
                 Err(e) => {
                     last = Some(e);
@@ -286,7 +236,7 @@ impl PrefsBlobSync {
             let Some(blob) = blob else {
                 continue;
             };
-            if blob.master_pubkey != self.master_pubkey || !verify_prefs_blob(&blob) {
+            if blob.identity_id != id || !verify_prefs_blob(&blob, &chain) {
                 continue;
             }
             if best
@@ -329,17 +279,16 @@ impl PrefsBlobSync {
     /// Writes the current contents, edited by `edit`, as the next version to
     /// every target. `Ok(true)` when at least one took it. When all refuse (most
     /// likely a stale counter, 409) it re-reads so the next attempt lands above,
-    /// and returns `Ok(false)`. A read-only device gets an error.
+    /// and returns `Ok(false)`.
     pub async fn push(&mut self, edit: impl FnOnce(&mut PrefsBlobContents)) -> Result<bool> {
-        let Some(seed) = self.seed else {
-            return Err(Error::Request(
-                "this device cannot write the prefs blob: it does not hold the master seed".into(),
-            ));
-        };
         let mut contents = self.base.clone();
         edit(&mut contents);
         let version = self.version + 1;
-        let blob = build_prefs_blob(&seed, version, &encrypt_prefs_blob(&contents, &self.key)?)?;
+        let blob = build_prefs_blob(
+            &self.identity,
+            version,
+            &encrypt_prefs_blob(&contents, &self.key)?,
+        )?;
         let mut accepted = false;
         for hub in &self.targets {
             // unreachable, or another device won the race: the pull below sorts out which

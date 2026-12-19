@@ -198,7 +198,7 @@ impl Client {
         self.devices().ensure_published().await?;
         let visitor = Client::connect_requiring(
             &owner_url,
-            self.identity().duplicate(),
+            self.identity().clone(),
             ConnectOptions {
                 alliance_voice_grant: Some(grant),
                 hub_public_key: minted.owner_hub_pubkey,

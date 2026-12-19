@@ -9,9 +9,12 @@
 
 use std::time::Duration;
 
-use rand::RngExt;
 use wavvon_sdk::dm::MessagesPage;
-use wavvon_sdk::{Client, ConnectOptions, Error, Event, EventsOptions, Identity};
+use wavvon_sdk::home_hub::publish_home_hubs;
+use wavvon_sdk::{
+    Client, ConnectOptions, CreateIdentityOptions, Error, Event, EventsOptions, HubCallOptions,
+    Identity,
+};
 
 type Out = Result<(), Box<dyn std::error::Error>>;
 
@@ -22,9 +25,10 @@ async fn within<T>(what: &str, f: impl std::future::Future<Output = T>) -> Resul
 }
 
 async fn join(hub: &str, owner: &Client) -> Result<Client, Box<dyn std::error::Error>> {
-    let mut seed = [0u8; 32];
-    rand::rng().fill(&mut seed);
-    let identity = Identity::from_seed(seed);
+    let identity = Identity::create(CreateIdentityOptions {
+        device_label: "smoke".into(),
+        ..Default::default()
+    })?;
     let pubkey = identity.public_key_hex();
     let invite = owner
         .call(|api| {
@@ -42,7 +46,15 @@ async fn join(hub: &str, owner: &Client) -> Result<Client, Box<dyn std::error::E
         invite_code: Some(invite.code),
         ..Default::default()
     };
-    Ok(Client::connect(hub, identity, opts).await?)
+    let client = Client::connect(hub, identity.clone(), opts).await?;
+    publish_home_hubs(
+        &identity,
+        &[hub.to_string()],
+        &[],
+        &HubCallOptions::default(),
+    )
+    .await?;
+    Ok(client)
 }
 
 fn text(m: &wavvon_sdk::DmMessage) -> Result<String, Box<dyn std::error::Error>> {
@@ -67,9 +79,9 @@ async fn main() -> Out {
     let c = join(&hub, &owner).await?;
     println!(
         "joined A {} B {} C {}",
-        a.public_key(),
-        b.public_key(),
-        c.public_key()
+        a.identity().identity_id(),
+        b.identity().identity_id(),
+        c.identity().identity_id()
     );
 
     a.devices().start().await?;
@@ -93,7 +105,10 @@ async fn main() -> Out {
     .await?;
 
     // No device published by C: encrypting to it is refused, never downgraded.
-    let to_c = a.dms().create_conversation(&c.public_key()).await?;
+    let to_c = a
+        .dms()
+        .create_conversation(&c.identity().identity_id())
+        .await?;
     match a.dms().send_text(&to_c.id, "secret").await {
         Err(Error::RecipientHasNoDevices { .. }) => println!("no device: refused, nothing sent"),
         other => return Err(format!("expected RecipientHasNoDevices, got {other:?}").into()),
@@ -107,7 +122,10 @@ async fn main() -> Out {
     );
 
     // 1:1: A starts the ratchet, B answers, A ratchets forward.
-    let conv = a.dms().create_conversation(&b.public_key()).await?;
+    let conv = a
+        .dms()
+        .create_conversation(&b.identity().identity_id())
+        .await?;
     let (da, db) = (a.dms(), b.dms());
     a.dms().send_text(&conv.id, "hello B").await?;
     a.dms().send_text(&conv.id, "second").await?;
@@ -131,7 +149,7 @@ async fn main() -> Out {
     let got = da.poll(&conv.id).await?;
     let from_b: Vec<_> = got
         .iter()
-        .filter(|m| m.sender == b.public_key())
+        .filter(|m| m.sender == b.identity().identity_id())
         .map(text)
         .collect::<Result<_, _>>()?;
     assert_eq!(from_b, ["hi A"]);
@@ -139,7 +157,7 @@ async fn main() -> Out {
     let got = db.poll(&conv.id).await?;
     let texts: Vec<_> = got
         .iter()
-        .filter(|m| m.sender == a.public_key())
+        .filter(|m| m.sender == a.identity().identity_id())
         .map(text)
         .collect::<Result<_, _>>()?;
     assert_eq!(texts, ["third, after the reply"]);
