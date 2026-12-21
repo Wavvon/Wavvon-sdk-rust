@@ -1003,6 +1003,28 @@ async fn the_master_retires_another_device_and_a_linked_device_cannot() {
 }
 
 #[tokio::test]
+async fn a_device_that_retired_itself_is_retired_for_the_master_that_had_seen_it() {
+    let w = setup().await;
+    let phone = started(&w.url, linked(&w.alice_id, 3)).await;
+    let phone_id = phone.devices().own_key().unwrap().device_id;
+    let id = w.alice_id.identity_id();
+    w.alice
+        .devices()
+        .list(&id, &ListOptions::fresh())
+        .await
+        .unwrap();
+    phone.devices().retire(None).await.unwrap();
+    let list = w
+        .alice
+        .devices()
+        .list(&id, &ListOptions::fresh())
+        .await
+        .unwrap();
+    assert!(!list.devices.iter().any(|d| d.record.device_id == phone_id));
+    assert!(list.retired.contains(&phone_id));
+}
+
+#[tokio::test]
 async fn dm_devices_changed_reads_the_list_again() {
     let w = setup().await;
     w.alice.dms().send_text("conv1", "hi").await.unwrap();

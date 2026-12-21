@@ -189,6 +189,10 @@ pub struct PinnedDevice {
     /// The subkey that signed its record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signer: Option<String>,
+    /// The record itself: a home hub drops it when the device retires, and a
+    /// retirement the device signed is verified against it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<DeviceKeyRecord>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub gone: bool,
     /// The key it now presents, when that differs from `dh`.
@@ -1185,13 +1189,17 @@ impl Devices {
                 }
             }
         }
+        let pinned = self.pins(&identity_id)?.unwrap_or_default();
         for (src, _) in &sources {
             for r in &src.retirements {
                 let Ok(r) = serde_json::from_value::<DeviceKeyRetirement>(r.clone()) else {
                     continue;
                 };
+                let record = records
+                    .get(&r.device_id)
+                    .or_else(|| pinned.get(&r.device_id).and_then(|p| p.record.as_ref()));
                 if r.identity_id == identity_id
-                    && r.verify(&chain, records.get(&r.device_id)).is_ok()
+                    && r.verify(&chain, record).is_ok()
                     && !retired.contains(&r.device_id)
                 {
                     retired.push(r.device_id);
@@ -1279,6 +1287,7 @@ impl Devices {
                             dh: d.record.dh_pubkey_hex.clone(),
                             label: d.record.label.clone(),
                             signer: Some(d.record.signer_pubkey.clone()),
+                            record: Some(d.record.clone()),
                             ..Default::default()
                         },
                     );
@@ -1318,7 +1327,24 @@ impl Devices {
                             dh: pin.dh,
                             label: d.record.label.clone(),
                             signer: Some(d.record.signer_pubkey.clone()),
+                            record: Some(d.record.clone()),
                             ..Default::default()
+                        },
+                    );
+                }
+                Some(pin)
+                    if pin
+                        .record
+                        .as_ref()
+                        .is_none_or(|r| r.issued_at < d.record.issued_at) =>
+                {
+                    next.insert(
+                        id,
+                        PinnedDevice {
+                            label: d.record.label.clone(),
+                            signer: Some(d.record.signer_pubkey.clone()),
+                            record: Some(d.record.clone()),
+                            ..pin
                         },
                     );
                 }
@@ -1485,6 +1511,7 @@ impl Devices {
                         dh: record.dh_pubkey_hex.clone(),
                         label: record.label.clone(),
                         signer: Some(record.signer_pubkey.clone()),
+                        record: Some(record.clone()),
                         ..Default::default()
                     },
                 );
