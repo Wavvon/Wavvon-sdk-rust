@@ -94,7 +94,13 @@ fn tone(voice: Voice, frames: usize) -> tokio::task::JoinHandle<Result<(), wavvo
     })
 }
 
-async fn join(hub: &str, owner: &Client) -> Result<Client, Box<dyn std::error::Error>> {
+/// A fresh identity admitted by an invite. With `home_hub` it names this hub
+/// as its home hub first; voice needs none, so one peer joins without.
+async fn join(
+    hub: &str,
+    owner: &Client,
+    home_hub: bool,
+) -> Result<Client, Box<dyn std::error::Error>> {
     let identity = Identity::create(CreateIdentityOptions {
         device_label: "smoke".into(),
         ..Default::default()
@@ -117,13 +123,15 @@ async fn join(hub: &str, owner: &Client) -> Result<Client, Box<dyn std::error::E
         ..Default::default()
     };
     let client = Client::connect(hub, identity.clone(), opts).await?;
-    publish_home_hubs(
-        &identity,
-        &[hub.to_string()],
-        &[],
-        &HubCallOptions::default(),
-    )
-    .await?;
+    if home_hub {
+        publish_home_hubs(
+            &identity,
+            &[hub.to_string()],
+            &[],
+            &HubCallOptions::default(),
+        )
+        .await?;
+    }
     Ok(client)
 }
 
@@ -137,8 +145,8 @@ async fn main() -> Out {
         ConnectOptions::default(),
     )
     .await?;
-    let a = join(&hub, &owner).await?;
-    let b = join(&hub, &owner).await?;
+    let a = join(&hub, &owner, true).await?;
+    let b = join(&hub, &owner, false).await?;
     let (a_key, b_key) = (a.identity().identity_id(), b.identity().identity_id());
 
     let name = format!("voice-smoke-{}", &b_key[..6]);
