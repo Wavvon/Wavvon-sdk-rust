@@ -189,6 +189,10 @@ fn fixtures() -> Vec<(Value, &'static str)> {
             "RecoveryApprovalRequested",
         ),
         (
+            json!({"type":"recovery_admin_decision_needed","identity_id":PK,"request_id":"r","request_hash":"aa","factor_id":"admin-1","device_label":"phone","opened_at":1}),
+            "RecoveryAdminDecisionNeeded",
+        ),
+        (
             json!({"type":"voice_move","target_channel_id":"t","target_channel_name":"Lounge","source_channel_id":null,"event_id":null,"auto":false}),
             "VoiceMove",
         ),
@@ -311,7 +315,7 @@ fn every_frame_decodes_to_its_own_variant() {
             "{frame} decoded as {dbg}, wanted {variant}"
         );
     }
-    assert_eq!(types.len(), 70);
+    assert_eq!(types.len(), 71);
 }
 
 #[test]
@@ -343,6 +347,28 @@ fn optional_fields_may_be_absent_or_null() {
         json!({"type":"webhook_disabled","webhook_id":"w","reason":"r","last_error":"boom"}),
     );
     assert!(matches!(ev, Event::WebhookDisabled { last_error: Some(e), .. } if e == "boom"));
+}
+
+#[test]
+fn member_updated_tells_a_crest_taken_off_from_a_hub_that_never_sends_one() {
+    let base = json!({"type":"member_updated","public_key":PK,"display_name":"A","avatar":null});
+    let ev = Event::from_value(base.clone());
+    assert!(matches!(ev, Event::MemberUpdated { crest: None, .. }));
+    let mut off = base.clone();
+    off["crest"] = Value::Null;
+    assert!(matches!(
+        Event::from_value(off),
+        Event::MemberUpdated {
+            crest: Some(None),
+            ..
+        }
+    ));
+    let mut worn = base;
+    worn["crest"] = json!({"hub_url":"https://a.example","hub_name":"A","level":0,"level_name":"Member","kind":"editor","text":"ORB9","colors":[],"verified":true});
+    assert!(matches!(
+        Event::from_value(worn),
+        Event::MemberUpdated { crest: Some(Some(c)), .. } if c.text.as_deref() == Some("ORB9")
+    ));
 }
 
 #[test]

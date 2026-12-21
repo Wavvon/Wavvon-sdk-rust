@@ -69,6 +69,24 @@ struct Seen {
     order: VecDeque<String>,
 }
 
+/// A recovery guardian invitation or its answer, riding in a DM
+/// (wire-format.md, "DM plaintext"). Nothing in it is trusted as received:
+/// verify an acceptance (`friend_guardian` does) and match its identity id to
+/// the invitation sent.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum GuardianMessage {
+    Invitation {
+        identity_id: String,
+    },
+    Acceptance {
+        acceptance: Box<wavvon_identity::GuardianAcceptance>,
+    },
+    Decline {
+        identity_id: String,
+    },
+}
+
 /// What a DM carries inside its ciphertext.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct DmPlaintext {
@@ -77,13 +95,35 @@ pub struct DmPlaintext {
     /// Attachment descriptors as the clients write them. Omitted when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<Value>,
+    /// Only on a guardian invitation or its answer; `content` still reads as
+    /// a sentence. One this SDK does not recognise is dropped, not an error.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_guardian"
+    )]
+    pub guardian: Option<GuardianMessage>,
+}
+
+fn lenient_guardian<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<GuardianMessage>, D::Error> {
+    let v = Value::deserialize(d)?;
+    let is_id =
+        |id: &str| id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    Ok(match serde_json::from_value::<GuardianMessage>(v) {
+        Ok(GuardianMessage::Invitation { identity_id }) if !is_id(&identity_id) => None,
+        Ok(GuardianMessage::Decline { identity_id }) if !is_id(&identity_id) => None,
+        Ok(g) => Some(g),
+        Err(_) => None,
+    })
 }
 
 impl DmPlaintext {
     pub fn text(content: impl Into<String>) -> Self {
         Self {
             content: content.into(),
-            attachments: Vec::new(),
+            ..Default::default()
         }
     }
 }
@@ -867,6 +907,7 @@ impl Dms {
                 &DmPlaintext {
                     content: m.content.clone(),
                     attachments: m.attachments.clone(),
+                    guardian: None,
                 },
             )?;
         }
@@ -1011,6 +1052,7 @@ impl Dms {
             return Ok(DmPlaintext {
                 content: row.content.clone().unwrap_or_default(),
                 attachments: row.attachments.clone(),
+                guardian: None,
             });
         }
         if let Some(hit) = self.cached(&row.id)? {
@@ -1257,6 +1299,34 @@ impl Dms {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_guardian_object_round_trips_and_an_unknown_one_is_dropped() {
+        let id = "ab".repeat(32);
+        let sent = DmPlaintext {
+            content: "Will you be my recovery guardian?".into(),
+            guardian: Some(GuardianMessage::Invitation {
+                identity_id: id.clone(),
+            }),
+            ..Default::default()
+        };
+        let bytes = serde_json::to_vec(&sent).unwrap();
+        let back: DmPlaintext = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(back, sent);
+        let json = String::from_utf8(bytes).unwrap();
+        assert!(json.contains(r#""guardian":{"type":"invitation","identity_id":""#));
+
+        for odd in [
+            r#"{"content":"x","guardian":{"type":"invitation","identity_id":"not hex"}}"#,
+            r#"{"content":"x","guardian":{"type":"something_new"}}"#,
+            r#"{"content":"x","guardian":7}"#,
+        ] {
+            let p: DmPlaintext = serde_json::from_str(odd).unwrap();
+            assert_eq!(p, DmPlaintext::text("x"));
+        }
+        let plain: DmPlaintext = serde_json::from_str(r#"{"content":"y"}"#).unwrap();
+        assert_eq!(serde_json::to_string(&plain).unwrap(), r#"{"content":"y"}"#);
+    }
 
     fn pair() -> (DrSession, DrSession) {
         let (a, b) = ([0x11u8; 32], [0x22u8; 32]);
