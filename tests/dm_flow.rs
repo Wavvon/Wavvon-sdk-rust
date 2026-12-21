@@ -891,11 +891,13 @@ async fn the_master_signs_the_default_idle_limit_of_a_new_device_and_changes_it(
         .list(&alice_identity, &ListOptions::fresh())
         .await
         .unwrap();
-    assert_eq!(
-        row(&w.hub, &phone_id).idle_policy.unwrap().max_idle_days,
-        90
+    assert!(
+        row(&w.hub, &phone_id).idle_policy.is_none(),
+        "reading the list signs no idle limit"
     );
     assert_eq!(row(&w.hub, &phone_id).last_seen_at, 2);
+    assert_eq!(devices.idle_days(Some(&phone_id)).await.unwrap(), 0);
+    devices.set_idle_days(&phone_id, 90).await.unwrap();
     assert_eq!(devices.idle_days(Some(&phone_id)).await.unwrap(), 90);
     devices.set_idle_days(&phone_id, 30).await.unwrap();
     let p = row(&w.hub, &phone_id).idle_policy.unwrap();
@@ -915,7 +917,7 @@ async fn the_master_signs_the_default_idle_limit_of_a_new_device_and_changes_it(
 }
 
 #[tokio::test]
-async fn a_detached_device_gives_itself_up_and_a_linked_one_must_relink() {
+async fn a_detached_device_is_told_and_gives_itself_up_only_when_asked() {
     let w = setup().await;
     let alice = &w.alice;
     let identity = w.alice_id.identity_id();
@@ -939,6 +941,12 @@ async fn a_detached_device_gives_itself_up_and_a_linked_one_must_relink() {
         ),
         "{e:?}"
     );
+    assert_eq!(
+        alice.devices().own_key().unwrap().device_id,
+        before.device_id,
+        "the key stays until the program retires it"
+    );
+    alice.devices().retire(None).await.unwrap();
     alice.devices().ensure_published().await.unwrap();
     assert_ne!(
         alice.devices().own_key().unwrap().device_id,
@@ -946,7 +954,13 @@ async fn a_detached_device_gives_itself_up_and_a_linked_one_must_relink() {
     );
 
     let phone = started(&w.url, linked(&w.alice_id, 3)).await;
-    detach(&phone.devices().own_key().unwrap().device_id);
+    let phone_id = phone.devices().own_key().unwrap().device_id;
+    detach(&phone_id);
+    alice
+        .devices()
+        .list(&identity, &ListOptions::fresh())
+        .await
+        .unwrap();
     let e = phone.devices().seen().await.unwrap_err();
     assert!(
         matches!(
@@ -957,6 +971,16 @@ async fn a_detached_device_gives_itself_up_and_a_linked_one_must_relink() {
             }
         ),
         "{e:?}"
+    );
+    assert_eq!(phone.devices().own_key().unwrap().device_id, phone_id);
+    assert!(
+        !w.hub
+            .retirements
+            .lock()
+            .unwrap()
+            .get(&identity)
+            .is_some_and(|r| r.iter().any(|x| x.device_id == phone_id)),
+        "nobody retired the phone on their own"
     );
 }
 

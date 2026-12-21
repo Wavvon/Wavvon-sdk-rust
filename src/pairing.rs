@@ -3,7 +3,6 @@
 //! carry no session: the offer and the claim carry their own signatures and the
 //! token gates the rest.
 
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rand::RngExt;
@@ -23,7 +22,6 @@ use crate::identity_wire::{
     build_pairing_claim, verify_pairing_offer, PairingClaim, PairingComplete, PairingOffer,
     PairingStatus, SubkeyCert,
 };
-use crate::store::StateStore;
 
 #[derive(Clone, Debug)]
 pub struct PairingPollOptions {
@@ -274,12 +272,6 @@ pub struct ApprovePairing {
     pub history: Option<Vec<HistoryMessage>>,
     /// Keep attachments in the history bundle; drop them when it would be too large.
     pub include_attachments: bool,
-    /// The idle limit the user chose in the link dialog, in days (0 = never).
-    /// Kept in `store` (the one the device layer uses) until the new device
-    /// publishes its record; the master's device layer then signs it. Without
-    /// a choice it signs `DEFAULT_IDLE_DAYS`.
-    pub idle_days: Option<u32>,
-    pub store: Option<Arc<dyn StateStore>>,
 }
 
 impl Default for ApprovePairing {
@@ -289,8 +281,6 @@ impl Default for ApprovePairing {
             hand_blob_key: true,
             history: None,
             include_attachments: true,
-            idle_days: None,
-            store: None,
         }
     }
 }
@@ -315,12 +305,6 @@ pub async fn approve_pairing(
             fallback_hubs: vec![host.hub_url.clone()],
         },
     )?;
-    if let (Some(days), Some(store)) = (spec.idle_days, &spec.store) {
-        store.put(
-            &format!("idle/pending/{}", claim.subkey_pubkey),
-            days.to_string().as_bytes(),
-        )?;
-    }
     let blob_key = spec.hand_blob_key.then(|| identity.blob_key()).flatten();
     let mut complete = PairingComplete {
         pairing_token: host.offer.pairing_token.clone(),

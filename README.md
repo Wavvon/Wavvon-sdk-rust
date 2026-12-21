@@ -92,7 +92,7 @@ A fuller bot with a slash command is `examples/echo_bot.rs`.
 | Voice: join, 20 ms-paced `send_opus` / `send_pcm`, mute, deafen, proximity, key rotation, rejoin on a dropped socket (features `voice`, `voice-pcm`) | `Client::join_voice`, `voice::Voice` |
 | Voice room: whisper, self state, floor (raise/lower hand, grant talk), stage pins, kick, move request; also from a program that only moderates; alliance voice; voice on the program's own stream | `Voice::start_whisper` .. `request_move`, `Client::raise_hand` .. `kick_voice`, `Client::join_alliance_voice`, `Client::join_voice_on` |
 | E2E DMs on every device: envelope v3 sealed to every live device of both users, a double ratchet per device pair, `devices_changed` refresh, signature checks incl. `signer_cert`; never a silent plaintext fallback | `Client::dms()` |
-| Device keys: publish on every home hub, idle setting (default 90 days), seen reports, verified device lists, changed-key notices, retirement, detach | `Client::devices()`, `device_keys` |
+| Device keys: publish on every home hub, idle setting (signed only when you call it), seen reports, verified device lists, changed-key notices, retirement, detach | `Client::devices()`, `device_keys` |
 | Message history handed to a newly paired device | `ApprovePairing::history`, `PairedDevice::history`, `Dms::import_history`, `history` |
 | Device key, pins, ratchet sessions and read plaintext behind a store trait (in-memory default) | `StateStore`, `ConnectOptions::store` |
 
@@ -179,7 +179,7 @@ moving (`IdentityChanged`: a transfer is silent for a contact, a recovery is a n
 (`IdentityConflict`, the conversation is blocked until `Dms::accept_identity_head`), a hub serving a chain below the
 pin (`ControlBehind`), and this device detached for inactivity (`DeviceDetached`; a linked device must be linked
 again). Every peer chain is pinned (id, sequence, head) and never allowed to go back. The master sets the idle
-setting with `Devices::set_idle_days` (7, 30, 90, 180, 365 or 0 for never; default 90; the master device is exempt).
+setting with `Devices::set_idle_days` (7, 30, 90, 180, 365 or 0 for never; nothing is signed unless you call it; the master device is exempt). Reading a list never signs, revokes or retires anything: it reports detached devices and the events, and your program decides.
 
 A message sealed before a device was linked has no slot for it (`DmError::NotForThisDevice`), unless history came over
 at pairing: `Dms::export_history` on the old device into `ApprovePairing::history`, `Dms::import_history` with

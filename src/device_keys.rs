@@ -31,8 +31,6 @@ use crate::store::{get_json, put_json, StateStore};
 
 /// The idle settings a user picks from, in days; 0 is never.
 pub const IDLE_DAY_CHOICES: [u32; 6] = [7, 30, 90, 180, 365, 0];
-/// What a newly linked device carries when the user chose nothing.
-pub const DEFAULT_IDLE_DAYS: u32 = 90;
 
 const CACHE_FOR: Duration = Duration::from_secs(600);
 const SEEN_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -165,7 +163,8 @@ pub enum DeviceEvent {
         pinned_sequence: u64,
         served_sequence: u64,
     },
-    /// This device was unlinked; its DM key is deleted.
+    /// This device was unlinked. Its DM key stays until the program calls
+    /// [`Devices::retire`].
     DeviceDetached {
         device_id: String,
         must_relink: bool,
@@ -177,15 +176,6 @@ pub enum DeviceEvent {
         label: String,
         detaches_at: u64,
     },
-    /// The master revoked a detached device's subkey.
-    DeviceRevoked {
-        device_id: String,
-        label: String,
-        subkey_pubkey: String,
-    },
-    /// The master signed the idle limit of a linked device that had none (the
-    /// user's choice at linking, else 90 days).
-    IdleLimitSet { device_id: String, days: u32 },
     /// An identity's device list changed (`dm_devices_changed`, or a send the
     /// hub refused with `devices_changed`).
     DevicesChanged { identity_id: String },
@@ -704,9 +694,8 @@ impl Devices {
         lock(&self.shared.cache).remove(identity_id);
     }
 
-    /// This device was unlinked: it gives itself up with its own signature
-    /// (when its record still verifies), deletes its DM key and says so.
-    /// Returns the error to hand back. It must be linked again.
+    /// This device was unlinked: says so and returns the error to hand back.
+    /// Giving itself up ([`Devices::retire`]) is the program's call.
     async fn detached(&self, record: Option<&DeviceKeyRecord>, idle_days: Option<u32>) -> Error {
         let device_id = record
             .map(|r| r.device_id.clone())
@@ -717,26 +706,6 @@ impl Devices {
                     .map(|k| k.device_id)
             })
             .unwrap_or_default();
-        if let Some(record) = record {
-            if let Ok(ret) =
-                self.identity()
-                    .sign_retirement(&record.device_id, true, Some(unix_now()))
-            {
-                let hubs = self.with_own_hub(self.home_hubs().await.unwrap_or_default());
-                let path = format!(
-                    "/identity/{}/device-keys/{}/retire",
-                    encode(&ret.identity_id),
-                    encode(&ret.device_id)
-                );
-                if let Ok(body) = serde_json::to_value(&ret) {
-                    for hub in &hubs {
-                        let _ = hub_call(hub, Method::POST, &path, Some(&body), &[], &self.quick())
-                            .await;
-                    }
-                }
-            }
-        }
-        let _ = self.store().delete("device/self");
         let must_relink = !self.is_master();
         self.emit(DeviceEvent::DeviceDetached {
             device_id: device_id.clone(),
@@ -1390,9 +1359,10 @@ impl Devices {
         put_json(self.store(), &format!("devs/{}", list.identity_id), &next)
     }
 
-    /// Own list: is this device still in it; on the master, revoke detached
-    /// subkeys and sign the idle limit of linked devices that have none; warn
-    /// about devices about to go.
+    /// Own list: reports when this device is no longer in it and warns about
+    /// devices about to go. It signs, revokes and deletes nothing: what to do
+    /// about a detached device is the program's call (`retire`, `unlink`,
+    /// `set_idle_days`), with `list.detached` and the events to go on.
     async fn own_housekeeping(&self, list: &DeviceList) -> Result<()> {
         let me = get_json::<StoredKey>(self.store(), "device/self")?;
         if let Some(me) = &me {
@@ -1413,63 +1383,6 @@ impl Devices {
                     .and_then(|d| d.idle_policy.as_ref())
                     .map(|p| p.max_idle_days);
                 let _ = self.detached(record.as_ref(), idle).await;
-            }
-        }
-        if self.is_master() {
-            let me_key = self.identity().public_key_hex();
-            for d in &list.detached {
-                let subkey = &d.record.signer_pubkey;
-                let key = format!("revoked/{subkey}");
-                if *subkey == me_key || self.store().get(&key)?.is_some() {
-                    continue;
-                }
-                match self.revoke_subkey(subkey).await {
-                    Ok(_) => {
-                        self.store().put(&key, b"1")?;
-                        self.emit(DeviceEvent::DeviceRevoked {
-                            device_id: d.record.device_id.clone(),
-                            label: d.record.label.clone(),
-                            subkey_pubkey: subkey.clone(),
-                        });
-                    }
-                    Err(Error::Status { .. } | Error::Transient { .. }) => {}
-                    Err(e) => return Err(e),
-                }
-            }
-            for d in &list.devices {
-                if d.is_master || d.idle_policy.is_some() || d.record.signer_pubkey == me_key {
-                    continue;
-                }
-                let pending_key = format!("idle/pending/{}", d.record.signer_pubkey);
-                let days = self
-                    .store()
-                    .get(&pending_key)?
-                    .and_then(|b| String::from_utf8_lossy(&b).parse::<u32>().ok())
-                    .unwrap_or(DEFAULT_IDLE_DAYS);
-                let policy = self.identity().sign_idle_policy(
-                    &d.record.device_id,
-                    days,
-                    1,
-                    Some(unix_now()),
-                )?;
-                let path = format!(
-                    "/identity/{}/device-keys/{}/idle-policy",
-                    encode(&policy.identity_id),
-                    encode(&d.record.device_id)
-                );
-                let body =
-                    serde_json::to_value(&policy).map_err(|e| Error::Request(e.to_string()))?;
-                match self.to_home_hubs(Method::PUT, &path, &body).await {
-                    Ok(()) => {
-                        self.store().delete(&pending_key)?;
-                        self.emit(DeviceEvent::IdleLimitSet {
-                            device_id: d.record.device_id.clone(),
-                            days,
-                        });
-                    }
-                    Err(Error::Status { .. } | Error::Transient { .. }) => {}
-                    Err(e) => return Err(e),
-                }
             }
         }
         let now = unix_now();

@@ -72,9 +72,9 @@ pub enum Error {
     #[error("a program identity has one device and no recovery: it cannot {0}")]
     ProgramIdentity(String),
     /// This device was unlinked (for going unused, or retired by another
-    /// device). Its DM key is deleted. A paired device must be linked again
-    /// (`must_relink`); an install that holds the phrase publishes a new
-    /// device on its next use.
+    /// device). Its DM key stays until the program calls `Devices::retire`.
+    /// A paired device must then be linked again (`must_relink`); the master
+    /// publishes a new device on its next start.
     #[error("this device ({device_id}) was unlinked")]
     DeviceDetached {
         device_id: String,
