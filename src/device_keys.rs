@@ -600,20 +600,22 @@ impl Devices {
         let own = self.own_hub();
         let path = format!("/identity/{}/device-keys", encode(&record.identity_id));
         let http = self.http(None);
-        let puts = futures::future::join_all(
-            hubs.iter()
-                .map(|hub| hub_call(hub, Method::PUT, &path, Some(&body), &[], &http)),
-        )
+        let fan = to_every_hub(&hubs, |hub| {
+            let (path, body, http) = (&path, &body, &http);
+            async move {
+                hub_call(&hub, Method::PUT, path, Some(body), &[], http)
+                    .await
+                    .map(|_| ())
+            }
+        })
         .await;
-        for (hub, put) in hubs.iter().zip(puts) {
-            if let Err(e) = put {
-                if is_conflict(&e, "device_detached") || is_conflict(&e, "device_retired") {
-                    *published = None;
-                    return Err(self.detached(Some(&record), None).await);
-                }
-                if *hub == own {
-                    return Err(e);
-                }
+        for (hub, e) in fan.failed {
+            if is_conflict(&e, "device_detached") || is_conflict(&e, "device_retired") {
+                *published = None;
+                return Err(self.detached(Some(&record), None).await);
+            }
+            if hub == own.trim_end_matches('/') {
+                return Err(e);
             }
         }
         if let Err(e) = self.report_seen(&record).await {
@@ -735,16 +737,18 @@ impl Devices {
         let own = self.own_hub();
         let hubs = self.with_own_hub(self.home_hubs().await?);
         let http = self.http(None);
-        let posts = futures::future::join_all(
-            hubs.iter()
-                .map(|hub| hub_call(hub, method.clone(), path, Some(body), &[], &http)),
-        )
+        let fan = to_every_hub(&hubs, |hub| {
+            let (method, http) = (method.clone(), &http);
+            async move {
+                hub_call(&hub, method, path, Some(body), &[], http)
+                    .await
+                    .map(|_| ())
+            }
+        })
         .await;
-        for (hub, post) in hubs.into_iter().zip(posts) {
-            if let Err(e) = post {
-                if hub == own {
-                    return Err(e);
-                }
+        for (hub, e) in fan.failed {
+            if hub == own.trim_end_matches('/') {
+                return Err(e);
             }
         }
         Ok(())

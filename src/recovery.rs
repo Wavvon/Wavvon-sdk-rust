@@ -104,12 +104,12 @@ pub async fn hub_pubkey(hub: &str, opts: &HubCallOptions) -> Result<String> {
 
 /// `{url, hub_pubkey}` for each home hub, read from each hub's `/info`.
 pub async fn policy_hubs(urls: &[String], opts: &HubCallOptions) -> Result<Vec<PolicyHub>> {
-    let keys = futures::future::join_all(urls.iter().map(|u| hub_pubkey(u, opts))).await;
-    urls.iter()
-        .zip(keys)
+    from_every_hub(urls, |url| async move { hub_pubkey(&url, opts).await })
+        .await
+        .into_iter()
         .map(|(url, key)| {
             Ok(PolicyHub {
-                url: trim(url),
+                url: trim(&url),
                 hub_pubkey: key?,
             })
         })
@@ -398,8 +398,18 @@ pub async fn start_recovery(
     };
     let policy_hash = policy.record_hash().map_err(chain_err)?;
     let home_hubs_hash = home_hub_list_hash(&list)?;
+    // The request opens at one hub: try those that answer first, so a home
+    // hub that is down is not the one waited on.
+    let urls: Vec<String> = candidates.iter().map(|h| h.url.clone()).collect();
+    let up: Vec<bool> = from_every_hub(&urls, |url| async move { hub_pubkey(&url, opts).await })
+        .await
+        .into_iter()
+        .map(|(_, a)| a.is_ok())
+        .collect();
+    let mut candidates: Vec<(bool, PolicyHub)> = up.into_iter().zip(candidates).collect();
+    candidates.sort_by_key(|(up, _)| !*up);
     let mut last: Option<Error> = None;
-    for hub in candidates {
+    for (_, hub) in candidates {
         let running = if hub.hub_pubkey.is_empty() {
             hub_pubkey(&hub.url, opts).await?
         } else {
@@ -764,13 +774,18 @@ pub async fn publish_recovery_policy(
     let sequence = match draft.sequence {
         Some(s) => s,
         None => {
-            let mut current = 0;
-            for h in &draft.home_hubs {
-                if let Ok(Some(p)) = get_recovery_policy(&h.url, &id, opts).await {
-                    current = current.max(p.sequence);
-                }
-            }
-            current + 1
+            let urls: Vec<String> = draft.home_hubs.iter().map(|h| h.url.clone()).collect();
+            let id = &id;
+            from_every_hub(&urls, |hub| async move {
+                get_recovery_policy(&hub, id, opts).await
+            })
+            .await
+            .into_iter()
+            .filter_map(|(_, p)| p.ok().flatten())
+            .map(|p| p.sequence)
+            .max()
+            .unwrap_or(0)
+                + 1
         }
     };
     let policy = identity.sign_recovery_policy(RecoveryPolicyBody {

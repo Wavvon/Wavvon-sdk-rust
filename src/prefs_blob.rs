@@ -10,7 +10,7 @@ use serde_json::{Map, Value};
 
 use crate::backup::{open, seal};
 use crate::client::encode;
-use crate::control::from_every_hub;
+use crate::control::{from_every_hub, to_every_hub};
 use crate::error::{Error, Result};
 use crate::hub_http::{hub_call, HubCallOptions};
 use crate::identity::Identity;
@@ -297,14 +297,13 @@ impl PrefsBlobSync {
             &encrypt_prefs_blob(&contents, &self.key)?,
         )?;
         // unreachable, or another device won the race: the pull below sorts out which
-        let accepted = futures::future::join_all(
-            self.targets
-                .iter()
-                .map(|hub| put_prefs_blob(hub, &blob, &self.call)),
-        )
+        let (blob_ref, call) = (&blob, &self.call);
+        let accepted = !to_every_hub(&self.targets, |hub| async move {
+            put_prefs_blob(&hub, blob_ref, call).await
+        })
         .await
-        .iter()
-        .any(Result::is_ok);
+        .accepted
+        .is_empty();
         if accepted {
             self.version = version;
             self.base = contents;

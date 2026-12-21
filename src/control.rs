@@ -107,7 +107,9 @@ pub struct FanOut {
 }
 
 /// Runs `write` against every hub at once; never stops at the first
-/// failure. It takes as long as the slowest hub, not the sum of them.
+/// failure. Once one hub has taken the write, the others get
+/// [`SLOW_HUB_WRITE_GRACE`] more; a hub still silent then is in `failed` as
+/// `Error::Transient`, for the program to write again later.
 pub async fn to_every_hub<F, Fut>(hubs: &[String], write: F) -> FanOut
 where
     F: Fn(String) -> Fut,
@@ -117,9 +119,8 @@ where
         .iter()
         .map(|h| h.trim_end_matches('/').to_string())
         .collect();
-    let results = futures::future::join_all(urls.iter().map(|u| write(u.clone()))).await;
     let mut out = FanOut::default();
-    for (url, r) in urls.into_iter().zip(results) {
+    for (url, r) in every_hub(&urls, write, SLOW_HUB_WRITE_GRACE).await {
         match r {
             Ok(()) => out.accepted.push(url),
             Err(e) => out.failed.push((url, e)),
@@ -133,10 +134,22 @@ where
 /// that is down holds nothing up.
 pub const SLOW_HUB_GRACE: Duration = Duration::from_secs(3);
 
+/// The same for a write to every hub, once one hub has taken it: longer, as
+/// a write that is cut short is not made on that hub.
+pub const SLOW_HUB_WRITE_GRACE: Duration = Duration::from_secs(10);
+
 /// Runs `read` against every hub at once and returns each hub's answer, in
 /// the hubs' order. Once one hub has answered, the others get
 /// [`SLOW_HUB_GRACE`] more; a hub still silent then is `Error::Transient`.
 pub async fn from_every_hub<T, F, Fut>(hubs: &[String], read: F) -> Vec<(String, Result<T>)>
+where
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    every_hub(hubs, read, SLOW_HUB_GRACE).await
+}
+
+async fn every_hub<T, F, Fut>(hubs: &[String], read: F, grace: Duration) -> Vec<(String, Result<T>)>
 where
     F: Fn(String) -> Fut,
     Fut: Future<Output = Result<T>>,
@@ -161,7 +174,7 @@ where
         };
         let Some((i, answer)) = next else { break };
         if answer.is_ok() && deadline.is_none() {
-            deadline = Some(tokio::time::Instant::now() + SLOW_HUB_GRACE);
+            deadline = Some(tokio::time::Instant::now() + grace);
         }
         out[i] = Some(answer);
     }
@@ -434,6 +447,24 @@ mod every_hub_tests {
         let answers = from_every_hub(&hubs(), |_| async { Err::<u8, _>(Error::Closed) }).await;
         assert!(started.elapsed() < Duration::from_secs(1));
         assert!(answers.iter().all(|(_, a)| a.is_err()));
+    }
+
+    #[tokio::test]
+    async fn a_hub_that_never_takes_a_write_holds_it_only_for_the_grace() {
+        let started = Instant::now();
+        let out = to_every_hub(&hubs(), |hub| async move {
+            if hub == "https://down" {
+                std::future::pending::<()>().await;
+            }
+            Ok(())
+        })
+        .await;
+        let took = started.elapsed();
+        assert!(
+            took >= SLOW_HUB_WRITE_GRACE && took < SLOW_HUB_WRITE_GRACE + Duration::from_secs(1)
+        );
+        assert_eq!(out.accepted, ["https://a", "https://c"]);
+        assert!(matches!(out.failed[0], (ref h, Error::Transient { .. }) if h == "https://down"));
     }
 
     #[tokio::test]

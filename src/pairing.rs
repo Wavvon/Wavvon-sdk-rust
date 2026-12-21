@@ -95,12 +95,11 @@ async fn poll_status_any(
 ) -> Result<(String, PairingStatus)> {
     let deadline = Instant::now() + opts.timeout;
     loop {
-        let polls = futures::future::join_all(
-            hubs.iter()
-                .map(|hub| get_pairing_status(hub, token, &opts.call)),
-        )
+        let polls = from_every_hub(hubs, |hub| async move {
+            get_pairing_status(&hub, token, &opts.call).await
+        })
         .await;
-        for (hub, poll) in hubs.iter().zip(polls) {
+        for (hub, poll) in polls {
             match poll {
                 Ok(PairingStatus::Expired) => return Err(PairingError::Expired.into()),
                 Ok(status) if done(&status) => return Ok((hub.clone(), status)),
