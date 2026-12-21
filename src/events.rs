@@ -317,6 +317,10 @@ pub enum Event {
         avatar: Option<String>,
         #[serde(default)]
         name_color: Option<String>,
+        /// The worn crest: `None` from a hub that does not send it (leave
+        /// the crest as it was), `Some(None)` when the member took it off.
+        #[serde(default, with = "crate::double_option")]
+        crest: Option<Option<Box<crate::generated::types::WornCrest>>>,
     },
     /// `status` is `None` for plain online.
     #[serde(rename = "member_status")]
