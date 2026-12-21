@@ -55,8 +55,9 @@ pub use client::{
 };
 pub use connection_stats::RttStats;
 pub use control::{
-    compare_chains, get_control_chain, get_control_records, post_control_chain, read_control_chain,
-    to_every_hub, ChainVerdict, ControlAnswer, ControlSource, FanOut, ReadControlChain,
+    compare_chains, from_every_hub, get_control_chain, get_control_records, post_control_chain,
+    read_control_chain, to_every_hub, ChainVerdict, ControlAnswer, ControlSource, FanOut,
+    ReadControlChain, SLOW_HUB_GRACE,
 };
 pub use device_keys::{ControlMove, DeviceEvent, DeviceList, DeviceOptions, Devices, ListOptions};
 pub use directory::{publish_listing, unpublish_listing, Contact, Listing};

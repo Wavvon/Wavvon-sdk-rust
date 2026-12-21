@@ -20,7 +20,7 @@ use wavvon_identity::{
 };
 
 use crate::client::{encode, Client};
-use crate::control::{chain_of, compare_chains, to_every_hub, ChainVerdict};
+use crate::control::{chain_of, compare_chains, from_every_hub, to_every_hub, ChainVerdict};
 use crate::devices::post_device_revocation;
 use crate::error::{Error, Result};
 use crate::home_hub::get_home_hub_designation;
@@ -599,10 +599,14 @@ impl Devices {
         let body = json!({ "record": record });
         let own = self.own_hub();
         let path = format!("/identity/{}/device-keys", encode(&record.identity_id));
-        for hub in &hubs {
-            if let Err(e) =
-                hub_call(hub, Method::PUT, &path, Some(&body), &[], &self.http(None)).await
-            {
+        let http = self.http(None);
+        let puts = futures::future::join_all(
+            hubs.iter()
+                .map(|hub| hub_call(hub, Method::PUT, &path, Some(&body), &[], &http)),
+        )
+        .await;
+        for (hub, put) in hubs.iter().zip(puts) {
+            if let Err(e) = put {
                 if is_conflict(&e, "device_detached") || is_conflict(&e, "device_retired") {
                     *published = None;
                     return Err(self.detached(Some(&record), None).await);
@@ -729,17 +733,15 @@ impl Devices {
     /// hub must take it.
     async fn to_home_hubs(&self, method: Method, path: &str, body: &Value) -> Result<()> {
         let own = self.own_hub();
-        for hub in self.with_own_hub(self.home_hubs().await?) {
-            if let Err(e) = hub_call(
-                &hub,
-                method.clone(),
-                path,
-                Some(body),
-                &[],
-                &self.http(None),
-            )
-            .await
-            {
+        let hubs = self.with_own_hub(self.home_hubs().await?);
+        let http = self.http(None);
+        let posts = futures::future::join_all(
+            hubs.iter()
+                .map(|hub| hub_call(hub, method.clone(), path, Some(body), &[], &http)),
+        )
+        .await;
+        for (hub, post) in hubs.into_iter().zip(posts) {
+            if let Err(e) = post {
                 if hub == own {
                     return Err(e);
                 }
@@ -1094,13 +1096,21 @@ impl Devices {
         let mut chain = self.check_chain(&identity_id, primary.control.as_deref(), hint)?;
         let mut sources: Vec<(WireList, Option<String>)> =
             vec![(primary, hint.map(str::to_string))];
-        for hub in self.other_home_hubs(&identity_id, &chain, hint).await {
-            let path = format!("/identity/{}/device-keys", encode(&identity_id));
-            let Ok(resp) = hub_call(&hub, Method::GET, &path, None, &[], &self.quick()).await
-            else {
-                continue;
-            };
-            let Ok(list) = resp.json::<WireList>().await else {
+        let others = self.other_home_hubs(&identity_id, &chain, hint).await;
+        let path = format!("/identity/{}/device-keys", encode(&identity_id));
+        let quick = self.quick();
+        let lists = from_every_hub(&others, |hub| {
+            let (path, quick) = (&path, &quick);
+            async move {
+                let resp = hub_call(&hub, Method::GET, path, None, &[], quick).await?;
+                resp.json::<WireList>()
+                    .await
+                    .map_err(|e| Error::Decode(e.to_string()))
+            }
+        })
+        .await;
+        for (hub, list) in lists {
+            let Ok(list) = list else {
                 continue;
             };
             match self.check_chain(&identity_id, list.control.as_deref(), Some(&hub)) {

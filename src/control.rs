@@ -4,6 +4,9 @@
 //! records, the chain and the fork rule are `wavvon-identity`'s.
 
 use std::future::Future;
+use std::time::Duration;
+
+use futures::stream::{FuturesUnordered, StreamExt};
 
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
@@ -103,21 +106,78 @@ pub struct FanOut {
     pub failed: Vec<(String, Error)>,
 }
 
-/// Runs `write` against every hub; never stops at the first failure.
+/// Runs `write` against every hub at once; never stops at the first
+/// failure. It takes as long as the slowest hub, not the sum of them.
 pub async fn to_every_hub<F, Fut>(hubs: &[String], write: F) -> FanOut
 where
     F: Fn(String) -> Fut,
     Fut: Future<Output = Result<()>>,
 {
+    let urls: Vec<String> = hubs
+        .iter()
+        .map(|h| h.trim_end_matches('/').to_string())
+        .collect();
+    let results = futures::future::join_all(urls.iter().map(|u| write(u.clone()))).await;
     let mut out = FanOut::default();
-    for hub in hubs {
-        let url = hub.trim_end_matches('/').to_string();
-        match write(url.clone()).await {
+    for (url, r) in urls.into_iter().zip(results) {
+        match r {
             Ok(()) => out.accepted.push(url),
             Err(e) => out.failed.push((url, e)),
         }
     }
     out
+}
+
+/// How long a read that merges what every hub says still waits for the
+/// others once one hub has answered. Several home hubs exist so that one
+/// that is down holds nothing up.
+pub const SLOW_HUB_GRACE: Duration = Duration::from_secs(3);
+
+/// Runs `read` against every hub at once and returns each hub's answer, in
+/// the hubs' order. Once one hub has answered, the others get
+/// [`SLOW_HUB_GRACE`] more; a hub still silent then is `Error::Transient`.
+pub async fn from_every_hub<T, F, Fut>(hubs: &[String], read: F) -> Vec<(String, Result<T>)>
+where
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    let mut pending: FuturesUnordered<_> = hubs
+        .iter()
+        .enumerate()
+        .map(|(i, hub)| {
+            let answer = read(hub.clone());
+            async move { (i, answer.await) }
+        })
+        .collect();
+    let mut out: Vec<Option<Result<T>>> = hubs.iter().map(|_| None).collect();
+    let mut deadline: Option<tokio::time::Instant> = None;
+    loop {
+        let next = match deadline {
+            None => pending.next().await,
+            Some(d) => match tokio::time::timeout_at(d, pending.next()).await {
+                Ok(n) => n,
+                Err(_) => break,
+            },
+        };
+        let Some((i, answer)) = next else { break };
+        if answer.is_ok() && deadline.is_none() {
+            deadline = Some(tokio::time::Instant::now() + SLOW_HUB_GRACE);
+        }
+        out[i] = Some(answer);
+    }
+    hubs.iter()
+        .zip(out)
+        .map(|(hub, answer)| {
+            let answer = answer.unwrap_or_else(|| {
+                Err(Error::Transient {
+                    attempts: 0,
+                    last: "no answer while the other hubs had answered".into(),
+                    answer: None,
+                })
+            });
+            (hub.clone(), answer)
+        })
+        .collect()
 }
 
 /// The raw records a hub holds for an identity, genesis first; `None` when it
@@ -215,14 +275,18 @@ pub async fn read_control_chain(
 ) -> Result<ReadControlChain> {
     let mut sources = Vec::new();
     let mut valid: Vec<(ControlChain, usize)> = Vec::new();
-    for hub in hubs {
+    let answers = from_every_hub(hubs, |hub| async move {
+        get_control_chain(&hub, identity_id, opts).await
+    })
+    .await;
+    for (hub, answer) in answers {
         let mut source = ControlSource {
-            hub_url: hub_base(hub)?,
+            hub_url: hub_base(&hub)?,
             sequence: None,
             behind: false,
             error: None,
         };
-        match get_control_chain(hub, identity_id, opts).await {
+        match answer {
             Ok(Some(chain)) => {
                 source.sequence = Some(chain.sequence());
                 valid.push((chain, sources.len()));
@@ -329,4 +393,63 @@ pub async fn post_controller_candidate(
     hub_call(hub, Method::POST, &path, Some(&body), &[], opts)
         .await
         .map(|_| ())
+}
+
+#[cfg(test)]
+mod every_hub_tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn hubs() -> Vec<String> {
+        ["https://a", "https://down", "https://c"]
+            .map(String::from)
+            .to_vec()
+    }
+
+    #[tokio::test]
+    async fn a_hub_that_never_answers_holds_a_read_only_for_the_grace() {
+        let started = Instant::now();
+        let answers = from_every_hub(&hubs(), |hub| async move {
+            match hub.as_str() {
+                "https://down" => std::future::pending::<Result<u8>>().await,
+                "https://c" => Err(Error::Request("refused".into())),
+                _ => Ok(1),
+            }
+        })
+        .await;
+        let took = started.elapsed();
+        assert!(took >= SLOW_HUB_GRACE && took < SLOW_HUB_GRACE + Duration::from_secs(1));
+        assert_eq!(
+            answers.iter().map(|(h, _)| h.as_str()).collect::<Vec<_>>(),
+            ["https://a", "https://down", "https://c"]
+        );
+        assert!(matches!(answers[0].1, Ok(1)));
+        assert!(matches!(answers[1].1, Err(Error::Transient { .. })));
+        assert!(matches!(answers[2].1, Err(Error::Request(_))));
+    }
+
+    #[tokio::test]
+    async fn a_read_where_every_hub_fails_returns_at_once() {
+        let started = Instant::now();
+        let answers = from_every_hub(&hubs(), |_| async { Err::<u8, _>(Error::Closed) }).await;
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(answers.iter().all(|(_, a)| a.is_err()));
+    }
+
+    #[tokio::test]
+    async fn a_write_to_every_hub_takes_the_slowest_not_the_sum() {
+        let started = Instant::now();
+        let out = to_every_hub(&hubs(), |hub| async move {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            if hub == "https://down" {
+                Err(Error::Closed)
+            } else {
+                Ok(())
+            }
+        })
+        .await;
+        assert!(started.elapsed() < Duration::from_millis(1000));
+        assert_eq!(out.accepted, ["https://a", "https://c"]);
+        assert_eq!(out.failed.len(), 1);
+    }
 }

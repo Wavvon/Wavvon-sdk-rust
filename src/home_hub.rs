@@ -7,7 +7,7 @@ use serde_json::Value;
 use wavvon_identity::ControlChain;
 
 use crate::client::encode;
-use crate::control::{get_control_chain, post_control_chain, to_every_hub, FanOut};
+use crate::control::{from_every_hub, get_control_chain, post_control_chain, to_every_hub, FanOut};
 use crate::error::{Error, Result};
 use crate::hub_http::{hub_base, hub_call, HubCallOptions};
 use crate::identity::Identity;
@@ -88,8 +88,12 @@ pub async fn read_home_hubs(
     let mut best: Option<HomeHubList> = None;
     let mut answered = false;
     let mut last = None;
-    for hub in hubs {
-        match get_home_hub_designation(hub, chain.identity_id(), Some(chain), opts).await {
+    let answers = from_every_hub(hubs, |hub| async move {
+        get_home_hub_designation(&hub, chain.identity_id(), Some(chain), opts).await
+    })
+    .await;
+    for (_, answer) in answers {
+        match answer {
             Ok(list) => {
                 answered = true;
                 if let Some(l) = list {
