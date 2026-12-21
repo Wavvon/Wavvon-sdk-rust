@@ -189,6 +189,10 @@ fn fixtures() -> Vec<(Value, &'static str)> {
             "RecoveryApprovalRequested",
         ),
         (
+            json!({"type":"recovery_admin_decision_needed","identity_id":PK,"request_id":"r","request_hash":"aa","factor_id":"admin-1","device_label":"phone","opened_at":1}),
+            "RecoveryAdminDecisionNeeded",
+        ),
+        (
             json!({"type":"voice_move","target_channel_id":"t","target_channel_name":"Lounge","source_channel_id":null,"event_id":null,"auto":false}),
             "VoiceMove",
         ),
@@ -311,7 +315,7 @@ fn every_frame_decodes_to_its_own_variant() {
             "{frame} decoded as {dbg}, wanted {variant}"
         );
     }
-    assert_eq!(types.len(), 70);
+    assert_eq!(types.len(), 71);
 }
 
 #[test]

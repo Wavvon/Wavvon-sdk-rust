@@ -263,6 +263,18 @@ pub enum Event {
         #[serde(default)]
         wait_ends_at: Option<u64>,
     },
+    /// A recovery names this hub's admin as a guardian and waits for a
+    /// decision; sent to every member holding `identity.recovery.approve`.
+    /// A hint: the queue is [`list_admin_recovery_requests`](crate::recovery::list_admin_recovery_requests).
+    #[serde(rename = "recovery_admin_decision_needed")]
+    RecoveryAdminDecisionNeeded {
+        identity_id: String,
+        request_id: String,
+        request_hash: String,
+        factor_id: String,
+        device_label: String,
+        opened_at: u64,
+    },
     /// This member is a recovery guardian of `identity_id` and a request needs
     /// their approval. A hint: fetch the request from the running hub first
     /// ([`approve_as_friend`](crate::approve_as_friend)).
