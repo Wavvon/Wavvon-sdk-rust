@@ -57,18 +57,20 @@ pub async fn refresh_control(
         },
     };
     let records = identity.control_chain();
-    let mut republished = Vec::new();
-    for s in &read.sources {
-        if !s.behind && s.sequence.is_some() {
-            continue;
-        }
-        if post_control_chain(&s.hub_url, &id, &records, opts)
+    let behind: Vec<String> = read
+        .sources
+        .iter()
+        .filter(|s| s.behind || s.sequence.is_none())
+        .map(|s| s.hub_url.clone())
+        .collect();
+    let (id, records) = (&id, &records);
+    let republished = to_every_hub(&behind, |hub| async move {
+        post_control_chain(&hub, id, records, opts)
             .await
-            .is_ok()
-        {
-            republished.push(s.hub_url.clone());
-        }
-    }
+            .map(|_| ())
+    })
+    .await
+    .accepted;
     Ok(RefreshControl {
         change,
         sources: read.sources,

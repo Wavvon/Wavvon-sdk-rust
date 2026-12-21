@@ -681,8 +681,13 @@ impl RecoveryAttempt {
 
     async fn head_chain(&self, opts: &HubCallOptions) -> Result<ControlChain> {
         let mut best: Option<ControlChain> = None;
-        for hub in &self.state.home_hub_urls {
-            if let Ok(Some(c)) = get_control_chain(hub, self.identity_id(), opts).await {
+        let id = self.identity_id();
+        let chains = from_every_hub(&self.state.home_hub_urls, |hub| async move {
+            get_control_chain(&hub, id, opts).await
+        })
+        .await;
+        for (_, chain) in chains {
+            if let Ok(Some(c)) = chain {
                 if best.as_ref().is_none_or(|b| c.sequence() > b.sequence()) {
                     best = Some(c);
                 }

@@ -1260,15 +1260,18 @@ impl Devices {
                 .filter(|h| *h != own_hub)
                 .collect();
         }
-        let mut list = None;
-        for hub in std::iter::once(own_hub.as_str()).chain(hint) {
-            if let Ok(Some(l)) =
-                get_home_hub_designation(hub, identity_id, Some(chain), &self.quick()).await
-            {
-                list = Some(l);
-                break;
-            }
-        }
+        // Both asked at once; the program's own hub's answer wins.
+        let wheres: Vec<String> = std::iter::once(own_hub.clone())
+            .chain(hint.map(str::to_string))
+            .collect();
+        let quick = self.quick();
+        let quick = &quick;
+        let list = from_every_hub(&wheres, |hub| async move {
+            get_home_hub_designation(&hub, identity_id, Some(chain), quick).await
+        })
+        .await
+        .into_iter()
+        .find_map(|(_, l)| l.ok().flatten());
         list.map(|l| l.hubs)
             .unwrap_or_default()
             .iter()
