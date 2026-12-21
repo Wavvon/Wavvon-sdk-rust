@@ -60,7 +60,11 @@ pub async fn refresh_control(
     let behind: Vec<String> = read
         .sources
         .iter()
-        .filter(|s| s.behind || s.sequence.is_none())
+        // A hub that did not answer the read is not written to: it would only
+        // hold the call up.
+        .filter(|s| {
+            s.behind || (s.sequence.is_none() && !matches!(s.error, Some(Error::Transient { .. })))
+        })
         .map(|s| s.hub_url.clone())
         .collect();
     let (id, records) = (&id, &records);
