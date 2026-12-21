@@ -346,6 +346,28 @@ fn optional_fields_may_be_absent_or_null() {
 }
 
 #[test]
+fn member_updated_tells_a_crest_taken_off_from_a_hub_that_never_sends_one() {
+    let base = json!({"type":"member_updated","public_key":PK,"display_name":"A","avatar":null});
+    let ev = Event::from_value(base.clone());
+    assert!(matches!(ev, Event::MemberUpdated { crest: None, .. }));
+    let mut off = base.clone();
+    off["crest"] = Value::Null;
+    assert!(matches!(
+        Event::from_value(off),
+        Event::MemberUpdated {
+            crest: Some(None),
+            ..
+        }
+    ));
+    let mut worn = base;
+    worn["crest"] = json!({"hub_url":"https://a.example","hub_name":"A","level":0,"level_name":"Member","kind":"editor","text":"ORB9","colors":[],"verified":true});
+    assert!(matches!(
+        Event::from_value(worn),
+        Event::MemberUpdated { crest: Some(Some(c)), .. } if c.text.as_deref() == Some("ORB9")
+    ));
+}
+
+#[test]
 fn message_keeps_reactions_and_reply_context() {
     let Event::Message { message, .. } =
         Event::from_value(json!({"type":"message","channel_id":CH,"message":message()}))
