@@ -10,7 +10,7 @@ use reqwest::Method;
 use wavvon_identity::ControlChain;
 
 use crate::client::encode;
-use crate::control::{get_control_chain, to_every_hub};
+use crate::control::{from_every_hub, get_control_chain, to_every_hub};
 use crate::ecies;
 use crate::error::{Error, PairingError, Result};
 use crate::history::{
@@ -95,8 +95,12 @@ async fn poll_status_any(
 ) -> Result<(String, PairingStatus)> {
     let deadline = Instant::now() + opts.timeout;
     loop {
-        for hub in hubs {
-            match get_pairing_status(hub, token, &opts.call).await {
+        let polls = from_every_hub(hubs, |hub| async move {
+            get_pairing_status(&hub, token, &opts.call).await
+        })
+        .await;
+        for (hub, poll) in polls {
+            match poll {
                 Ok(PairingStatus::Expired) => return Err(PairingError::Expired.into()),
                 Ok(status) if done(&status) => return Ok((hub.clone(), status)),
                 Ok(_) => {}
@@ -402,10 +406,15 @@ pub async fn claim_pairing(
     .to_string();
     let claim = build_pairing_claim(&seed, &offer.pairing_token, &subkey_pubkey, &label);
     let mut mismatch = false;
-    for hub in &offer.home_hubs {
-        let Ok(Some(chain)) = get_control_chain(hub, &offer.identity_id, opts).await else {
+    let chains = from_every_hub(&offer.home_hubs, |hub| async move {
+        get_control_chain(&hub, &offer.identity_id, opts).await
+    })
+    .await;
+    for (hub, chain) in &chains {
+        let Ok(Some(chain)) = chain else {
             continue;
         };
+        let chain = chain.clone();
         if !verify_pairing_offer(offer, &chain) {
             mismatch = true;
             continue;

@@ -16,7 +16,7 @@ use wavvon_identity::{
 };
 
 use crate::client::{encode, Client};
-use crate::control::{get_control_chain, post_control_chain, to_every_hub, FanOut};
+use crate::control::{from_every_hub, get_control_chain, post_control_chain, to_every_hub, FanOut};
 use crate::error::{Error, Result};
 use crate::home_hub::{get_home_hub_designation, home_hub_list_hash, HomeHubList};
 use crate::hub_http::{hub_base, hub_call, hub_json, HubCallOptions};
@@ -104,14 +104,16 @@ pub async fn hub_pubkey(hub: &str, opts: &HubCallOptions) -> Result<String> {
 
 /// `{url, hub_pubkey}` for each home hub, read from each hub's `/info`.
 pub async fn policy_hubs(urls: &[String], opts: &HubCallOptions) -> Result<Vec<PolicyHub>> {
-    let mut out = Vec::new();
-    for url in urls {
-        out.push(PolicyHub {
-            url: trim(url),
-            hub_pubkey: hub_pubkey(url, opts).await?,
-        });
-    }
-    Ok(out)
+    from_every_hub(urls, |url| async move { hub_pubkey(&url, opts).await })
+        .await
+        .into_iter()
+        .map(|(url, key)| {
+            Ok(PolicyHub {
+                url: trim(&url),
+                hub_pubkey: key?,
+            })
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -340,8 +342,12 @@ pub async fn start_recovery(
         .map(|h| trim(h))
         .collect();
     let mut chain: Option<ControlChain> = None;
-    for hub in &where_ {
-        if let Ok(Some(c)) = get_control_chain(hub, identity_id, opts).await {
+    let chains = from_every_hub(&where_, |hub| async move {
+        get_control_chain(&hub, identity_id, opts).await
+    })
+    .await;
+    for (_, answer) in chains {
+        if let Ok(Some(c)) = answer {
             if chain.as_ref().is_none_or(|b| c.sequence() > b.sequence()) {
                 chain = Some(c);
             }
@@ -350,13 +356,21 @@ pub async fn start_recovery(
     let chain = chain.ok_or_else(|| chain_err("no hub served the identity's control chain"))?;
     let mut policy: Option<RecoveryPolicy> = None;
     let mut list: Option<HomeHubList> = None;
-    for hub in &where_ {
-        if let Ok(Some(p)) = get_recovery_policy(hub, identity_id, opts).await {
+    let chain_ref = &chain;
+    let answers = from_every_hub(&where_, |hub| async move {
+        Ok::<_, Error>(tokio::join!(
+            get_recovery_policy(&hub, identity_id, opts),
+            get_home_hub_designation(&hub, identity_id, Some(chain_ref), opts),
+        ))
+    })
+    .await;
+    for (p, l) in answers.into_iter().filter_map(|(_, a)| a.ok()) {
+        if let Ok(Some(p)) = p {
             if policy.as_ref().is_none_or(|b| p.sequence > b.sequence) {
                 policy = Some(p);
             }
         }
-        if let Ok(Some(l)) = get_home_hub_designation(hub, identity_id, Some(&chain), opts).await {
+        if let Ok(Some(l)) = l {
             if list.as_ref().is_none_or(|b| l.sequence > b.sequence) {
                 list = Some(l);
             }
@@ -384,8 +398,18 @@ pub async fn start_recovery(
     };
     let policy_hash = policy.record_hash().map_err(chain_err)?;
     let home_hubs_hash = home_hub_list_hash(&list)?;
+    // The request opens at one hub: try those that answer first, so a home
+    // hub that is down is not the one waited on.
+    let urls: Vec<String> = candidates.iter().map(|h| h.url.clone()).collect();
+    let up: Vec<bool> = from_every_hub(&urls, |url| async move { hub_pubkey(&url, opts).await })
+        .await
+        .into_iter()
+        .map(|(_, a)| a.is_ok())
+        .collect();
+    let mut candidates: Vec<(bool, PolicyHub)> = up.into_iter().zip(candidates).collect();
+    candidates.sort_by_key(|(up, _)| !*up);
     let mut last: Option<Error> = None;
-    for hub in candidates {
+    for (_, hub) in candidates {
         let running = if hub.hub_pubkey.is_empty() {
             hub_pubkey(&hub.url, opts).await?
         } else {
@@ -657,8 +681,13 @@ impl RecoveryAttempt {
 
     async fn head_chain(&self, opts: &HubCallOptions) -> Result<ControlChain> {
         let mut best: Option<ControlChain> = None;
-        for hub in &self.state.home_hub_urls {
-            if let Ok(Some(c)) = get_control_chain(hub, self.identity_id(), opts).await {
+        let id = self.identity_id();
+        let chains = from_every_hub(&self.state.home_hub_urls, |hub| async move {
+            get_control_chain(&hub, id, opts).await
+        })
+        .await;
+        for (_, chain) in chains {
+            if let Ok(Some(c)) = chain {
                 if best.as_ref().is_none_or(|b| c.sequence() > b.sequence()) {
                     best = Some(c);
                 }
@@ -750,13 +779,18 @@ pub async fn publish_recovery_policy(
     let sequence = match draft.sequence {
         Some(s) => s,
         None => {
-            let mut current = 0;
-            for h in &draft.home_hubs {
-                if let Ok(Some(p)) = get_recovery_policy(&h.url, &id, opts).await {
-                    current = current.max(p.sequence);
-                }
-            }
-            current + 1
+            let urls: Vec<String> = draft.home_hubs.iter().map(|h| h.url.clone()).collect();
+            let id = &id;
+            from_every_hub(&urls, |hub| async move {
+                get_recovery_policy(&hub, id, opts).await
+            })
+            .await
+            .into_iter()
+            .filter_map(|(_, p)| p.ok().flatten())
+            .map(|p| p.sequence)
+            .max()
+            .unwrap_or(0)
+                + 1
         }
     };
     let policy = identity.sign_recovery_policy(RecoveryPolicyBody {

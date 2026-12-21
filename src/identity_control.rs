@@ -10,8 +10,8 @@ use wavvon_identity::{ControllerCandidate, DeviceIdlePolicy, RecoveryPolicy};
 
 use crate::client::encode;
 use crate::control::{
-    list_controller_candidates, post_control_chain, post_controller_candidate, read_control_chain,
-    to_every_hub, ControlSource, FanOut,
+    from_every_hub, list_controller_candidates, post_control_chain, post_controller_candidate,
+    read_control_chain, to_every_hub, ControlSource, FanOut,
 };
 use crate::devices::{list_device_certs, list_device_revocations};
 use crate::error::{Error, Result};
@@ -57,18 +57,24 @@ pub async fn refresh_control(
         },
     };
     let records = identity.control_chain();
-    let mut republished = Vec::new();
-    for s in &read.sources {
-        if !s.behind && s.sequence.is_some() {
-            continue;
-        }
-        if post_control_chain(&s.hub_url, &id, &records, opts)
+    let behind: Vec<String> = read
+        .sources
+        .iter()
+        // A hub that did not answer the read is not written to: it would only
+        // hold the call up.
+        .filter(|s| {
+            s.behind || (s.sequence.is_none() && !matches!(s.error, Some(Error::Transient { .. })))
+        })
+        .map(|s| s.hub_url.clone())
+        .collect();
+    let (id, records) = (&id, &records);
+    let republished = to_every_hub(&behind, |hub| async move {
+        post_control_chain(&hub, id, records, opts)
             .await
-            .is_ok()
-        {
-            republished.push(s.hub_url.clone());
-        }
-    }
+            .map(|_| ())
+    })
+    .await
+    .accepted;
     Ok(RefreshControl {
         change,
         sources: read.sources,
@@ -98,6 +104,18 @@ struct DeviceKeysItem {
     idle_policy: Option<DeviceIdlePolicy>,
 }
 
+/// A hub's recovery policy as it serves it; `None` when it holds none or
+/// could not be read.
+async fn read_policy(hub: &str, path: &str, opts: &HubCallOptions) -> Option<RecoveryPolicy> {
+    let resp = hub_call(hub, Method::GET, path, None, &[404], opts)
+        .await
+        .ok()?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return None;
+    }
+    resp.json::<RecoveryPolicy>().await.ok()
+}
+
 /// Gathers what is live under the head from the home hubs: device certs that
 /// verify and are not revoked, the home hub list, the recovery policy and
 /// every device's idle policy. A transfer carries all of it, so nothing has to
@@ -115,16 +133,33 @@ pub async fn live_state(
     let mut revoked: Vec<String> = Vec::new();
     let mut idle: Vec<DeviceIdlePolicy> = Vec::new();
     let mut policy: Option<RecoveryPolicy> = None;
-    for hub in hubs {
-        for cert in list_device_certs(hub, &id, opts).await.unwrap_or_default() {
+    let answers = from_every_hub(hubs, |hub| {
+        let id = id.clone();
+        async move {
+            let keys_path = format!("/identity/{}/device-keys", encode(&id));
+            let policy_path = format!("/identity/{}/recovery-policy", encode(&id));
+            let (certs, revocations, view, policy) = tokio::join!(
+                list_device_certs(&hub, &id, opts),
+                list_device_revocations(&hub, &id, opts),
+                hub_json::<DeviceKeysView>(&hub, Method::GET, &keys_path, None, opts),
+                read_policy(&hub, &policy_path, opts),
+            );
+            Ok::<_, Error>((
+                certs.unwrap_or_default(),
+                revocations.unwrap_or_default(),
+                view.ok(),
+                policy,
+            ))
+        }
+    })
+    .await;
+    for (certs, revocations, view, read) in answers.into_iter().filter_map(|(_, a)| a.ok()) {
+        for cert in certs {
             if chain.verify_cert(&cert).is_ok() && !subkeys.contains(&cert.subkey_pubkey) {
                 subkeys.push(cert.subkey_pubkey);
             }
         }
-        for r in list_device_revocations(hub, &id, opts)
-            .await
-            .unwrap_or_default()
-        {
+        for r in revocations {
             if r.identity_id == id
                 && chain
                     .verify_controller_signature(r.control_seq, &r.to_signing_bytes(), &r.signature)
@@ -133,8 +168,7 @@ pub async fn live_state(
                 revoked.push(r.subkey_pubkey);
             }
         }
-        let path = format!("/identity/{}/device-keys", encode(&id));
-        if let Ok(view) = hub_json::<DeviceKeysView>(hub, Method::GET, &path, None, opts).await {
+        if let Some(view) = view {
             for p in view.devices.into_iter().filter_map(|d| d.idle_policy) {
                 if p.verify(&chain).is_err() {
                     continue;
@@ -146,10 +180,9 @@ pub async fn live_state(
                 }
             }
         }
-        let path = format!("/identity/{}/recovery-policy", encode(&id));
-        if let Ok(resp) = hub_call(hub, Method::GET, &path, None, &[404], opts).await {
-            if resp.status() != reqwest::StatusCode::NOT_FOUND {
-                if let Ok(p) = resp.json::<RecoveryPolicy>().await {
+        {
+            {
+                if let Some(p) = read {
                     let live = p.record_hash().is_ok_and(|h| {
                         chain
                             .verify_signed_record(
@@ -234,11 +267,13 @@ pub async fn controller_candidates(
         .map_err(|e| Error::ControlChain(e.to_string()))?;
     let me = identity.public_key_hex();
     let mut seen: Vec<ControllerCandidate> = Vec::new();
-    for hub in hubs {
-        for c in list_controller_candidates(hub, chain.identity_id(), opts)
-            .await
-            .unwrap_or_default()
-        {
+    let id = chain.identity_id();
+    let answers = from_every_hub(hubs, |hub| async move {
+        list_controller_candidates(&hub, id, opts).await
+    })
+    .await;
+    for (_, answer) in answers {
+        for c in answer.unwrap_or_default() {
             if c.head_hash == head
                 && c.subkey != me
                 && !seen

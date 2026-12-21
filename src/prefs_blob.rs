@@ -10,6 +10,7 @@ use serde_json::{Map, Value};
 
 use crate::backup::{open, seal};
 use crate::client::encode;
+use crate::control::{from_every_hub, to_every_hub};
 use crate::error::{Error, Result};
 use crate::hub_http::{hub_call, HubCallOptions};
 use crate::identity::Identity;
@@ -224,8 +225,14 @@ impl PrefsBlobSync {
         let mut best: Option<PrefsSnapshot> = None;
         let mut answered = false;
         let mut last: Option<Error> = None;
-        for hub in &self.targets {
-            let blob = match get_prefs_blob(hub, &id, &self.call).await {
+        let call = &self.call;
+        let blobs = from_every_hub(&self.targets, |hub| {
+            let id = &id;
+            async move { get_prefs_blob(&hub, id, call).await }
+        })
+        .await;
+        for (_, blob) in blobs {
+            let blob = match blob {
                 Ok(blob) => blob,
                 Err(e) => {
                     last = Some(e);
@@ -289,13 +296,14 @@ impl PrefsBlobSync {
             version,
             &encrypt_prefs_blob(&contents, &self.key)?,
         )?;
-        let mut accepted = false;
-        for hub in &self.targets {
-            // unreachable, or another device won the race: the pull below sorts out which
-            if put_prefs_blob(hub, &blob, &self.call).await.is_ok() {
-                accepted = true;
-            }
-        }
+        // unreachable, or another device won the race: the pull below sorts out which
+        let (blob_ref, call) = (&blob, &self.call);
+        let accepted = !to_every_hub(&self.targets, |hub| async move {
+            put_prefs_blob(&hub, blob_ref, call).await
+        })
+        .await
+        .accepted
+        .is_empty();
         if accepted {
             self.version = version;
             self.base = contents;
