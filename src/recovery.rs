@@ -261,7 +261,8 @@ pub struct PasskeyLookupStart {
     pub expires_at: i64,
 }
 
-/// A passkey lookup: `identity_ids` is `None` until the hub's page has run.
+/// A passkey lookup: `identity_ids` is `None` until the hub's page ran with a
+/// passkey that names someone (a wrong one leaves it open for another try).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PasskeyLookup {
     pub rp_id: String,
@@ -278,7 +279,7 @@ pub async fn start_passkey_lookup(hub: &str, opts: &HubCallOptions) -> Result<Pa
     hub_json(hub, Method::POST, "/recovery/passkey/lookups", None, opts).await
 }
 
-/// The state of a passkey lookup; `identity_ids` is filled once the page has run.
+/// The state of a passkey lookup (see [`PasskeyLookup`]).
 pub async fn get_passkey_lookup(
     hub: &str,
     lookup_id: &str,
