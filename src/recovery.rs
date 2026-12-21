@@ -997,6 +997,10 @@ pub struct RecoveryGuardians {
     pub friends: Vec<Value>,
     #[serde(default)]
     pub offers_admin_guardian: bool,
+    /// The hub admins' own words on how they decide as a guardian: `None`
+    /// when unset, or from a hub without `recovery.admin.guardiantext`.
+    #[serde(default)]
+    pub admin_guardian_text: Option<String>,
     #[serde(default)]
     pub hub_pubkey: String,
 }
@@ -1164,4 +1168,28 @@ pub async fn decide_admin_recovery(
     client
         .json(Method::POST, &path, &[], Some(&body), true)
         .await
+}
+
+#[cfg(test)]
+mod guardians_tests {
+    use super::RecoveryGuardians;
+
+    #[test]
+    fn the_guardian_offer_carries_the_admins_text_when_the_hub_has_one() {
+        let with: RecoveryGuardians = serde_json::from_value(serde_json::json!({
+            "offers_admin_guardian": true,
+            "admin_guardian_text": "We call you on the number in your profile.",
+            "hub_pubkey": "ab"
+        }))
+        .unwrap();
+        assert_eq!(
+            with.admin_guardian_text.as_deref(),
+            Some("We call you on the number in your profile.")
+        );
+        let unset: RecoveryGuardians =
+            serde_json::from_value(serde_json::json!({ "admin_guardian_text": null })).unwrap();
+        assert_eq!(unset.admin_guardian_text, None);
+        let older: RecoveryGuardians = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(older.admin_guardian_text, None);
+    }
 }
