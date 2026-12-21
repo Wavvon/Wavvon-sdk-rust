@@ -61,6 +61,9 @@ pub struct Participant {
     /// The device this participant joined with; `None` for a keyless join
     /// (nothing is wrapped to it).
     pub device_id: Option<String>,
+    /// An alliance-voice visitor: the hub that vouched for them. Render the
+    /// name as mediated ("name · hub"), never as a local member.
+    pub visiting_from: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -387,6 +390,7 @@ fn participant(p: &VoiceParticipantInfo) -> Option<Participant> {
         sender_id: p.sender_id?,
         display_name: p.display_name.clone(),
         device_id: p.device_record.as_ref().map(|r| r.device_id.clone()),
+        visiting_from: p.visiting_from.clone(),
     })
 }
 
@@ -961,13 +965,14 @@ fn handle_event(core: &Arc<Core>, ev: Event) {
             st.roster = participants
                 .into_iter()
                 .map(|e| {
+                    // A roster update carries neither the device nor the
+                    // vouching hub: both stay as the join told them.
+                    let known = st.roster.get(&e.sender_id);
                     (
                         e.sender_id,
                         Participant {
-                            device_id: st
-                                .roster
-                                .get(&e.sender_id)
-                                .and_then(|p| p.device_id.clone()),
+                            device_id: known.and_then(|p| p.device_id.clone()),
+                            visiting_from: known.and_then(|p| p.visiting_from.clone()),
                             public_key: e.public_key,
                             sender_id: e.sender_id,
                             display_name: e.display_name,
@@ -1001,6 +1006,7 @@ fn handle_event(core: &Arc<Core>, ev: Event) {
                     sender_id: new_sender_id,
                     display_name: None,
                     device_id: new_device_id.clone(),
+                    visiting_from: None,
                 });
             if newcomer != me {
                 if let Some(id) = new_device_id {
@@ -1035,6 +1041,7 @@ fn handle_event(core: &Arc<Core>, ev: Event) {
                     sender_id: from_sender_id,
                     display_name: None,
                     device_id: Some(sender_device_id.clone()),
+                    visiting_from: None,
                 });
             // A bundle wrapped to another of this user's devices is not ours.
             if recipient_device_id == core.record.device_id {
@@ -1657,4 +1664,25 @@ impl Voice {
 #[cfg(feature = "voice-pcm")]
 fn lock_enc(core: &Core) -> std::sync::MutexGuard<'_, audiopus::coder::Encoder> {
     core.encoder.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_participant_tells_the_hub_that_vouched_for_a_visitor() {
+        let info: VoiceParticipantInfo = serde_json::from_value(serde_json::json!({
+            "public_key": "peer", "sender_id": 2, "visiting_from": "Officina"
+        }))
+        .unwrap();
+        assert_eq!(
+            participant(&info).unwrap().visiting_from.as_deref(),
+            Some("Officina")
+        );
+        let local: VoiceParticipantInfo =
+            serde_json::from_value(serde_json::json!({ "public_key": "me", "sender_id": 1 }))
+                .unwrap();
+        assert_eq!(participant(&local).unwrap().visiting_from, None);
+    }
 }
