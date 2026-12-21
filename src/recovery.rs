@@ -251,6 +251,44 @@ pub fn passkey_proof_page_url(hub: &str, identity_id: &str, request_id: &str) ->
     ))
 }
 
+/// A passkey lookup started at a hub ([`start_passkey_lookup`]).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PasskeyLookupStart {
+    pub lookup_id: String,
+    /// Open it in a browser on the device that holds the passkey.
+    pub page_url: String,
+    pub rp_id: String,
+    pub expires_at: i64,
+}
+
+/// A passkey lookup: `identity_ids` is `None` until the hub's page ran with a
+/// passkey that names someone (a wrong one leaves it open for another try).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PasskeyLookup {
+    pub rp_id: String,
+    pub challenge: String,
+    pub expires_at: i64,
+    pub identity_ids: Option<Vec<String>>,
+}
+
+/// Starts finding an identity by a discoverable passkey at `hub`, for a
+/// device that has nothing else (identity-recovery-flow.md §1). No session.
+/// Open `page_url` in a browser, then read the result with
+/// [`get_passkey_lookup`]. Capability `recovery.passkey.lookup`.
+pub async fn start_passkey_lookup(hub: &str, opts: &HubCallOptions) -> Result<PasskeyLookupStart> {
+    hub_json(hub, Method::POST, "/recovery/passkey/lookups", None, opts).await
+}
+
+/// The state of a passkey lookup (see [`PasskeyLookup`]).
+pub async fn get_passkey_lookup(
+    hub: &str,
+    lookup_id: &str,
+    opts: &HubCallOptions,
+) -> Result<PasskeyLookup> {
+    let path = format!("/recovery/passkey/lookups/{}", encode(lookup_id));
+    hub_json(hub, Method::GET, &path, None, opts).await
+}
+
 // ---- the recovering device ----
 
 /// What the recovering device keeps while a request runs. It holds secrets:
