@@ -481,7 +481,7 @@ async fn a_controlled_identity_joins_with_its_record_and_chain_under_its_identit
 }
 
 #[tokio::test]
-async fn voice_without_a_home_hub_fails_instead_of_designating_one() {
+async fn voice_without_a_home_hub_joins_with_its_record_and_designates_nothing() {
     let caps = [
         "channels.voice",
         "voice.webrtc",
@@ -491,8 +491,12 @@ async fn voice_without_a_home_hub_fails_instead_of_designating_one() {
     let (url, h) = spawn(hub(&caps, &"ab".repeat(32))).await;
     let id = Identity::create(CreateIdentityOptions::default()).unwrap();
     let client = connect_as(&url, id).await;
+    let record = client.devices().own_record().unwrap();
     let e = client.join_voice("ch1").await.err().unwrap();
-    assert!(matches!(e, Error::NoHomeHub), "{e:?}");
-    assert!(calls(&h).is_empty());
-    assert!(h.ws_frames.lock().unwrap().is_empty());
+    assert!(matches!(&e, Error::Voice(VoiceError::Refused(_))), "{e:?}");
+    assert!(
+        calls(&h).is_empty(),
+        "nothing published, no home hub chosen"
+    );
+    assert_join(&h.ws_frames.lock().unwrap()[0], "ch1", &record);
 }

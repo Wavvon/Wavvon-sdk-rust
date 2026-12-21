@@ -192,10 +192,10 @@ impl Client {
         ) else {
             return Err(Error::Decode("voice-grant answered without a grant".into()));
         };
-        // The record is published on the home hubs first: the visitor shares
-        // this client's store, so it joins with it and publishes nothing on
-        // the owning hub.
-        self.devices().ensure_published().await?;
+        // The visitor shares this client's store, so it joins with this
+        // record and publishes nothing on the owning hub. No home hub is
+        // needed: the record travels inline.
+        self.devices().voice_record().await?;
         let visitor = Client::connect_requiring(
             &owner_url,
             self.identity().clone(),

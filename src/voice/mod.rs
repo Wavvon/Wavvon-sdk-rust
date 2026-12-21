@@ -287,10 +287,11 @@ impl Client {
         // Keys are wrapped to the device that joined.
         self.require("voice.devicekeys")?;
         // Without a record nobody wraps a voice key to this program and it
-        // cannot unwrap theirs: it would be deaf and mute.
+        // cannot unwrap theirs: it would be deaf and mute. No home hub is
+        // needed for it.
         let devices = self.devices();
         let chain = devices.own_chain()?.records().to_vec();
-        let record = devices.ensure_published().await?;
+        let record = devices.voice_record().await?;
         let secret = devices.own_secret()?;
         // A socket of its own: the hub ties the room to the connection, so
         // this one carries voice and nothing else the program reads.

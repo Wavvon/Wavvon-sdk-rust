@@ -574,6 +574,21 @@ impl Devices {
         self.publish(false).await
     }
 
+    /// The record a voice join carries. Voice needs no home hub: the record
+    /// travels inline in `voice_join`, and the hub and every peer check it
+    /// against the chain sent with it. With a home hub it is also published,
+    /// as for DMs; without one it is only checked against the own chain.
+    pub async fn voice_record(&self) -> Result<DeviceKeyRecord> {
+        match self.ensure_published().await {
+            Err(Error::NoHomeHub) => {}
+            other => return other,
+        }
+        if self.own_chain()?.verify_cert(&self.own_cert()?).is_err() {
+            return Err(self.detached(None, None).await);
+        }
+        self.own_record()
+    }
+
     async fn publish(&self, refresh: bool) -> Result<DeviceKeyRecord> {
         let mut published = self.shared.publish.lock().await;
         if let (false, Some(r)) = (refresh, published.as_ref()) {
