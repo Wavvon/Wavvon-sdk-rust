@@ -20,11 +20,13 @@ use wavvon_identity::{
 use wavvon_sdk::control::{chain_of, post_control_chain};
 use wavvon_sdk::home_hub::publish_home_hubs;
 use wavvon_sdk::recovery::{
-    cancel_recovery, phrase_factor, policy_hubs, publish_recovery_policy, start_recovery,
-    PolicyDraft, RecoveryPhrase, RequestState, StartRecovery,
+    cancel_recovery, phrase_factor, policy_hubs, publish_recovery_policy, put_recovery_policy,
+    start_recovery, PolicyDraft, RecoveryPhrase, RequestState, StartRecovery,
 };
 use wavvon_sdk::retry::RetryPolicy;
-use wavvon_sdk::{ChainChange, CreateIdentityOptions, Error, HubCallOptions, Identity};
+use wavvon_sdk::{
+    ChainChange, CreateIdentityOptions, Error, HubCallOptions, Identity, RecoveryPolicyBody,
+};
 
 struct Open {
     request: RecoveryRequest,
@@ -413,6 +415,25 @@ async fn a_policy_is_published_signed_and_read_back() {
         matches!(e, Error::Request(_)),
         "a policy one guardian could satisfy is refused before signing: {e:?}"
     );
+}
+
+#[tokio::test]
+async fn a_policy_signed_here_is_stored_on_the_hub_chosen() {
+    let w = world().await;
+    let next = w
+        .master
+        .sign_recovery_policy(RecoveryPolicyBody {
+            sequence: w.policy.sequence + 1,
+            threshold: w.policy.threshold,
+            wait_seconds: w.policy.wait_seconds,
+            home_hubs: w.policy.home_hubs.clone(),
+            factors: w.policy.factors.clone(),
+            issued_at: 6,
+        })
+        .unwrap();
+    put_recovery_policy(&w.url, &next, &call()).await.unwrap();
+    let held = w.hub.lock().unwrap().policies[&w.master.identity_id()].clone();
+    assert_eq!(held, next);
 }
 
 #[tokio::test]

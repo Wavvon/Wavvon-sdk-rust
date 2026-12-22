@@ -93,6 +93,22 @@ pub async fn get_recovery_policy(
         .map_err(|e| Error::Decode(e.to_string()))
 }
 
+/// Stores a signed policy on one hub. `publish_recovery_policy` signs and
+/// stores on every home hub it names; this is for a caller that chooses the
+/// hubs itself, such as one that skips a hub it knows is down and sends it
+/// the policy later.
+pub async fn put_recovery_policy(
+    hub: &str,
+    policy: &RecoveryPolicy,
+    opts: &HubCallOptions,
+) -> Result<()> {
+    let body = serde_json::to_value(policy).map_err(|e| Error::Request(e.to_string()))?;
+    let path = format!("/identity/{}/recovery-policy", encode(&policy.identity_id));
+    hub_call(hub, Method::PUT, &path, Some(&body), &[], opts)
+        .await
+        .map(|_| ())
+}
+
 /// A hub's key, from `GET /info`: what a policy names for each home hub.
 pub async fn hub_pubkey(hub: &str, opts: &HubCallOptions) -> Result<String> {
     let info: Value = hub_json(hub, Method::GET, "/info", None, opts).await?;
@@ -802,15 +818,9 @@ pub async fn publish_recovery_policy(
         issued_at: draft.issued_at.unwrap_or_else(unix_now),
     })?;
     let urls: Vec<String> = policy.home_hubs.iter().map(|h| h.url.clone()).collect();
-    let body = serde_json::to_value(&policy).map_err(|e| Error::Request(e.to_string()))?;
-    let path = format!("/identity/{}/recovery-policy", encode(&id));
-    let fan = to_every_hub(&urls, |hub| {
-        let (path, body) = (path.clone(), body.clone());
-        async move {
-            hub_call(&hub, Method::PUT, &path, Some(&body), &[], opts)
-                .await
-                .map(|_| ())
-        }
+    let signed = &policy;
+    let fan = to_every_hub(&urls, |hub| async move {
+        put_recovery_policy(&hub, signed, opts).await
     })
     .await;
     Ok((policy, fan))
