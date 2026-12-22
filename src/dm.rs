@@ -192,6 +192,53 @@ fn lenient_event<'de, D: serde::Deserializer<'de>>(
     })
 }
 
+/// A sticker sealed with its bytes, so a reader needs no hub to show it, and
+/// its origin, so they can save it (wire-format.md, "DM plaintext").
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DmSticker {
+    pub name: String,
+    pub mime: String,
+    /// Standard base64 of the image.
+    pub data_b64: String,
+    /// Lowercase hex SHA-256 of the decoded bytes; checked on decode.
+    pub sha256: String,
+    pub origin_hub_url: String,
+    pub origin_hub_name: String,
+}
+
+/// The largest sticker any hub accepts (`stickers_max_file_bytes`).
+pub const DM_STICKER_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+fn lenient_sticker<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<DmSticker>, D::Error> {
+    use base64::Engine as _;
+    use sha2::Digest as _;
+    let v = Value::deserialize(d)?;
+    let Ok(s) = serde_json::from_value::<DmSticker>(v) else {
+        return Ok(None);
+    };
+    let is_hex64 =
+        |h: &str| h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    if !s.mime.starts_with("image/")
+        || !is_hex64(&s.sha256)
+        || !(s.origin_hub_url.starts_with("https://") || s.origin_hub_url.starts_with("http://"))
+    {
+        return Ok(None);
+    }
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&s.data_b64) else {
+        return Ok(None);
+    };
+    if bytes.is_empty() || bytes.len() > DM_STICKER_MAX_BYTES {
+        return Ok(None);
+    }
+    // A hash that does not match the bytes: the message reads as its content.
+    if hex::encode(sha2::Sha256::digest(&bytes)) != s.sha256 {
+        return Ok(None);
+    }
+    Ok(Some(s))
+}
+
 /// What a DM carries inside its ciphertext.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct DmPlaintext {
@@ -223,6 +270,14 @@ pub struct DmPlaintext {
         deserialize_with = "lenient_event"
     )]
     pub event: Option<DmEventMessage>,
+    /// A sticker; `content` still reads as a sentence. One that is
+    /// misshapen, too large or whose hash does not match is dropped.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_sticker"
+    )]
+    pub sticker: Option<DmSticker>,
 }
 
 fn lenient_guardian<'de, D: serde::Deserializer<'de>>(
@@ -1024,6 +1079,7 @@ impl Dms {
                     guardian: None,
                     poll: None,
                     event: None,
+                    sticker: None,
                 },
             )?;
         }
@@ -1171,6 +1227,7 @@ impl Dms {
                 guardian: None,
                 poll: None,
                 event: None,
+                sticker: None,
             });
         }
         if let Some(hit) = self.cached(&row.id)? {
@@ -1444,6 +1501,56 @@ mod tests {
         }
         let plain: DmPlaintext = serde_json::from_str(r#"{"content":"y"}"#).unwrap();
         assert_eq!(serde_json::to_string(&plain).unwrap(), r#"{"content":"y"}"#);
+    }
+
+    #[test]
+    fn a_sticker_round_trips_and_a_wrong_hash_or_shape_is_dropped() {
+        use base64::Engine as _;
+        use sha2::Digest as _;
+        let bytes = b"RIFF\x01\x02\x03\x04";
+        let sticker = DmSticker {
+            name: "wave".into(),
+            mime: "image/webp".into(),
+            data_b64: base64::engine::general_purpose::STANDARD.encode(bytes),
+            sha256: hex::encode(sha2::Sha256::digest(bytes)),
+            origin_hub_url: "https://hub.example".into(),
+            origin_hub_name: "Hub".into(),
+        };
+        let sent = DmPlaintext {
+            content: "Sticker: wave".into(),
+            sticker: Some(sticker.clone()),
+            ..Default::default()
+        };
+        let back: DmPlaintext =
+            serde_json::from_slice(&serde_json::to_vec(&sent).unwrap()).unwrap();
+        assert_eq!(back, sent);
+        let odd = |s: DmSticker| -> DmPlaintext {
+            let mut v = serde_json::to_value(&s).unwrap();
+            if s.origin_hub_name.is_empty() {
+                v.as_object_mut().unwrap().remove("origin_hub_name");
+            }
+            serde_json::from_value(json!({ "content": "x", "sticker": v })).unwrap()
+        };
+        for bad in [
+            DmSticker {
+                sha256: "0".repeat(64),
+                ..sticker.clone()
+            },
+            DmSticker {
+                mime: "text/html".into(),
+                ..sticker.clone()
+            },
+            DmSticker {
+                origin_hub_url: "javascript:alert(1)".into(),
+                ..sticker.clone()
+            },
+            DmSticker {
+                origin_hub_name: String::new(),
+                ..sticker.clone()
+            },
+        ] {
+            assert_eq!(odd(bad), DmPlaintext::text("x"));
+        }
     }
 
     #[test]
