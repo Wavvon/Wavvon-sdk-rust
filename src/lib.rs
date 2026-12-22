@@ -61,7 +61,10 @@ pub use control::{
 };
 pub use device_keys::{ControlMove, DeviceEvent, DeviceList, DeviceOptions, Devices, ListOptions};
 pub use directory::{publish_listing, unpublish_listing, Contact, Listing};
-pub use dm::{DmMessage, DmPlaintext, Dms, DmsOptions, GuardianMessage, Sent, Via};
+pub use dm::{
+    DmEventMessage, DmMessage, DmPlaintext, DmPollMessage, DmPollOption, DmRsvpStatus, Dms,
+    DmsOptions, GuardianMessage, Sent, Via,
+};
 pub use error::{BackupError, DmError, Error, PairingError, Result};
 pub use events::{ClientMessage, Event, HubEvent};
 pub use history::HistoryMessage;

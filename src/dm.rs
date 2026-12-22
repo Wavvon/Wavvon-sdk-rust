@@ -87,6 +87,111 @@ pub enum GuardianMessage {
     },
 }
 
+/// One option of a poll carried in a DM.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct DmPollOption {
+    pub id: String,
+    pub text: String,
+}
+
+/// A poll or a vote, riding in a DM (wire-format.md, "DM plaintext"). The
+/// hub cannot read a DM, so the tally is the reader's: a person's latest vote
+/// counts, by the envelope's sender.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DmPollMessage {
+    Poll {
+        id: String,
+        question: String,
+        options: Vec<DmPollOption>,
+        max_choices: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ends_at: Option<i64>,
+    },
+    Vote {
+        poll_id: String,
+        option_ids: Vec<String>,
+    },
+}
+
+/// An answer to an event carried in a DM.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DmRsvpStatus {
+    Going,
+    Maybe,
+    NotGoing,
+}
+
+/// An event or an answer to one, riding in a DM like a poll.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DmEventMessage {
+    Event {
+        id: String,
+        title: String,
+        starts_at: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ends_at: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        location: Option<String>,
+    },
+    Rsvp {
+        event_id: String,
+        status: DmRsvpStatus,
+    },
+}
+
+fn is_item_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+}
+
+fn lenient_poll<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<DmPollMessage>, D::Error> {
+    let v = Value::deserialize(d)?;
+    Ok(match serde_json::from_value::<DmPollMessage>(v) {
+        Ok(DmPollMessage::Poll {
+            ref id,
+            ref options,
+            max_choices,
+            ..
+        }) if !is_item_id(id)
+            || options.len() < 2
+            || max_choices < 1
+            || !options.iter().all(|o| is_item_id(&o.id))
+            || options
+                .iter()
+                .map(|o| o.id.as_str())
+                .collect::<HashSet<_>>()
+                .len()
+                != options.len() =>
+        {
+            None
+        }
+        Ok(DmPollMessage::Vote {
+            ref poll_id,
+            ref option_ids,
+        }) if !is_item_id(poll_id) || !option_ids.iter().all(|o| is_item_id(o)) => None,
+        Ok(p) => Some(p),
+        Err(_) => None,
+    })
+}
+
+fn lenient_event<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<DmEventMessage>, D::Error> {
+    let v = Value::deserialize(d)?;
+    Ok(match serde_json::from_value::<DmEventMessage>(v) {
+        Ok(DmEventMessage::Event { ref id, .. }) if !is_item_id(id) => None,
+        Ok(DmEventMessage::Rsvp { ref event_id, .. }) if !is_item_id(event_id) => None,
+        Ok(e) => Some(e),
+        Err(_) => None,
+    })
+}
+
 /// What a DM carries inside its ciphertext.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct DmPlaintext {
@@ -103,6 +208,21 @@ pub struct DmPlaintext {
         deserialize_with = "lenient_guardian"
     )]
     pub guardian: Option<GuardianMessage>,
+    /// A poll or a vote; `content` still reads as a sentence. One without
+    /// the shape wire-format.md gives is dropped, not an error.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_poll"
+    )]
+    pub poll: Option<DmPollMessage>,
+    /// An event or an answer to one; dropped the same way.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_event"
+    )]
+    pub event: Option<DmEventMessage>,
 }
 
 fn lenient_guardian<'de, D: serde::Deserializer<'de>>(
@@ -902,6 +1022,8 @@ impl Dms {
                     content: m.content.clone(),
                     attachments: m.attachments.clone(),
                     guardian: None,
+                    poll: None,
+                    event: None,
                 },
             )?;
         }
@@ -1047,6 +1169,8 @@ impl Dms {
                 content: row.content.clone().unwrap_or_default(),
                 attachments: row.attachments.clone(),
                 guardian: None,
+                poll: None,
+                event: None,
             });
         }
         if let Some(hit) = self.cached(&row.id)? {
@@ -1320,6 +1444,54 @@ mod tests {
         }
         let plain: DmPlaintext = serde_json::from_str(r#"{"content":"y"}"#).unwrap();
         assert_eq!(serde_json::to_string(&plain).unwrap(), r#"{"content":"y"}"#);
+    }
+
+    #[test]
+    fn a_poll_and_an_event_round_trip_and_a_misshapen_one_is_dropped() {
+        let sent = DmPlaintext {
+            content: "Poll: Sabato?".into(),
+            poll: Some(DmPollMessage::Poll {
+                id: "p1".into(),
+                question: "Sabato?".into(),
+                options: vec![
+                    DmPollOption {
+                        id: "0".into(),
+                        text: "Sì".into(),
+                    },
+                    DmPollOption {
+                        id: "1".into(),
+                        text: "No".into(),
+                    },
+                ],
+                max_choices: 1,
+                ends_at: None,
+            }),
+            event: Some(DmEventMessage::Rsvp {
+                event_id: "e1".into(),
+                status: DmRsvpStatus::NotGoing,
+            }),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&sent).unwrap();
+        assert!(json.contains(r#""event":{"type":"rsvp","event_id":"e1","status":"not_going"}"#));
+        assert_eq!(serde_json::from_str::<DmPlaintext>(&json).unwrap(), sent);
+        let ts: DmPlaintext = serde_json::from_str(
+            r#"{"content":"x","poll":{"type":"poll","id":"p","question":"q","options":[{"id":"0","text":"a"},{"id":"1","text":"b"}],"max_choices":1},"event":{"type":"event","id":"e","title":"t","starts_at":5}}"#,
+        )
+        .unwrap();
+        assert!(ts.poll.is_some() && ts.event.is_some());
+
+        for odd in [
+            r#"{"content":"x","poll":{"type":"poll","id":"p","question":"q","options":[{"id":"0","text":"a"}],"max_choices":1}}"#,
+            r#"{"content":"x","poll":{"type":"poll","id":"p","question":"q","options":[{"id":"0","text":"a"},{"id":"0","text":"b"}],"max_choices":1}}"#,
+            r#"{"content":"x","poll":{"type":"poll","id":"p","question":"q","options":[{"id":"0","text":"a"},{"id":"1","text":"b"}],"max_choices":0}}"#,
+            r#"{"content":"x","event":{"type":"rsvp","event_id":"e","status":"forse"}}"#,
+            r#"{"content":"x","event":{"type":"event","id":"e","title":"t"}}"#,
+            r#"{"content":"x","poll":{"type":"something_new"}}"#,
+        ] {
+            let p: DmPlaintext = serde_json::from_str(odd).unwrap();
+            assert_eq!(p, DmPlaintext::text("x"), "{odd}");
+        }
     }
 
     fn pair() -> (DrSession, DrSession) {
