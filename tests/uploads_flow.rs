@@ -88,6 +88,7 @@ async fn spawn(script: Vec<u16>) -> (Client, Shared) {
         .route("/auth/verify", post(verify))
         .route("/ws", any(ws))
         .route("/channels/{id}/upload", post(upload))
+        .route("/alliances/{a}/channels/{id}/attachments", post(upload))
         .route("/hub/themes/{id}", put(theme))
         .with_state(hub.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -105,6 +106,23 @@ async fn spawn(script: Vec<u16>) -> (Client, Shared) {
         .await
         .unwrap();
     (client, hub)
+}
+
+#[tokio::test]
+async fn a_file_for_an_alliance_channel_goes_to_the_alliance_route() {
+    let (client, hub) = spawn(vec![]).await;
+    let file = FilePart::new("voice-message-1.webm", vec![0x1a, 0x45]).mime("audio/webm");
+    let att = client
+        .upload_alliance_channel_file::<wavvon_sdk::generated::types::AttachmentRef>(
+            "all 1", "chan 1", &file, false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(att.id, "att1");
+    let seen = hub.seen.lock().unwrap();
+    let text = String::from_utf8_lossy(&seen[0].1);
+    assert!(text.contains("filename=\"voice-message-1.webm\""), "{text}");
+    assert!(!text.contains("as_file"), "{text}");
 }
 
 #[tokio::test]
