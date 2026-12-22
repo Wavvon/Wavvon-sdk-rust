@@ -408,7 +408,7 @@ async fn a_refused_login_is_not_repeated_by_every_request() {
     for _ in 0..5 {
         let refused = client.send_message("chan", "hi", None).await;
         assert!(
-            matches!(&refused, Err(Error::Status { status: 403, body }) if body == "banned"),
+            matches!(&refused, Err(Error::Status { status: 403, body, .. }) if body == "banned"),
             "{refused:?}"
         );
     }

@@ -304,12 +304,7 @@ pub async fn read_control_chain(
                 source.sequence = Some(chain.sequence());
                 valid.push((chain, sources.len()));
             }
-            Ok(None) => {
-                source.error = Some(Error::Status {
-                    status: 404,
-                    body: "no chain".into(),
-                })
-            }
+            Ok(None) => source.error = Some(Error::status(404, "no chain".into())),
             Err(e) => source.error = Some(e),
         }
         sources.push(source);

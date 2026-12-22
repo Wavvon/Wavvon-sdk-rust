@@ -141,7 +141,7 @@ async fn a_package_goes_as_a_zip_and_a_refusal_is_the_hubs_answer() {
         .await
         .unwrap_err();
     assert!(
-        matches!(&err, Error::Status { status: 400, body } if body == "bad package"),
+        matches!(&err, Error::Status { status: 400, body, .. } if body == "bad package"),
         "{err:?}"
     );
     let seen = hub.seen.lock().unwrap();

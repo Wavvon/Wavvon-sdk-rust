@@ -686,16 +686,10 @@ impl Dms {
                     fresh = true;
                     continue;
                 }
-                return Err(Error::Status {
-                    status: 409,
-                    body: text,
-                });
+                return Err(Error::status(409, text));
             }
             if !resp.is_success() {
-                return Err(Error::Status {
-                    status: resp.status,
-                    body: resp.text(),
-                });
+                return Err(Error::status(resp.status, resp.text()));
             }
             let v: Value =
                 serde_json::from_slice(&resp.body).map_err(|e| Error::Decode(e.to_string()))?;

@@ -303,7 +303,7 @@ fn trim_url(u: &str) -> String {
 }
 
 fn is_conflict(e: &Error, what: &str) -> bool {
-    matches!(e, Error::Status { status: 409, body } if body.contains(what))
+    matches!(e, Error::Status { status: 409, body, .. } if body.contains(what))
 }
 
 fn last_recovery(chain: &ControlChain) -> u64 {
@@ -648,10 +648,7 @@ impl Devices {
             *self.shared.publish.lock().await = None;
             return Err(self.detached(Some(record), None).await);
         }
-        Err(Error::Status {
-            status: resp.status,
-            body,
-        })
+        Err(Error::status(resp.status, body))
     }
 
     /// Publishes, reports use now and then every 24 hours in a task of its
@@ -931,10 +928,7 @@ impl Devices {
             });
         }
         if !resp.is_success() {
-            return Err(Error::Status {
-                status: resp.status,
-                body: resp.text(),
-            });
+            return Err(Error::status(resp.status, resp.text()));
         }
         let wire: WireList = serde_json::from_slice(&resp.body)
             .map_err(|e| Error::Decode(format!("device list: {e}")))?;

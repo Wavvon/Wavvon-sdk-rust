@@ -6,7 +6,16 @@
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("hub answered {status}: {body}")]
-    Status { status: u16, body: String },
+    Status {
+        status: u16,
+        body: String,
+        /// The refusal's fixed code (`x-wavvon-error-code`, on a hub with
+        /// `errors.codes`): translate by it, show `body` for one you do not know.
+        code: Option<String>,
+        /// The values the refusal names, in the order its English text has
+        /// them (`x-wavvon-error-args`).
+        args: Vec<String>,
+    },
     /// A definitive refusal from a directory, with the reason it gave.
     #[error("directory answered {status}: {reason}")]
     Directory { status: u16, reason: String },
@@ -231,6 +240,43 @@ pub enum PairingError {
     WrongIdentity,
     #[error("timeout")]
     Timeout,
+}
+
+impl Error {
+    /// A refusal that carries no code (built here, or from an older hub).
+    pub(crate) fn status(status: u16, body: String) -> Self {
+        Error::Status {
+            status,
+            body,
+            code: None,
+            args: Vec::new(),
+        }
+    }
+
+    /// A refusal as the hub sent it, with the code and values its headers name.
+    pub(crate) fn refused(status: u16, body: String, headers: &reqwest::header::HeaderMap) -> Self {
+        let (code, args) = refusal_code(headers);
+        Error::Status {
+            status,
+            body,
+            code,
+            args,
+        }
+    }
+}
+
+/// The code and values a hub with `errors.codes` names a refusal by.
+pub(crate) fn refusal_code(headers: &reqwest::header::HeaderMap) -> (Option<String>, Vec<String>) {
+    let code = headers
+        .get("x-wavvon-error-code")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let args = headers
+        .get("x-wavvon-error-args")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| serde_json::from_str::<Vec<String>>(v).ok())
+        .unwrap_or_default();
+    (code, args)
 }
 
 /// Why a `.wavvon-backup` file or an archive did not open.

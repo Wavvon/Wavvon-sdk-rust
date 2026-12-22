@@ -55,10 +55,10 @@ pub async fn get_home_hub_designation(
         }
     };
     if list.identity_id != identity_id || !chain.is_some_and(|c| verify_home_hub_list(&list, c)) {
-        return Err(Error::Status {
+        return Err(Error::status(
             status,
-            body: "the home hub list is not live under the identity's control chain".into(),
-        });
+            "the home hub list is not live under the identity's control chain".into(),
+        ));
     }
     Ok(Some(list))
 }
