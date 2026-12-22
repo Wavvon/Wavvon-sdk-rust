@@ -79,6 +79,29 @@ impl Client {
         form.send(self, &path).await
     }
 
+    /// `POST /alliances/{alliance_id}/channels/{channel_id}/attachments`: a file
+    /// for a shared channel, sent to this hub, which hands it on to the hub
+    /// that owns the channel. Send the answer's `id` in the message's
+    /// `attachment_ids`. Advertised by `alliance.attachments`.
+    pub async fn upload_alliance_channel_file<T: DeserializeOwned>(
+        &self,
+        alliance_id: &str,
+        channel_id: &str,
+        file: &FilePart,
+        as_file: bool,
+    ) -> Result<T> {
+        let mut form = Multipart::new().file("file", file)?;
+        if as_file {
+            form = form.text("as_file", "true");
+        }
+        let path = format!(
+            "/alliances/{}/channels/{}/attachments",
+            encode(alliance_id),
+            encode(channel_id)
+        );
+        form.send(self, &path).await
+    }
+
     /// `POST /stickers/packs/{pack_id}/stickers` with an image file.
     pub async fn add_sticker_to_pack<T: DeserializeOwned>(
         &self,
