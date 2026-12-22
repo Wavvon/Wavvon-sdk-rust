@@ -404,66 +404,70 @@ async fn main() -> Result<(), E> {
     })
     .await;
 
-    r.step("5 recovery policy, request, proofs, master cancel", async {
-        let phrases = [RecoveryPhrase::generate(), RecoveryPhrase::generate()];
-        let factors = phrases
-            .iter()
-            .enumerate()
-            .map(|(i, p)| phrase_factor(&format!("phrase-{i}"), p))
-            .collect();
-        let (policy, fan) = publish_recovery_policy(
-            &keys_a,
-            PolicyDraft {
-                threshold: 2,
-                wait_seconds: 86_400,
-                home_hubs: policy_hubs(&hubs, &call).await?,
-                factors,
-                sequence: None,
-                issued_at: None,
-            },
-            &call,
-        )
-        .await?;
-        must!(
-            fan.accepted.len() == 1,
-            "the hub refused the policy: {:?}",
-            fan.failed
-        );
-        let attempt = start_recovery(
-            &id_a,
-            &hubs,
-            StartRecovery {
-                device_label: "smoke recovery".into(),
-                ..Default::default()
-            },
-            &call,
-        )
-        .await?;
-        for p in &phrases {
-            attempt.prove_phrase(p, &call).await?;
-        }
-        let view = attempt.status(&call).await?;
-        must!(
-            view.proven_factor_ids.len() == 2,
-            "proven: {:?}",
-            view.proven_factor_ids
-        );
-        must!(
-            view.vouch.is_none(),
-            "the hub vouched before the wait was over"
-        );
-        let (_, fan) = cancel_recovery(&keys_a, attempt.request_hash(), &hubs, None, &call).await?;
-        must!(fan.accepted.len() == 1, "the cancel was refused");
-        must!(
-            attempt.status(&call).await?.state == RequestState::Cancelled,
-            "the request is still open"
-        );
-        Ok(format!(
-            "policy v{}, request {} proven then cancelled",
-            policy.sequence,
-            &attempt.request_id()[..8]
-        ))
-    })
+    r.step(
+        "5 recovery policy, request, a proof, master cancel",
+        async {
+            let phrases = [RecoveryPhrase::generate(), RecoveryPhrase::generate()];
+            let factors = phrases
+                .iter()
+                .enumerate()
+                .map(|(i, p)| phrase_factor(&format!("phrase-{i}"), p))
+                .collect();
+            let (policy, fan) = publish_recovery_policy(
+                &keys_a,
+                PolicyDraft {
+                    threshold: 2,
+                    wait_seconds: 86_400,
+                    home_hubs: policy_hubs(&hubs, &call).await?,
+                    factors,
+                    sequence: None,
+                    issued_at: None,
+                },
+                &call,
+            )
+            .await?;
+            must!(
+                fan.accepted.len() == 1,
+                "the hub refused the policy: {:?}",
+                fan.failed
+            );
+            let attempt = start_recovery(
+                &id_a,
+                &hubs,
+                StartRecovery {
+                    device_label: "smoke recovery".into(),
+                    ..Default::default()
+                },
+                &call,
+            )
+            .await?;
+            // One proof of two: a request with every factor proven is locked,
+            // and the hub refuses its cancel by design.
+            attempt.prove_phrase(&phrases[0], &call).await?;
+            let view = attempt.status(&call).await?;
+            must!(
+                view.proven_factor_ids.len() == 1,
+                "proven: {:?}",
+                view.proven_factor_ids
+            );
+            must!(
+                view.vouch.is_none(),
+                "the hub vouched before the wait was over"
+            );
+            let (_, fan) =
+                cancel_recovery(&keys_a, attempt.request_hash(), &hubs, None, &call).await?;
+            must!(fan.accepted.len() == 1, "the cancel was refused");
+            must!(
+                attempt.status(&call).await?.state == RequestState::Cancelled,
+                "the request is still open"
+            );
+            Ok(format!(
+                "policy v{}, request {} proven then cancelled",
+                policy.sequence,
+                &attempt.request_id()[..8]
+            ))
+        },
+    )
     .await;
 
     r.step("6 prefs blob sync, any linked device", async {
@@ -665,7 +669,7 @@ async fn main() -> Result<(), E> {
             .iter()
             .find(|c| !c.is_category && c.channel_type == "text")
             .map(|c| c.id.clone())
-            .ok_or("no text channel")?;
+            .ok_or("no text channel: a fresh hub has none, and its owner makes one")?;
         stream.sender().subscribe(&channel).await?;
         let stream_a = open_socket(a).await?;
         let text = format!("tier2 smoke {}", now());
