@@ -166,10 +166,10 @@ async fn run_loop(
                         Verdict::Answer => {
                             client.set_state(ConnectionState::Closed);
                             let _ = out
-                                .send(Err(Error::Status {
+                                .send(Err(Error::status(
                                     status,
-                                    body: "websocket upgrade refused".into(),
-                                }))
+                                    "websocket upgrade refused".into(),
+                                )))
                                 .await;
                             return;
                         }

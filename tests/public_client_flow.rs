@@ -177,7 +177,16 @@ async fn call_json_keeps_the_typed_errors() {
 async fn a_refusal_the_spec_declares_keeps_the_hubs_words() {
     let app = Router::new().route(
         "/challenge/new",
-        get(|| async { (StatusCode::NOT_FOUND, "Challenges are disabled") }),
+        get(|| async {
+            (
+                StatusCode::NOT_FOUND,
+                [
+                    ("x-wavvon-error-code", "challenges_are_disabled"),
+                    ("x-wavvon-error-args", r#"["x"]"#),
+                ],
+                "Challenges are disabled",
+            )
+        }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -197,7 +206,7 @@ async fn a_refusal_the_spec_declares_keeps_the_hubs_words() {
                 .unwrap_err()
         };
         assert!(
-            matches!(&err, Error::Status { status: 404, body } if body == "Challenges are disabled"),
+            matches!(&err, Error::Status { status: 404, body, code, args } if body == "Challenges are disabled" && code.as_deref() == Some("challenges_are_disabled") && args == &["x".to_string()]),
             "{err:?}"
         );
     }
