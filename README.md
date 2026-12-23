@@ -233,7 +233,7 @@ itself; the program calls the explicit method. Calls that carry no session take 
   `publish_recovery_policy` on the master (it also moves the master to a new controller key, so save the key file on
   `Identity::on_change`), `accept_guardian_role` / `approve_as_friend` on a friend. Typed frames:
   `IdentityRecoveryRequested`, `RecoveryApprovalRequested`, `IdentityControlChanged`. For 30 days a recovery can also
-  start from a policy that was replaced, with every one of its guardians: `StartRecovery::guardian` picks it.
+  start from a policy that was replaced, with every one of its guardians: `recovery_policies` lists them, `StartRecovery::from` picks one.
 - `prefs_blob`: encrypt, sign, push and pull the prefs blob. Any linked device reads and writes it with the blob key the
   master made and pairing handed over (`PrefsBlobSync`); it pulls the highest verified version from any home hub, pushes
   to all of them and recovers from a lost version race. `pull` returns `Ok(None)` only when at least one target answered

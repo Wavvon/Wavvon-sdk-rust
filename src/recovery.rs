@@ -374,17 +374,19 @@ pub async fn submit_recovery_proof(
 }
 
 /// An authenticator code for a TOTP factor, sent to the hub running the
-/// request. Five wrong codes close it (429).
+/// request with a signature by the request's new controller key over
+/// `totp_code_signing_bytes`. Five wrong codes close it (429).
 pub async fn submit_recovery_totp_code(
     hub: &str,
     identity_id: &str,
     request_id: &str,
     factor_id: &str,
     code: &str,
+    signature: &str,
     opts: &HubCallOptions,
 ) -> Result<RecoveryRequestView> {
     let path = format!("{}/totp", req_path(identity_id, request_id));
-    let body = json!({ "factor_id": factor_id, "code": code });
+    let body = json!({ "factor_id": factor_id, "code": code, "signature": signature });
     hub_json(hub, Method::POST, &path, Some(&body), opts).await
 }
 
@@ -481,6 +483,9 @@ pub struct RecoveryAttemptState {
     /// The policy was already replaced when the request was opened.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub earlier: bool,
+    /// The hubs the identity was read from, to look for its other policies.
+    #[serde(default)]
+    pub read_from: Vec<String>,
     pub controller_seed_hex: String,
     pub subkey_seed_hex: String,
     pub device_label: String,
@@ -493,10 +498,9 @@ pub struct StartRecovery {
     /// The home hub to run the request at. Default: the first home hub of the
     /// policy that takes it.
     pub running_hub: Option<String>,
-    /// Which policy to recover under: the first, the live one before the
-    /// earlier ones, with a guardian whose id or public data holds this, such
-    /// as a phrase's public key. Default: the first there is.
-    pub guardian: Option<String>,
+    /// The policy to recover under, one of [`recovery_policies`]. Default: the
+    /// first of them.
+    pub from: Option<RecoveryStartPoint>,
     /// Any hub that knows the identity, to read the chain, home hubs and
     /// policy from. Default: the policy's own.
     pub via: Option<String>,
@@ -524,28 +528,20 @@ pub async fn start_recovery(
         .chain(hubs.iter())
         .map(|h| trim(h))
         .collect();
-    let starts = recovery_policies(identity_id, &where_, opts).await?;
-    if starts.is_empty() {
-        return Err(Error::Request(
-            "this identity has no recovery policy".into(),
-        ));
-    }
+    let start = match spec.from {
+        Some(start) => start,
+        None => recovery_policies(identity_id, &where_, opts)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::Request("this identity has no recovery policy".into()))?,
+    };
     let RecoveryStartPoint {
         chain,
         policy,
         home_hubs: list,
         until,
-    } = starts
-        .into_iter()
-        .find(|s| {
-            spec.guardian.as_ref().is_none_or(|g| {
-                let holds = |f: &Factor| &f.factor_id == g || f.public_data.contains(g);
-                s.policy.factors.iter().any(holds)
-            })
-        })
-        .ok_or_else(|| {
-            Error::Request("no recovery policy of this identity has that guardian".into())
-        })?;
+    } = start;
     let controller_seed = seed32();
     let subkey_seed = seed32();
     let controller = ControllerKey::from_secret_bytes(&controller_seed);
@@ -612,6 +608,7 @@ pub async fn start_recovery(
             home_hub_urls: policy.home_hubs.iter().map(|h| trim(&h.url)).collect(),
             policy,
             earlier: until.is_some(),
+            read_from: where_.clone(),
             controller_seed_hex: hex::encode(controller_seed),
             subkey_seed_hex: hex::encode(subkey_seed),
             device_label: spec.device_label,
@@ -739,12 +736,21 @@ impl RecoveryAttempt {
         code: &str,
         opts: &HubCallOptions,
     ) -> Result<RecoveryRequestView> {
+        let code = code.trim();
+        let controller =
+            ControllerKey::from_secret_bytes(&seed_from_hex(&self.state.controller_seed_hex)?);
+        let signature = controller.sign_hex(&wavvon_identity::totp_code_signing_bytes(
+            self.request_hash(),
+            factor_id,
+            code,
+        ));
         submit_recovery_totp_code(
             &self.state.running_hub_url,
             self.identity_id(),
             self.request_id(),
             factor_id,
             code,
+            &signature,
             opts,
         )
         .await

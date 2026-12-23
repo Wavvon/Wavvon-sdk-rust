@@ -21,7 +21,8 @@ use wavvon_sdk::control::{chain_of, post_control_chain};
 use wavvon_sdk::home_hub::publish_home_hubs;
 use wavvon_sdk::recovery::{
     anchor_recovery_policy, cancel_recovery, phrase_factor, policy_hubs, publish_recovery_policy,
-    put_recovery_policy, start_recovery, PolicyDraft, RecoveryPhrase, RequestState, StartRecovery,
+    put_recovery_policy, recovery_policies, start_recovery, PolicyDraft, RecoveryPhrase,
+    RequestState, StartRecovery,
 };
 use wavvon_sdk::retry::RetryPolicy;
 use wavvon_sdk::{
@@ -571,14 +572,12 @@ async fn a_policy_replaced_since_still_recovers_with_every_guardian() {
         .await
         .unwrap();
     assert!(!live.state().earlier, "the live policy comes first");
-    let nobody = StartRecovery {
-        guardian: Some("ab".repeat(32)),
-        ..start(&w)
-    };
-    assert!(start_recovery(&id, &hubs, nobody, &call()).await.is_err());
-
+    let policies = recovery_policies(&id, &hubs, &call()).await.unwrap();
+    assert_eq!(policies.len(), 2);
+    assert!(policies[0].until.is_none() && policies[1].until.is_some());
+    assert_eq!(policies[1].policy, w.policy);
     let spec = StartRecovery {
-        guardian: Some(w.phrases[0].public_key_hex()),
+        from: policies.into_iter().nth(1),
         ..start(&w)
     };
     let attempt = start_recovery(&id, &hubs, spec, &call()).await.unwrap();
