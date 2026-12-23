@@ -585,6 +585,12 @@ impl Identity {
         f(c, &ControllerKey::from_secret_bytes(&seed))
     }
 
+    /// Ed25519 by the controller key over `message`; `Error::NotMaster` on a
+    /// linked device.
+    pub(crate) fn controller_sign(&self, what: &str, message: &[u8]) -> Result<[u8; 64]> {
+        self.with_master(what, |_, k| Ok(k.sign(message).to_bytes()))
+    }
+
     fn not_program(&self, what: &str) -> Result<()> {
         if self.is_program() {
             return Err(Error::ProgramIdentity(what.to_string()));
