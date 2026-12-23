@@ -130,12 +130,14 @@ struct Controlled {
     program: bool,
 }
 
-type Listener = Arc<dyn Fn(&Identity) + Send + Sync>;
+type Listener = Arc<dyn Fn(&Identity) -> std::io::Result<()> + Send + Sync>;
 
 struct Inner {
     key: SigningKey,
     controlled: Mutex<Option<Controlled>>,
     listeners: Mutex<Vec<Listener>>,
+    /// Why the last change could not be written, if it could not.
+    unsaved: Mutex<Option<String>>,
 }
 
 /// The keys of one device. What a [`Client`](crate::Client) logs in with: the
@@ -172,6 +174,7 @@ impl Identity {
             key,
             controlled: Mutex::new(controlled),
             listeners: Mutex::new(Vec::new()),
+            unsaved: Mutex::new(None),
         }))
     }
 
@@ -385,14 +388,37 @@ impl Identity {
     /// Called after every change the program should persist (a new chain, the
     /// master role moving, a new blob key).
     pub fn on_change(&self, f: impl Fn(&Identity) + Send + Sync + 'static) {
+        self.on_save(move |keys| {
+            f(keys);
+            Ok(())
+        });
+    }
+
+    /// Like [`Identity::on_change`], for a write that can fail: a new
+    /// controller key is never used before it was written ([`Identity::saved`]).
+    pub fn on_save(&self, f: impl Fn(&Identity) -> std::io::Result<()> + Send + Sync + 'static) {
         lock(&self.0.listeners).push(Arc::new(f));
+    }
+
+    /// Whether the last change was written by every listener.
+    pub fn saved(&self) -> Result<()> {
+        match &*lock(&self.0.unsaved) {
+            Some(why) => Err(Error::Request(format!(
+                "the key file could not be saved: {why}"
+            ))),
+            None => Ok(()),
+        }
     }
 
     fn changed(&self) {
         let listeners: Vec<Listener> = lock(&self.0.listeners).clone();
+        let mut failed = None;
         for l in listeners {
-            l(self);
+            if let Err(e) = l(self) {
+                failed = Some(e.to_string());
+            }
         }
+        *lock(&self.0.unsaved) = failed;
     }
 
     // ---- what the login presents ----
@@ -511,9 +537,10 @@ impl Identity {
     /// `identity_control_changed`). Verified here; a strict prefix of what this
     /// device holds is [`Error::ControlRollback`]. A fork is settled by the
     /// fork rule (a losing branch changes nothing); two transfers are
-    /// [`Error::IdentityConflict`]. On a transfer that took this device's
-    /// candidate it becomes the master; on any move away from its controller
-    /// key the key is dropped.
+    /// [`Error::IdentityConflict`]. On a transfer to a key this device made
+    /// (its candidate, or the one of [`Identity::sign_policy_transfer`]) it
+    /// uses that key from then on; on any move away from its controller key
+    /// the key is dropped.
     pub fn adopt_chain(
         &self,
         records: &[ControlRecord],
@@ -549,7 +576,7 @@ impl Identity {
             c.chain = chain;
             if candidate.as_deref() == Some(head_controller.as_str()) {
                 c.controller = c.candidate.take();
-                change.became_master = true;
+                change.became_master = !was_master;
             } else {
                 if c.controller.as_ref().map(pub_of).as_deref() != Some(head_controller.as_str())
                     && c.controller.is_some()
@@ -841,6 +868,45 @@ impl Identity {
         };
         self.changed();
         Ok(candidate)
+    }
+
+    /// How a recovery policy enters the chain (identity-recovery-guardians.md
+    /// §3): the master moves to a new controller key on this same device, and
+    /// the record carries `carried_records`, the policy's hash among them. The
+    /// new key is kept in the key file from here on, so save it
+    /// ([`Identity::on_change`]) before the record leaves;
+    /// [`Identity::adopt_chain`] starts using it.
+    /// `recovery::anchor_recovery_policy` does all of this.
+    pub fn sign_policy_transfer(
+        &self,
+        carried_subkeys: &[String],
+        carried_records: &[String],
+        issued_at: Option<u64>,
+    ) -> Result<ControlRecord> {
+        self.not_program("set up recovery")?;
+        let me = self.public_key_hex();
+        let mut subkeys = carried_subkeys.to_vec();
+        if !subkeys.contains(&me) {
+            subkeys.push(me.clone());
+        }
+        let seed = random_seed();
+        let record = self.with_master("set up recovery", |c, ctl| {
+            ControlRecord::transfer(
+                c.chain.head(),
+                ctl,
+                &pub_of(&seed),
+                &me,
+                subkeys,
+                carried_records.to_vec(),
+                issued_at.unwrap_or_else(unix_now),
+            )
+            .map_err(|e| Error::ControlChain(e.to_string()))
+        })?;
+        if let Some(c) = lock(&self.0.controlled).as_mut() {
+            c.candidate = Some(seed);
+        }
+        self.changed();
+        Ok(record)
     }
 
     /// The master signs the transfer to `candidate`. `carried_subkeys` are the

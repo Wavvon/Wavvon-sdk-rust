@@ -306,7 +306,10 @@ fn vector_chain(vectors: &Vectors) -> Vec<wavvon_identity::ControlRecord> {
         record_of(
             vectors,
             "control_transfer",
-            vec![policy.record_hash().unwrap()],
+            vec![
+                policy.record_hash().unwrap(),
+                s(&vectors.vector("recovery_policy")["record_hash"]).to_string(),
+            ],
         ),
     ]
 }
@@ -314,6 +317,14 @@ fn vector_chain(vectors: &Vectors) -> Vec<wavvon_identity::ControlRecord> {
 /// The master device of the vectors' identity at its transfer era: the
 /// controller key of the head, and the first device's subkey and cert.
 fn vector_master(vectors: &Vectors) -> Identity {
+    master_with(vectors, vector_chain(vectors), "controller2_seed")
+}
+
+fn master_with(
+    vectors: &Vectors,
+    control: Vec<wavvon_identity::ControlRecord>,
+    controller: &str,
+) -> Identity {
     let f = &vectors.root["fixtures"];
     let cert: wavvon_identity::SubkeyCert =
         serde_json::from_value(subkey_cert_json(vectors)).unwrap();
@@ -324,8 +335,8 @@ fn vector_master(vectors: &Vectors) -> Identity {
         device_label: "laptop".into(),
         subkey_seed_hex: s(&f["subkey_seed"]).into(),
         cert,
-        control: vector_chain(vectors),
-        controller_seed_hex: Some(s(&f["controller2_seed"]).into()),
+        control,
+        controller_seed_hex: Some(s(&f[controller]).into()),
         candidate_seed_hex: None,
         blob_key_hex: None,
         program: false,
@@ -529,7 +540,9 @@ fn the_controller_candidate_offered_by_a_device_matches() {
 fn recovery_policy_signed_by_the_master_matches() {
     use wavvon_identity::{Factor, FactorKind, PasskeyCredential, PolicyHub};
     let Some(vectors) = load() else { return };
-    let me = vector_master(&vectors);
+    // Signed before the transfer that carries it.
+    let genesis = vector_chain(&vectors)[..1].to_vec();
+    let me = master_with(&vectors, genesis, "controller_seed");
     let v = vectors.vector("recovery_policy");
     let i = &v["inputs"];
     let factors = i["factors"]

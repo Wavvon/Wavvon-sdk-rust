@@ -1,5 +1,5 @@
 //! The control chain over REST (identity-control.md §6, §7, §9): read it from
-//! every home hub and keep the longest valid one, refuse rollback, publish new
+//! every home hub and keep the one the fork rule prefers, refuse rollback, publish new
 //! records, and the short-lived controller candidates of a transfer. The
 //! records, the chain and the fork rule are `wavvon-identity`'s.
 
@@ -10,7 +10,9 @@ use futures::stream::{FuturesUnordered, StreamExt};
 
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
-use wavvon_identity::{fork_winner, ControlChain, ControlRecord, ControllerCandidate, ForkOutcome};
+use wavvon_identity::{
+    fork_winner, preferred_chain, ControlChain, ControlRecord, ControllerCandidate, ForkOutcome,
+};
 
 use crate::client::encode;
 use crate::error::{Error, Result};
@@ -257,27 +259,19 @@ pub struct ControlSource {
 
 #[derive(Debug)]
 pub struct ReadControlChain {
-    /// The chain to use: the longest valid one, after the fork rule. `None`
-    /// when no hub served one.
+    /// The chain to use: the one the fork rule prefers, the longest where
+    /// none forks. `None` when no hub served one.
     pub chain: Option<ControlChain>,
     /// How it compares with `known`; `None` without one.
     pub verdict: Option<ChainVerdict>,
     pub sources: Vec<ControlSource>,
 }
 
-fn is_prefix_of(short: &ControlChain, long: &ControlChain) -> bool {
-    short.sequence() < long.sequence()
-        && long
-            .records()
-            .get(short.sequence() as usize)
-            .and_then(|r| r.hash().ok())
-            .is_some_and(|h| short.head_hash().is_ok_and(|s| s == h))
-}
-
-/// Reads the chain from every hub given and keeps the longest valid one
-/// (identity-control.md §6). A fork between hubs is settled by the fork rule
-/// (two transfers are [`Error::IdentityConflict`]). Against `known` (the chain
-/// this reader already holds): a hub serving less is marked `behind`, and when
+/// Reads the chain from every hub given and keeps the one the fork rule
+/// prefers, the longest where none forks (identity-control.md §6). A fork
+/// between hubs that only two transfers make is [`Error::IdentityConflict`].
+/// Against `known` (the chain this reader already holds): a hub serving less,
+/// or a branch that lost, is marked `behind`, and when
 /// every hub that answered is behind this is [`Error::ControlRollback`]. A
 /// `Loses` verdict means the hubs serve a losing fork; `known` stays.
 pub async fn read_control_chain(
@@ -309,30 +303,35 @@ pub async fn read_control_chain(
         }
         sources.push(source);
     }
-    let mut best: Option<(ControlChain, usize)> = None;
-    for (chain, at) in &valid {
-        match &best {
-            None => best = Some((chain.clone(), *at)),
-            Some((b, _)) => match compare_chains(b, chain, Some(&sources[*at].hub_url)) {
-                Ok(ChainVerdict::Advances | ChainVerdict::Replaced { .. }) => {
-                    best = Some((chain.clone(), *at));
-                }
-                Ok(_) | Err(Error::ControlRollback { .. }) => {}
-                Err(e) => return Err(e),
-            },
-        }
+    let mut best: Option<ControlChain> = None;
+    for (chain, _) in &valid {
+        best = Some(match best {
+            None => chain.clone(),
+            Some(b) => preferred_chain(b, chain.clone()),
+        });
     }
-    let Some((best, best_at)) = best else {
+    let Some(best) = best else {
         return Ok(ReadControlChain {
             chain: None,
             verdict: None,
             sources,
         });
     };
+    let best_at = valid
+        .iter()
+        .find(|(c, _)| c == &best)
+        .map_or(0, |(_, at)| *at);
+    // Judged against the winner only: a recovery settles the conflict of two
+    // transfers it replaced, whichever hub answered first.
     for (chain, at) in &valid {
-        if chain != &best && is_prefix_of(chain, &best) {
-            sources[*at].behind = true;
+        if chain == &best {
+            continue;
         }
+        match compare_chains(&best, chain, Some(&sources[*at].hub_url)) {
+            Ok(_) | Err(Error::ControlRollback { .. }) => {}
+            Err(e) => return Err(e),
+        }
+        sources[*at].behind = true;
     }
     let Some(known) = known else {
         return Ok(ReadControlChain {

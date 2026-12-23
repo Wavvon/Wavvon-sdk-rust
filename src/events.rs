@@ -277,7 +277,7 @@ pub enum Event {
     },
     /// This member is a recovery guardian of `identity_id` and a request needs
     /// their approval. A hint: fetch the request from the running hub first
-    /// ([`approve_as_friend`](crate::approve_as_friend)).
+    /// ([`approve_as_friend`](crate::recovery::approve_as_friend)).
     #[serde(rename = "recovery_approval_requested")]
     RecoveryApprovalRequested {
         friend_id: String,

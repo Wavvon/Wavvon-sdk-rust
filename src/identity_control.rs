@@ -29,7 +29,7 @@ pub struct RefreshControl {
 }
 
 /// Reads the chain from every hub given (the home hubs, plus any hub the
-/// program is on), adopts the longest valid one, and re-publishes it to the
+/// program is on), adopts the one the fork rule prefers, and re-publishes it to the
 /// hubs that are behind. Call it on `identity_control_changed` and on connect.
 /// A chain below this device's pin is refused ([`Error::ControlRollback`] when
 /// every hub is behind).
@@ -119,7 +119,8 @@ async fn read_policy(hub: &str, path: &str, opts: &HubCallOptions) -> Option<Rec
 /// Gathers what is live under the head from the home hubs: device certs that
 /// verify and are not revoked, the home hub list, the recovery policy and
 /// every device's idle policy. A transfer carries all of it, so nothing has to
-/// be re-signed.
+/// be re-signed. An error when no hub says which devices are linked: a
+/// transfer made without that would unlink them.
 pub async fn live_state(
     identity: &Identity,
     hubs: &[String],
@@ -144,16 +145,26 @@ pub async fn live_state(
                 hub_json::<DeviceKeysView>(&hub, Method::GET, &keys_path, None, opts),
                 read_policy(&hub, &policy_path, opts),
             );
-            Ok::<_, Error>((
-                certs.unwrap_or_default(),
-                revocations.unwrap_or_default(),
-                view.ok(),
-                policy,
-            ))
+            Ok::<_, Error>((certs?, revocations?, view.ok(), policy))
         }
     })
     .await;
-    for (certs, revocations, view, read) in answers.into_iter().filter_map(|(_, a)| a.ok()) {
+    let mut read_any = false;
+    let mut failed = None;
+    let mut held = Vec::new();
+    for (_, answer) in answers {
+        match answer {
+            Ok(a) => {
+                read_any = true;
+                held.push(a);
+            }
+            Err(e) => failed = Some(e),
+        }
+    }
+    if let (false, Some(e)) = (read_any, failed) {
+        return Err(e);
+    }
+    for (certs, revocations, view, read) in held {
         for cert in certs {
             if chain.verify_cert(&cert).is_ok() && !subkeys.contains(&cert.subkey_pubkey) {
                 subkeys.push(cert.subkey_pubkey);
