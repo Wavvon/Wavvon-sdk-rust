@@ -755,6 +755,7 @@ async fn main() -> Result<(), E> {
                 .any(|w| w.candidate_pubkey == candidate.candidate_pubkey),
             "the master does not see the candidate"
         );
+        let before = keys_a.chain().map_or(0, |c| c.sequence());
         let done = transfer_control(&keys_a, &candidate, &hubs, Some(now()), &call).await?;
         must!(done.fan_out.accepted.len() == 1, "the transfer was refused");
         must!(
@@ -770,7 +771,7 @@ async fn main() -> Result<(), E> {
             .await?
             .ok_or("no chain after the transfer")?;
         must!(
-            chain.sequence() == 1,
+            chain.sequence() == before + 1,
             "the hub serves sequence {}",
             chain.sequence()
         );
