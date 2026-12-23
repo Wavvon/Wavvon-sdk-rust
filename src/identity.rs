@@ -130,12 +130,14 @@ struct Controlled {
     program: bool,
 }
 
-type Listener = Arc<dyn Fn(&Identity) + Send + Sync>;
+type Listener = Arc<dyn Fn(&Identity) -> std::io::Result<()> + Send + Sync>;
 
 struct Inner {
     key: SigningKey,
     controlled: Mutex<Option<Controlled>>,
     listeners: Mutex<Vec<Listener>>,
+    /// Why the last change could not be written, if it could not.
+    unsaved: Mutex<Option<String>>,
 }
 
 /// The keys of one device. What a [`Client`](crate::Client) logs in with: the
@@ -172,6 +174,7 @@ impl Identity {
             key,
             controlled: Mutex::new(controlled),
             listeners: Mutex::new(Vec::new()),
+            unsaved: Mutex::new(None),
         }))
     }
 
@@ -385,14 +388,37 @@ impl Identity {
     /// Called after every change the program should persist (a new chain, the
     /// master role moving, a new blob key).
     pub fn on_change(&self, f: impl Fn(&Identity) + Send + Sync + 'static) {
+        self.on_save(move |keys| {
+            f(keys);
+            Ok(())
+        });
+    }
+
+    /// Like [`Identity::on_change`], for a write that can fail: a new
+    /// controller key is never used before it was written ([`Identity::saved`]).
+    pub fn on_save(&self, f: impl Fn(&Identity) -> std::io::Result<()> + Send + Sync + 'static) {
         lock(&self.0.listeners).push(Arc::new(f));
+    }
+
+    /// Whether the last change was written by every listener.
+    pub fn saved(&self) -> Result<()> {
+        match &*lock(&self.0.unsaved) {
+            Some(why) => Err(Error::Request(format!(
+                "the key file could not be saved: {why}"
+            ))),
+            None => Ok(()),
+        }
     }
 
     fn changed(&self) {
         let listeners: Vec<Listener> = lock(&self.0.listeners).clone();
+        let mut failed = None;
         for l in listeners {
-            l(self);
+            if let Err(e) = l(self) {
+                failed = Some(e.to_string());
+            }
         }
+        *lock(&self.0.unsaved) = failed;
     }
 
     // ---- what the login presents ----

@@ -16,12 +16,14 @@ use wavvon_identity::{
 };
 
 use crate::client::{encode, Client};
-use crate::control::{from_every_hub, get_control_chain, post_control_chain, to_every_hub, FanOut};
+use crate::control::{
+    from_every_hub, get_control_chain, post_control_chain, to_every_hub, ChainVerdict, FanOut,
+};
 use crate::error::{Error, Result};
 use crate::home_hub::{get_home_hub_designation, home_hub_list_hash, HomeHubList};
 use crate::hub_http::{hub_base, hub_call, hub_json, HubCallOptions};
 use crate::identity::{unix_now, ChainChange, Identity, RecoveryPolicyBody};
-use crate::identity_control::live_state;
+use crate::identity_control::{live_state, refresh_control};
 
 pub use wavvon_identity::RecoveryPhrase;
 
@@ -610,7 +612,12 @@ pub async fn start_recovery(
             new_controller: controller.public_key_hex(),
             new_subkey: subkey.public_key_hex(),
             device_label: spec.device_label.clone(),
-            opened_at: spec.now.unwrap_or_else(unix_now),
+            // Later than the one it replaces, so every hub agrees on the newest.
+            opened_at: spec.now.unwrap_or_else(unix_now).max(
+                spec.replaces
+                    .as_ref()
+                    .map_or(0, |b| b.request.opened_at + 1),
+            ),
             signature: String::new(),
         };
         request.signature = controller.sign_hex(&request.to_signing_bytes());
@@ -989,6 +996,14 @@ pub async fn anchor_recovery_policy(
     now: Option<u64>,
     opts: &HubCallOptions,
 ) -> Result<(ChainChange, FanOut)> {
+    // A hub may hold a record of an earlier try whose answer was lost, and the
+    // key it names is only in this key file: take it up before making another.
+    let refreshed = refresh_control(identity, hubs, opts).await?;
+    if refreshed.change.verdict != ChainVerdict::Same {
+        return Err(chain_err(
+            "the control chain moved meanwhile: sign the policy again",
+        ));
+    }
     let state = live_state(identity, hubs, opts).await?;
     let list = state
         .home_hubs
@@ -1001,6 +1016,8 @@ pub async fn anchor_recovery_policy(
         carried.push(p.record_hash().map_err(chain_err)?);
     }
     let record = identity.sign_policy_transfer(&state.subkeys, &carried, now)?;
+    // Lost now, the new key would take the identity with it.
+    identity.saved()?;
     let head = record.hash().map_err(chain_err)?;
     let mut records = identity.control_chain();
     records.push(record);
@@ -1057,6 +1074,8 @@ pub async fn publish_recovery_policy(
                 + 1
         }
     };
+    let urls: Vec<String> = draft.home_hubs.iter().map(|h| h.url.clone()).collect();
+    refresh_control(identity, &urls, opts).await?;
     let policy = identity.sign_recovery_policy(RecoveryPolicyBody {
         sequence,
         threshold: draft.threshold,
@@ -1065,7 +1084,6 @@ pub async fn publish_recovery_policy(
         factors: draft.factors,
         issued_at: draft.issued_at.unwrap_or_else(unix_now),
     })?;
-    let urls: Vec<String> = policy.home_hubs.iter().map(|h| h.url.clone()).collect();
     anchor_recovery_policy(identity, &policy, &urls, None, opts).await?;
     let signed = &policy;
     let fan = to_every_hub(&urls, |hub| async move {

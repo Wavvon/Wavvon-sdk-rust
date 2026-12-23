@@ -44,6 +44,8 @@ struct Hub {
     designations: HashMap<String, HomeHubList>,
     policies: HashMap<String, RecoveryPolicy>,
     earlier: Vec<Value>,
+    /// Takes a chain and answers an error, like a connection cut meanwhile.
+    lose_answer: bool,
     requests: HashMap<String, Open>,
 }
 
@@ -99,6 +101,9 @@ async fn post_control(
             "advanced"
         }
     };
+    if hub.lose_answer {
+        return Err((StatusCode::BAD_GATEWAY, "cut".into()));
+    }
     let stored = chain_of(&id, &hub.chains[&id]).unwrap();
     Ok(Json(json!({
         "sequence": stored.sequence(),
@@ -334,6 +339,7 @@ async fn spawn() -> (String, Shared) {
         designations: HashMap::new(),
         policies: HashMap::new(),
         earlier: Vec::new(),
+        lose_answer: false,
         requests: HashMap::new(),
     }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -492,6 +498,60 @@ async fn a_policy_signed_here_is_stored_on_the_hub_chosen() {
 }
 
 #[tokio::test]
+async fn a_second_try_after_a_lost_answer_keeps_the_master_role() {
+    let w = world().await;
+    let hubs = std::slice::from_ref(&w.url);
+    let sign = || {
+        w.master
+            .sign_recovery_policy(RecoveryPolicyBody {
+                sequence: w.policy.sequence + 1,
+                threshold: w.policy.threshold,
+                wait_seconds: w.policy.wait_seconds,
+                home_hubs: w.policy.home_hubs.clone(),
+                factors: w.policy.factors.clone(),
+                issued_at: 6,
+            })
+            .unwrap()
+    };
+    let held = || w.hub.lock().unwrap().chains[&w.master.identity_id()].len();
+    let before = held();
+    w.hub.lock().unwrap().lose_answer = true;
+    anchor_recovery_policy(&w.master, &sign(), hubs, None, &call())
+        .await
+        .unwrap_err();
+    assert_eq!(held(), before + 1);
+    w.hub.lock().unwrap().lose_answer = false;
+    anchor_recovery_policy(&w.master, &sign(), hubs, None, &call())
+        .await
+        .expect_err("signed before the record the hub holds");
+    assert!(w.master.is_master());
+    anchor_recovery_policy(&w.master, &sign(), hubs, None, &call())
+        .await
+        .unwrap();
+    assert!(w.master.is_master());
+    assert_eq!(held(), before + 2);
+}
+
+#[tokio::test]
+async fn nothing_is_sent_when_the_new_key_could_not_be_saved() {
+    let w = world().await;
+    let held = || w.hub.lock().unwrap().chains[&w.master.identity_id()].len();
+    let before = held();
+    w.master
+        .on_save(|_| Err(std::io::Error::other("disk full")));
+    anchor_recovery_policy(
+        &w.master,
+        &w.policy,
+        std::slice::from_ref(&w.url),
+        None,
+        &call(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(held(), before);
+}
+
+#[tokio::test]
 async fn the_guardians_recover_the_identity_and_the_old_master_is_replaced() {
     let w = world().await;
     let hubs = vec![w.url.clone()];
@@ -584,6 +644,7 @@ async fn a_policy_replaced_since_still_recovers_with_every_guardian() {
     let attempt = start_recovery(&id, &hubs, spec, &call()).await.unwrap();
     assert_eq!(attempt.new_controller(), live.new_controller());
     assert_ne!(attempt.request_id(), live.request_id());
+    assert!(attempt.state().request.opened_at > live.state().request.opened_at);
     assert!(attempt.state().earlier);
     assert_eq!(attempt.state().request.based_on_seq, 1);
     assert_eq!(attempt.guardians_needed(), 2);
