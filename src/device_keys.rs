@@ -1046,7 +1046,15 @@ impl Devices {
                 &fetched.records().to_vec(),
             )?;
         }
-        for r in fetched.records().iter().skip(from as usize) {
+        for (i, r) in fetched.records().iter().enumerate().skip(from as usize) {
+            // The same master device on a new key (it saved guardians):
+            // nothing changed for anyone.
+            if r.kind == ControlKind::Transfer
+                && i > 0
+                && fetched.records()[i - 1].controller_subkey == r.controller_subkey
+            {
+                continue;
+            }
             let kind = match r.kind {
                 ControlKind::Transfer => ControlMove::Transfer,
                 ControlKind::Recovery => ControlMove::Recovery,

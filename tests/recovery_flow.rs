@@ -20,8 +20,8 @@ use wavvon_identity::{
 use wavvon_sdk::control::{chain_of, post_control_chain};
 use wavvon_sdk::home_hub::publish_home_hubs;
 use wavvon_sdk::recovery::{
-    cancel_recovery, phrase_factor, policy_hubs, publish_recovery_policy, put_recovery_policy,
-    start_recovery, PolicyDraft, RecoveryPhrase, RequestState, StartRecovery,
+    anchor_recovery_policy, cancel_recovery, phrase_factor, policy_hubs, publish_recovery_policy,
+    put_recovery_policy, start_recovery, PolicyDraft, RecoveryPhrase, RequestState, StartRecovery,
 };
 use wavvon_sdk::retry::RetryPolicy;
 use wavvon_sdk::{
@@ -42,6 +42,7 @@ struct Hub {
     chains: HashMap<String, Vec<ControlRecord>>,
     designations: HashMap<String, HomeHubList>,
     policies: HashMap<String, RecoveryPolicy>,
+    earlier: Vec<Value>,
     requests: HashMap<String, Open>,
 }
 
@@ -79,15 +80,25 @@ async fn post_control(
         (None, Some(_)) => return Err((StatusCode::BAD_REQUEST, "genesis first".into())),
     };
     let chain = chain_of(&id, &full).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    let outcome = match &existing {
-        Some(old) if full.len() <= old.len() => "kept",
-        _ => {
+    let held = existing.as_ref().map(|e| chain_of(&id, e).unwrap());
+    let outcome = match held {
+        Some(old) if wavvon_identity::preferred_chain(old.clone(), chain.clone()) == old => "kept",
+        old => {
+            // What a recovery needed before this change stays usable.
+            if let (Some(old), Some(p), Some(l)) =
+                (old, hub.policies.get(&id), hub.designations.get(&id))
+            {
+                if old.anchors_policy(&p.record_hash().unwrap()) {
+                    let way = json!({ "based_on_seq": old.sequence(), "policy": p,
+                        "home_hubs": l, "until": 4_000_000_000i64 });
+                    hub.earlier.insert(0, way);
+                }
+            }
             hub.chains.insert(id.clone(), full);
             "advanced"
         }
     };
     let stored = chain_of(&id, &hub.chains[&id]).unwrap();
-    let _ = chain;
     Ok(Json(json!({
         "sequence": stored.sequence(),
         "head_hash": stored.head_hash().unwrap(),
@@ -138,18 +149,45 @@ async fn put_policy(
     {
         return Err((StatusCode::BAD_REQUEST, "bad policy".into()));
     }
+    if !chain.anchors_policy(&hash) {
+        return Err((StatusCode::UNPROCESSABLE_ENTITY, "not carried".into()));
+    }
     hub.policies.insert(id, p);
     Ok(StatusCode::OK)
 }
 
+async fn get_earlier(State(h): State<Shared>) -> Json<Value> {
+    Json(json!(h.lock().unwrap().earlier))
+}
+
+async fn none() -> Json<Value> {
+    Json(json!([]))
+}
+
+/// The policy a request was opened under, and whether it was replaced since.
+fn policy_of(hub: &Hub, id: &str, r: &RecoveryRequest) -> (RecoveryPolicy, bool) {
+    let held = &hub.policies[id];
+    if held.record_hash().unwrap() == r.policy_hash {
+        return (held.clone(), false);
+    }
+    let old = hub
+        .earlier
+        .iter()
+        .map(|e| serde_json::from_value::<RecoveryPolicy>(e["policy"].clone()).unwrap())
+        .find(|p| p.record_hash().unwrap() == r.policy_hash)
+        .expect("a policy this hub knows");
+    (old, true)
+}
+
 fn view(hub: &Hub, id: &str, o: &Open) -> Value {
-    let policy = &hub.policies[id];
+    let (policy, earlier) = policy_of(hub, id, &o.request);
     json!({
         "request": o.request,
         "request_hash": o.hash,
         "state": o.state,
         "locked": o.vouch.is_some(),
-        "threshold": policy.threshold,
+        "earlier": earlier,
+        "threshold": if earlier { policy.factors.len() as u32 } else { policy.threshold },
         "factor_count": policy.factors.len(),
         "wait_seconds": policy.wait_seconds,
         "proven_factor_ids": o.proven,
@@ -208,7 +246,10 @@ async fn prove(
     Json(proof): Json<FactorProof>,
 ) -> Reply<Json<Value>> {
     let mut hub = h.lock().unwrap();
-    let policy = hub.policies[&id].clone();
+    let policy = match hub.requests.get(&rid) {
+        Some(o) => policy_of(&hub, &id, &o.request).0,
+        None => hub.policies[&id].clone(),
+    };
     let key = SigningKey::from_bytes(&hub.key.to_bytes());
     let hub_key = pubkey(&hub);
     let o = hub
@@ -291,6 +332,7 @@ async fn spawn() -> (String, Shared) {
         chains: HashMap::new(),
         designations: HashMap::new(),
         policies: HashMap::new(),
+        earlier: Vec::new(),
         requests: HashMap::new(),
     }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -305,6 +347,9 @@ async fn spawn() -> (String, Shared) {
             "/identity/{id}/designation",
             get(get_designation).post(put_designation),
         )
+        .route("/identity/{id}/devices", get(none))
+        .route("/identity/{id}/revocations", get(none))
+        .route("/identity/{id}/recovery/earlier", get(get_earlier))
         .route(
             "/identity/{id}/recovery-policy",
             get(get_policy).put(put_policy),
@@ -431,6 +476,15 @@ async fn a_policy_signed_here_is_stored_on_the_hub_chosen() {
             issued_at: 6,
         })
         .unwrap();
+    let hubs = std::slice::from_ref(&w.url);
+    put_recovery_policy(&w.url, &next, &call())
+        .await
+        .expect_err("the chain does not carry it yet");
+    let (change, _) = anchor_recovery_policy(&w.master, &next, hubs, None, &call())
+        .await
+        .unwrap();
+    assert!(change.transfer && !change.became_master && !change.lost_master);
+    assert!(w.master.is_master());
     put_recovery_policy(&w.url, &next, &call()).await.unwrap();
     let held = w.hub.lock().unwrap().policies[&w.master.identity_id()].clone();
     assert_eq!(held, next);
@@ -467,9 +521,9 @@ async fn the_guardians_recover_the_identity_and_the_old_master_is_replaced() {
     let done = attempt.complete(Some(100_000), &call()).await.unwrap();
     assert_eq!(done.identity.identity_id(), id);
     assert!(done.identity.is_master());
-    assert_eq!(done.record.sequence, 1);
+    assert_eq!(done.record.sequence, 2);
     assert_eq!(done.fan_out.accepted.len(), 1);
-    assert_eq!(w.hub.lock().unwrap().chains[&id].len(), 2);
+    assert_eq!(w.hub.lock().unwrap().chains[&id].len(), 3);
 
     let change: ChainChange = w
         .master
@@ -484,9 +538,62 @@ async fn the_guardians_recover_the_identity_and_the_old_master_is_replaced() {
         .unwrap();
     assert_eq!(
         again.state().request.based_on_seq,
-        1,
+        2,
         "the next request is against the new head"
     );
+}
+
+#[tokio::test]
+async fn a_policy_replaced_since_still_recovers_with_every_guardian() {
+    let w = world().await;
+    let hubs = vec![w.url.clone()];
+    let id = w.master.identity_id();
+    let others = [RecoveryPhrase::generate(), RecoveryPhrase::generate()];
+    let factors = others
+        .iter()
+        .enumerate()
+        .map(|(i, p)| phrase_factor(&format!("other-{i}"), p))
+        .collect();
+    let draft = PolicyDraft {
+        threshold: 2,
+        wait_seconds: 86_400,
+        home_hubs: policy_hubs(&hubs, &call()).await.unwrap(),
+        factors,
+        sequence: None,
+        issued_at: Some(6),
+    };
+    publish_recovery_policy(&w.master, draft, &call())
+        .await
+        .unwrap();
+    assert_eq!(w.master.chain().unwrap().sequence(), 2);
+
+    let live = start_recovery(&id, &hubs, start(&w), &call())
+        .await
+        .unwrap();
+    assert!(!live.state().earlier, "the live policy comes first");
+    let nobody = StartRecovery {
+        guardian: Some("ab".repeat(32)),
+        ..start(&w)
+    };
+    assert!(start_recovery(&id, &hubs, nobody, &call()).await.is_err());
+
+    let spec = StartRecovery {
+        guardian: Some(w.phrases[0].public_key_hex()),
+        ..start(&w)
+    };
+    let attempt = start_recovery(&id, &hubs, spec, &call()).await.unwrap();
+    assert!(attempt.state().earlier);
+    assert_eq!(attempt.state().request.based_on_seq, 1);
+    assert_eq!(attempt.guardians_needed(), 2);
+    for p in &w.phrases {
+        attempt.prove_phrase(p, &call()).await.unwrap();
+    }
+    assert!(attempt.status(&call()).await.unwrap().earlier);
+    let done = attempt.complete(Some(100_000), &call()).await.unwrap();
+    assert_eq!(done.record.sequence, 2);
+    assert!(done.identity.is_master());
+    let held = w.hub.lock().unwrap().chains[&id].clone();
+    assert_eq!(held, done.identity.control_chain());
 }
 
 #[tokio::test]

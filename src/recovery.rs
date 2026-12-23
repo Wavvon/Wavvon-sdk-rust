@@ -10,9 +10,9 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use wavvon_identity::{
-    friend_commitment, ControlChain, ControlRecord, ControllerKey, DeviceSubkey, Factor,
-    FactorKind, FactorProof, GuardianAcceptance, GuardianApproval, PasskeyCredential, PolicyHub,
-    RecoveryCancel, RecoveryEvidence, RecoveryPolicy, RecoveryRequest, RecoveryVouch,
+    friend_commitment, preferred_chain, ControlChain, ControlRecord, ControllerKey, DeviceSubkey,
+    Factor, FactorKind, FactorProof, GuardianAcceptance, GuardianApproval, PasskeyCredential,
+    PolicyHub, RecoveryCancel, RecoveryEvidence, RecoveryPolicy, RecoveryRequest, RecoveryVouch,
 };
 
 use crate::client::{encode, Client};
@@ -20,7 +20,8 @@ use crate::control::{from_every_hub, get_control_chain, post_control_chain, to_e
 use crate::error::{Error, Result};
 use crate::home_hub::{get_home_hub_designation, home_hub_list_hash, HomeHubList};
 use crate::hub_http::{hub_base, hub_call, hub_json, HubCallOptions};
-use crate::identity::{unix_now, Identity, RecoveryPolicyBody};
+use crate::identity::{unix_now, ChainChange, Identity, RecoveryPolicyBody};
+use crate::identity_control::live_state;
 
 pub use wavvon_identity::RecoveryPhrase;
 
@@ -75,6 +76,158 @@ pub async fn lookup_recovery_phrase(
     hub_json(hub, Method::GET, &path, None, opts).await
 }
 
+/// A policy a recovery may still start from after a change, with every
+/// guardian proven.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EarlierRecoveryPolicy {
+    pub based_on_seq: u64,
+    pub policy: RecoveryPolicy,
+    pub home_hubs: HomeHubList,
+    /// Unix seconds: a request must be opened before this.
+    pub until: i64,
+}
+
+/// What a hub's way back offers (identity-recovery-flow.md §4), newest first.
+/// Empty on a hub without `recovery.anchored`.
+pub async fn get_earlier_recovery_policies(
+    hub: &str,
+    identity_id: &str,
+    opts: &HubCallOptions,
+) -> Result<Vec<EarlierRecoveryPolicy>> {
+    let path = format!("/identity/{}/recovery/earlier", encode(identity_id));
+    let resp = hub_call(hub, Method::GET, &path, None, &[404], opts).await?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(Vec::new());
+    }
+    resp.json().await.map_err(|e| Error::Decode(e.to_string()))
+}
+
+/// A policy a recovery can start from now.
+#[derive(Clone, Debug)]
+pub struct RecoveryStartPoint {
+    /// The chain up to the record the recovery will extend.
+    pub chain: ControlChain,
+    pub policy: RecoveryPolicy,
+    pub home_hubs: HomeHubList,
+    /// Set on a policy replaced since: when its way back ends. Every guardian
+    /// is needed then, not the threshold.
+    pub until: Option<i64>,
+}
+
+/// The chain as it was at record `seq`, when that record carries the policy.
+fn base_with_policy(chain: &ControlChain, seq: u64, policy_hash: &str) -> Option<ControlChain> {
+    let at = usize::try_from(seq).ok()?;
+    let record = chain.records().get(at)?;
+    if !record.carried_records.iter().any(|h| h == policy_hash) {
+        return None;
+    }
+    wavvon_identity::verify_control_chain(chain.identity_id(), &chain.records()[..=at]).ok()
+}
+
+/// Every policy a recovery of `identity_id` can start from, as `hubs` serve
+/// them and the chain confirms them: the live one first, then the earlier
+/// ones, newest first.
+pub async fn recovery_policies(
+    identity_id: &str,
+    hubs: &[String],
+    opts: &HubCallOptions,
+) -> Result<Vec<RecoveryStartPoint>> {
+    let chains: Vec<ControlChain> = from_every_hub(hubs, |hub| async move {
+        get_control_chain(&hub, identity_id, opts).await
+    })
+    .await
+    .into_iter()
+    .filter_map(|(_, a)| a.ok().flatten())
+    .collect();
+    let head = chains
+        .iter()
+        .cloned()
+        .reduce(preferred_chain)
+        .ok_or_else(|| chain_err("no hub served the identity's control chain"))?;
+    let head_ref = &head;
+    let held = from_every_hub(hubs, |hub| async move {
+        Ok::<_, Error>(tokio::join!(
+            get_recovery_policy(&hub, identity_id, opts),
+            get_home_hub_designation(&hub, identity_id, Some(head_ref), opts),
+            get_earlier_recovery_policies(&hub, identity_id, opts),
+        ))
+    })
+    .await;
+    let mut found: Vec<(String, RecoveryStartPoint)> = Vec::new();
+    let mut add = |chain: &ControlChain,
+                   seq: u64,
+                   policy: RecoveryPolicy,
+                   list: HomeHubList,
+                   until: Option<i64>| {
+        let (Ok(hash), Ok(list_hash)) = (policy.record_hash(), home_hub_list_hash(&list)) else {
+            return;
+        };
+        let Some(base) = base_with_policy(chain, seq, &hash) else {
+            return;
+        };
+        let signed = base.verify_signed_record(
+            policy.control_seq,
+            &policy.to_signing_bytes(),
+            &policy.signature,
+            &hash,
+        );
+        if signed.is_err() || base.verify_home_hub_list(&list).is_err() {
+            return;
+        }
+        let key = format!(
+            "{}|{hash}|{list_hash}",
+            base.head_hash().unwrap_or_default()
+        );
+        match found.iter_mut().find(|(k, _)| k == &key) {
+            Some((_, known)) => {
+                known.until = match (known.until, until) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    _ => None,
+                }
+            }
+            None => found.push((
+                key,
+                RecoveryStartPoint {
+                    chain: base,
+                    policy,
+                    home_hubs: list,
+                    until,
+                },
+            )),
+        }
+    };
+    let held: Vec<_> = held.into_iter().filter_map(|(_, a)| a.ok()).collect();
+    let list = held
+        .iter()
+        .filter_map(|(_, l, _)| l.as_ref().ok().and_then(Option::as_ref))
+        .max_by_key(|l| l.sequence)
+        .cloned();
+    for (policy, _, earlier) in held {
+        if let (Ok(Some(policy)), Some(list)) = (policy, &list) {
+            add(&head, head.sequence(), policy, list.clone(), None);
+        }
+        for e in earlier.unwrap_or_default() {
+            let Ok(hash) = e.policy.record_hash() else {
+                continue;
+            };
+            if let Some(chain) = chains
+                .iter()
+                .find(|c| base_with_policy(c, e.based_on_seq, &hash).is_some())
+            {
+                add(chain, e.based_on_seq, e.policy, e.home_hubs, Some(e.until));
+            }
+        }
+    }
+    let mut out: Vec<RecoveryStartPoint> = found.into_iter().map(|(_, s)| s).collect();
+    out.sort_by_key(|s| {
+        (
+            s.until.is_some(),
+            std::cmp::Reverse((s.chain.sequence(), s.policy.sequence)),
+        )
+    });
+    Ok(out)
+}
+
 /// The policy a hub holds, or `None`. Verify it against the chain:
 /// `chain.verify_signed_record(p.control_seq, &p.to_signing_bytes(), &p.signature, &hash)`.
 pub async fn get_recovery_policy(
@@ -93,10 +246,10 @@ pub async fn get_recovery_policy(
         .map_err(|e| Error::Decode(e.to_string()))
 }
 
-/// Stores a signed policy on one hub. `publish_recovery_policy` signs and
-/// stores on every home hub it names; this is for a caller that chooses the
-/// hubs itself, such as one that skips a hub it knows is down and sends it
-/// the policy later.
+/// Stores a signed policy on one hub. `publish_recovery_policy` does the whole
+/// of it; this is for a caller that chooses the hubs itself, such as one that
+/// skips a hub it knows is down and sends it the policy later. A hub refuses a
+/// policy its control chain does not carry: [`anchor_recovery_policy`] first.
 pub async fn put_recovery_policy(
     hub: &str,
     policy: &RecoveryPolicy,
@@ -151,6 +304,10 @@ pub struct RecoveryRequestView {
     /// Every guardian proven: no cancel, transfer or new policy until it
     /// completes or expires.
     pub locked: bool,
+    /// The policy was replaced since: every guardian is needed.
+    #[serde(default)]
+    pub earlier: bool,
+    /// How many guardians this request needs.
     pub threshold: u32,
     pub factor_count: u32,
     pub wait_seconds: u64,
@@ -321,6 +478,9 @@ pub struct RecoveryAttemptState {
     pub running_hub_url: String,
     pub home_hub_urls: Vec<String>,
     pub policy: RecoveryPolicy,
+    /// The policy was already replaced when the request was opened.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub earlier: bool,
     pub controller_seed_hex: String,
     pub subkey_seed_hex: String,
     pub device_label: String,
@@ -333,6 +493,10 @@ pub struct StartRecovery {
     /// The home hub to run the request at. Default: the first home hub of the
     /// policy that takes it.
     pub running_hub: Option<String>,
+    /// Which policy to recover under: the first, the live one before the
+    /// earlier ones, with a guardian whose id or public data holds this, such
+    /// as a phrase's public key. Default: the first there is.
+    pub guardian: Option<String>,
     /// Any hub that knows the identity, to read the chain, home hubs and
     /// policy from. Default: the policy's own.
     pub via: Option<String>,
@@ -342,8 +506,11 @@ pub struct StartRecovery {
 }
 
 /// The recovering device, step 1 (identity-recovery-flow.md §1): reads the
-/// chain, the live home hub list and policy, makes a new controller key and
-/// subkey, and opens a request signed by the new controller at one home hub.
+/// chain and the policies it can start from ([`recovery_policies`]), makes a
+/// new controller key and subkey, and opens a request signed by the new
+/// controller at one home hub. A policy replaced less than 30 days ago can
+/// still be used, and then needs every guardian
+/// ([`RecoveryAttempt::guardians_needed`]).
 /// Returns the attempt: persist [`RecoveryAttempt::state`] until it completes.
 pub async fn start_recovery(
     identity_id: &str,
@@ -357,45 +524,28 @@ pub async fn start_recovery(
         .chain(hubs.iter())
         .map(|h| trim(h))
         .collect();
-    let mut chain: Option<ControlChain> = None;
-    let chains = from_every_hub(&where_, |hub| async move {
-        get_control_chain(&hub, identity_id, opts).await
-    })
-    .await;
-    for (_, answer) in chains {
-        if let Ok(Some(c)) = answer {
-            if chain.as_ref().is_none_or(|b| c.sequence() > b.sequence()) {
-                chain = Some(c);
-            }
-        }
+    let starts = recovery_policies(identity_id, &where_, opts).await?;
+    if starts.is_empty() {
+        return Err(Error::Request(
+            "this identity has no recovery policy".into(),
+        ));
     }
-    let chain = chain.ok_or_else(|| chain_err("no hub served the identity's control chain"))?;
-    let mut policy: Option<RecoveryPolicy> = None;
-    let mut list: Option<HomeHubList> = None;
-    let chain_ref = &chain;
-    let answers = from_every_hub(&where_, |hub| async move {
-        Ok::<_, Error>(tokio::join!(
-            get_recovery_policy(&hub, identity_id, opts),
-            get_home_hub_designation(&hub, identity_id, Some(chain_ref), opts),
-        ))
-    })
-    .await;
-    for (p, l) in answers.into_iter().filter_map(|(_, a)| a.ok()) {
-        if let Ok(Some(p)) = p {
-            if policy.as_ref().is_none_or(|b| p.sequence > b.sequence) {
-                policy = Some(p);
-            }
-        }
-        if let Ok(Some(l)) = l {
-            if list.as_ref().is_none_or(|b| l.sequence > b.sequence) {
-                list = Some(l);
-            }
-        }
-    }
-    let policy =
-        policy.ok_or_else(|| Error::Request("this identity has no recovery policy".into()))?;
-    let list =
-        list.ok_or_else(|| Error::Request("no hub served the identity's home hub list".into()))?;
+    let RecoveryStartPoint {
+        chain,
+        policy,
+        home_hubs: list,
+        until,
+    } = starts
+        .into_iter()
+        .find(|s| {
+            spec.guardian.as_ref().is_none_or(|g| {
+                let holds = |f: &Factor| &f.factor_id == g || f.public_data.contains(g);
+                s.policy.factors.iter().any(holds)
+            })
+        })
+        .ok_or_else(|| {
+            Error::Request("no recovery policy of this identity has that guardian".into())
+        })?;
     let controller_seed = seed32();
     let subkey_seed = seed32();
     let controller = ControllerKey::from_secret_bytes(&controller_seed);
@@ -461,6 +611,7 @@ pub async fn start_recovery(
             running_hub_url: trim(&hub.url),
             home_hub_urls: policy.home_hubs.iter().map(|h| trim(&h.url)).collect(),
             policy,
+            earlier: until.is_some(),
             controller_seed_hex: hex::encode(controller_seed),
             subkey_seed_hex: hex::encode(subkey_seed),
             device_label: spec.device_label,
@@ -525,6 +676,16 @@ impl RecoveryAttempt {
     /// The factors of the policy the request runs against.
     pub fn factors(&self) -> &[Factor] {
         &self.state.policy.factors
+    }
+
+    /// How many guardians have to be proven, as known at the start: a change
+    /// made since raises it to all of them (`status().threshold`).
+    pub fn guardians_needed(&self) -> usize {
+        if self.state.earlier {
+            self.state.policy.factors.len()
+        } else {
+            self.state.policy.threshold as usize
+        }
     }
 
     /// The request as the running hub sees it now.
@@ -634,12 +795,7 @@ impl RecoveryAttempt {
                     .into(),
             ));
         };
-        let chain = self.head_chain(opts).await?;
-        if chain.sequence() != self.state.request.based_on_seq {
-            return Err(chain_err(
-                "the identity moved on since the request was opened",
-            ));
-        }
+        let chain = self.base_chain(opts).await?;
         let evidence = RecoveryEvidence {
             request: self.state.request.clone(),
             policy: self.state.policy.clone(),
@@ -659,12 +815,12 @@ impl RecoveryAttempt {
         let mut next = chain.clone();
         next.push(record.clone()).map_err(chain_err)?;
         let id = self.identity_id().to_string();
+        let head = next.head_hash().map_err(chain_err)?;
         let fan_out = to_every_hub(&self.state.home_hub_urls, |hub| {
-            let (id, record) = (id.clone(), record.clone());
+            let (id, records, head) = (id.clone(), next.records().to_vec(), head.clone());
             async move {
-                let answer =
-                    post_control_chain(&hub, &id, std::slice::from_ref(&record), opts).await?;
-                if answer.sequence < record.sequence {
+                let answer = post_control_chain(&hub, &id, &records, opts).await?;
+                if answer.head_hash != head {
                     return Err(chain_err(format!(
                         "{hub} did not take the recovery ({})",
                         answer.outcome
@@ -695,21 +851,29 @@ impl RecoveryAttempt {
         })
     }
 
-    async fn head_chain(&self, opts: &HubCallOptions) -> Result<ControlChain> {
-        let mut best: Option<ControlChain> = None;
+    /// The chain up to the record the request extends, wherever the head went
+    /// since.
+    async fn base_chain(&self, opts: &HubCallOptions) -> Result<ControlChain> {
+        let request = &self.state.request;
         let id = self.identity_id();
         let chains = from_every_hub(&self.state.home_hub_urls, |hub| async move {
             get_control_chain(&hub, id, opts).await
         })
         .await;
+        let mut served = false;
         for (_, chain) in chains {
-            if let Ok(Some(c)) = chain {
-                if best.as_ref().is_none_or(|b| c.sequence() > b.sequence()) {
-                    best = Some(c);
-                }
+            let Ok(Some(chain)) = chain else { continue };
+            served = true;
+            if let Some(base) = base_with_policy(&chain, request.based_on_seq, &request.policy_hash)
+            {
+                return Ok(base);
             }
         }
-        best.ok_or_else(|| chain_err("no home hub served the chain"))
+        Err(chain_err(if served {
+            "the identity's chain no longer goes through the record the request was made on"
+        } else {
+            "no home hub served the chain"
+        }))
     }
 }
 
@@ -782,10 +946,65 @@ pub fn recovery_policy_warnings(draft: &PolicyDraft) -> Vec<String> {
     out
 }
 
-/// The master signs a policy and stores it on every home hub. Every hub
+/// Puts a signed policy into the control chain (identity-recovery-guardians.md
+/// §3): the master moves to a new controller key on this same device, in a
+/// record that carries the policy with every live device and record. The key
+/// file changes twice ([`Identity::on_change`]): once with the new key, before
+/// anything is sent, and once when `hubs` took the record. An error when none
+/// did; the old key is kept then, and `refresh_control` settles it if one took
+/// it after all.
+pub async fn anchor_recovery_policy(
+    identity: &Identity,
+    policy: &RecoveryPolicy,
+    hubs: &[String],
+    now: Option<u64>,
+    opts: &HubCallOptions,
+) -> Result<(ChainChange, FanOut)> {
+    let state = live_state(identity, hubs, opts).await?;
+    let list = state
+        .home_hubs
+        .ok_or_else(|| Error::Request("choose a home hub first: this identity has none".into()))?;
+    let mut carried = vec![
+        home_hub_list_hash(&list)?,
+        policy.record_hash().map_err(chain_err)?,
+    ];
+    for p in &state.idle_policies {
+        carried.push(p.record_hash().map_err(chain_err)?);
+    }
+    let record = identity.sign_policy_transfer(&state.subkeys, &carried, now)?;
+    let head = record.hash().map_err(chain_err)?;
+    let mut records = identity.control_chain();
+    records.push(record);
+    let id = identity.identity_id();
+    let (id, sent, head) = (&id, &records, &head);
+    let fan = to_every_hub(hubs, |hub| async move {
+        let answer = post_control_chain(&hub, id, sent, opts).await?;
+        if &answer.head_hash != head {
+            return Err(chain_err(format!(
+                "{hub} did not take the new record ({})",
+                answer.outcome
+            )));
+        }
+        Ok(())
+    })
+    .await;
+    if fan.accepted.is_empty() {
+        return Err(fan
+            .failed
+            .into_iter()
+            .next()
+            .map_or_else(|| chain_err("no home hub took the new record"), |(_, e)| e));
+    }
+    Ok((identity.adopt_chain(&records, None)?, fan))
+}
+
+/// The master signs a policy, puts it into the control chain
+/// ([`anchor_recovery_policy`]) and stores it on every home hub. Every hub
 /// refuses one whose home hubs are not the live home hub list, that a single
-/// home hub could satisfy alone, or with fewer than 2 guardians; a higher
-/// sequence voids every open request. Show [`recovery_policy_warnings`] first.
+/// home hub could satisfy alone, or with fewer than 2 guardians. For 30 days a
+/// recovery can still start from the policy this one replaces, with all of its
+/// guardians. Show [`recovery_policy_warnings`] first. The key file changes:
+/// save it on [`Identity::on_change`].
 pub async fn publish_recovery_policy(
     identity: &Identity,
     draft: PolicyDraft,
@@ -818,6 +1037,7 @@ pub async fn publish_recovery_policy(
         issued_at: draft.issued_at.unwrap_or_else(unix_now),
     })?;
     let urls: Vec<String> = policy.home_hubs.iter().map(|h| h.url.clone()).collect();
+    anchor_recovery_policy(identity, &policy, &urls, None, opts).await?;
     let signed = &policy;
     let fan = to_every_hub(&urls, |hub| async move {
         put_recovery_policy(&hub, signed, opts).await
