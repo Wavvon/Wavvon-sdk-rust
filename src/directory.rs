@@ -206,7 +206,6 @@ async fn send(
     url: &str,
     body: Option<String>,
     sig: Option<&str>,
-    control: Option<&str>,
 ) -> Result<reqwest::Response> {
     let policy = RetryPolicy::default();
     let mut last = String::new();
@@ -217,9 +216,6 @@ async fn send(
         }
         if let Some(s) = sig {
             req = req.header("x-wavvon-signature", s);
-        }
-        if let Some(c) = control {
-            req = req.header("x-wavvon-control", c);
         }
         match req.send().await {
             Err(e) if e.is_builder() => return Err(Error::Request(e.to_string())),
@@ -269,7 +265,6 @@ pub async fn publish_listing(
         &format!("{base}/api/identities"),
         Some(body.to_string()),
         None,
-        None,
     )
     .await?;
     if resp.status().as_u16() == 404 {
@@ -291,7 +286,7 @@ pub async fn unpublish_listing(identity: &Identity, directory: &str) -> Result<b
         directory.trim_end_matches('/')
     );
     let http = http()?;
-    let current = send(&http, Method::GET, &url, None, None, None).await?;
+    let current = send(&http, Method::GET, &url, None, None).await?;
     if current.status().as_u16() == 404 {
         return Ok(false);
     }
@@ -305,19 +300,9 @@ pub async fn unpublish_listing(identity: &Identity, directory: &str) -> Result<b
         .ok_or_else(|| Error::Decode("listing has no listed_at".into()))?;
     let sig = lk.sign(identity, &delete_message(&pubkey, listed_at))?;
     // The chain the controller signs under, which may be newer than the listing's.
-    let control = (!lk.control.is_empty()).then(|| {
-        base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(serde_json::to_vec(&lk.control).expect("a chain serializes"))
-    });
-    let resp = send(
-        &http,
-        Method::DELETE,
-        &url,
-        None,
-        Some(&sig),
-        control.as_deref(),
-    )
-    .await?;
+    let body =
+        (!lk.control.is_empty()).then(|| serde_json::json!({ "control": lk.control }).to_string());
+    let resp = send(&http, Method::DELETE, &url, body, Some(&sig)).await?;
     Ok(resp.status().as_u16() != 404)
 }
 
