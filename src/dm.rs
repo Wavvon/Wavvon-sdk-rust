@@ -309,6 +309,9 @@ pub struct Conversation {
     /// `"dm"`: direct messages are 1:1 only.
     pub conv_type: String,
     pub members: Vec<String>,
+    /// The name of each member the hub knows one for, by key. An older hub sends none.
+    #[serde(default)]
+    pub member_names: std::collections::HashMap<String, String>,
     #[serde(default)]
     pub created_at: Option<i64>,
     #[serde(default)]
