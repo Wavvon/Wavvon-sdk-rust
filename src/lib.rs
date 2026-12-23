@@ -60,7 +60,9 @@ pub use control::{
     ReadControlChain, SLOW_HUB_GRACE, SLOW_HUB_WRITE_GRACE,
 };
 pub use device_keys::{ControlMove, DeviceEvent, DeviceList, DeviceOptions, Devices, ListOptions};
-pub use directory::{publish_listing, unpublish_listing, Contact, Listing};
+pub use directory::{
+    build_controlled_identity_listing, publish_listing, unpublish_listing, Contact, Listing,
+};
 pub use dm::{
     DmEventMessage, DmMessage, DmPlaintext, DmPollMessage, DmPollOption, DmRsvpStatus, DmSticker,
     Dms, DmsOptions, GuardianMessage, Sent, Via, DM_STICKER_MAX_BYTES,

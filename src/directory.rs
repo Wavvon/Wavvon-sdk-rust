@@ -14,6 +14,7 @@ use serde::Serialize;
 use crate::auth::Identity;
 use crate::error::{Error, Result};
 use crate::retry::{classify, RetryPolicy, Verdict};
+use wavvon_identity::ControlRecord;
 
 /// Where a listing's invitations are delivered: exactly one route.
 #[derive(Clone, Debug)]
@@ -106,11 +107,31 @@ struct Doc<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     app: Option<&'a ListingApp>,
     listed_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    control: Option<&'a [ControlRecord]>,
 }
 
 /// The exact bytes a listing signs and submits: byte-identical to what the
 /// Wavvon clients build for the same fields.
 pub fn build_identity_listing(listing: &Listing, public_key_hex: &str) -> String {
+    build_listing(listing, public_key_hex, None)
+}
+
+/// A controlled identity's listing: filed under `identity_id` and carrying
+/// its control chain, genesis first (invite-directory.md §1).
+pub fn build_controlled_identity_listing(
+    listing: &Listing,
+    identity_id: &str,
+    control: &[ControlRecord],
+) -> String {
+    build_listing(listing, identity_id, Some(control))
+}
+
+fn build_listing(
+    listing: &Listing,
+    public_key_hex: &str,
+    control: Option<&[ControlRecord]>,
+) -> String {
     let contact = match &listing.contact {
         Contact::HomeHub(url) => WireContact::HomeHub(url.trim_end_matches('/')),
         Contact::Endpoint(url) => WireContact::Endpoint(url),
@@ -134,6 +155,7 @@ pub fn build_identity_listing(listing: &Listing, public_key_hex: &str) -> String
         contact,
         app: listing.app.as_ref(),
         listed_at,
+        control: control.filter(|c| !c.is_empty()),
     })
     .expect("a listing always serializes")
 }
@@ -141,6 +163,31 @@ pub fn build_identity_listing(listing: &Listing, public_key_hex: &str) -> String
 /// Ed25519 over the UTF-8 bytes, base64url without padding.
 fn sign(identity: &Identity, message: &str) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(identity.sign(message.as_bytes()))
+}
+
+/// Under which key a listing is filed and what signs it: a controlled
+/// identity files under its id and signs with the controller at the head of
+/// its chain, which only the master device holds; a bare key signs as itself.
+struct ListingKey {
+    key: String,
+    control: Vec<ControlRecord>,
+}
+
+impl ListingKey {
+    fn of(identity: &Identity) -> Self {
+        Self {
+            key: identity.identity_id(),
+            control: identity.control_chain(),
+        }
+    }
+
+    fn sign(&self, identity: &Identity, message: &str) -> Result<String> {
+        if self.control.is_empty() {
+            return Ok(sign(identity, message));
+        }
+        let sig = identity.controller_sign("publish a directory listing", message.as_bytes())?;
+        Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sig))
+    }
 }
 
 fn http() -> Result<reqwest::Client> {
@@ -159,6 +206,7 @@ async fn send(
     url: &str,
     body: Option<String>,
     sig: Option<&str>,
+    control: Option<&str>,
 ) -> Result<reqwest::Response> {
     let policy = RetryPolicy::default();
     let mut last = String::new();
@@ -169,6 +217,9 @@ async fn send(
         }
         if let Some(s) = sig {
             req = req.header("x-wavvon-signature", s);
+        }
+        if let Some(c) = control {
+            req = req.header("x-wavvon-control", c);
         }
         match req.send().await {
             Err(e) if e.is_builder() => return Err(Error::Request(e.to_string())),
@@ -199,21 +250,25 @@ async fn send(
 }
 
 /// Publishes (or replaces) this identity's listing. Returns its page URL.
+/// A controlled identity's listing is signed by the controller key, so on a
+/// linked device this is `Error::NotMaster` before anything is sent.
 pub async fn publish_listing(
     identity: &Identity,
     listing: &Listing,
     directory: &str,
 ) -> Result<String> {
     let base = directory.trim_end_matches('/');
-    let pubkey = identity.public_key_hex();
-    let payload = build_identity_listing(listing, &pubkey);
-    let body = serde_json::json!({ "sig": sign(identity, &payload), "payload": payload });
+    let lk = ListingKey::of(identity);
+    let pubkey = lk.key.clone();
+    let payload = build_listing(listing, &pubkey, Some(&lk.control));
+    let body = serde_json::json!({ "sig": lk.sign(identity, &payload)?, "payload": payload });
     // No JSON content type: the directory parses the body either way.
     let resp = send(
         &http()?,
         Method::POST,
         &format!("{base}/api/identities"),
         Some(body.to_string()),
+        None,
         None,
     )
     .await?;
@@ -229,13 +284,14 @@ pub async fn publish_listing(
 /// Removes this identity's listing with the signed delete. `Ok(false)` if
 /// there was none.
 pub async fn unpublish_listing(identity: &Identity, directory: &str) -> Result<bool> {
-    let pubkey = identity.public_key_hex();
+    let lk = ListingKey::of(identity);
+    let pubkey = lk.key.clone();
     let url = format!(
         "{}/api/identities/{pubkey}",
         directory.trim_end_matches('/')
     );
     let http = http()?;
-    let current = send(&http, Method::GET, &url, None, None).await?;
+    let current = send(&http, Method::GET, &url, None, None, None).await?;
     if current.status().as_u16() == 404 {
         return Ok(false);
     }
@@ -247,8 +303,21 @@ pub async fn unpublish_listing(identity: &Identity, directory: &str) -> Result<b
         .get("listed_at")
         .and_then(|v| v.as_u64())
         .ok_or_else(|| Error::Decode("listing has no listed_at".into()))?;
-    let sig = sign(identity, &delete_message(&pubkey, listed_at));
-    let resp = send(&http, Method::DELETE, &url, None, Some(&sig)).await?;
+    let sig = lk.sign(identity, &delete_message(&pubkey, listed_at))?;
+    // The chain the controller signs under, which may be newer than the listing's.
+    let control = (!lk.control.is_empty()).then(|| {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&lk.control).expect("a chain serializes"))
+    });
+    let resp = send(
+        &http,
+        Method::DELETE,
+        &url,
+        None,
+        Some(&sig),
+        control.as_deref(),
+    )
+    .await?;
     Ok(resp.status().as_u16() != 404)
 }
 
@@ -299,6 +368,58 @@ mod tests {
         assert!(doc.ends_with(
             r#""kind":"program","tags":[],"languages":[],"contact":{"endpoint":"https://t.example/i"},"app":{"mini_app":true},"listed_at":1}"#
         ));
+    }
+
+    fn verify_b64(sig: &str, msg: &str, key_hex: &str) {
+        let bytes: [u8; 64] = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(sig)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let key: [u8; 32] = hex::decode(key_hex).unwrap().try_into().unwrap();
+        VerifyingKey::from_bytes(&key)
+            .unwrap()
+            .verify(msg.as_bytes(), &Signature::from_bytes(&bytes))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_controlled_identity_files_under_its_id_with_its_chain_signed_by_the_controller() {
+        let id = Identity::create(crate::identity::CreateIdentityOptions::default()).unwrap();
+        let lk = ListingKey::of(&id);
+        assert_eq!(lk.key, id.identity_id());
+        let listing = Listing {
+            listed_at: Some(3),
+            ..Listing::new("Ada", Contact::HomeHub("https://h".into()))
+        };
+        let payload = build_listing(&listing, &lk.key, Some(&lk.control));
+        let doc: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(doc["pubkey"], format!("ed25519:{}", id.identity_id()));
+        assert_eq!(
+            doc["control"],
+            serde_json::to_value(id.control_chain()).unwrap()
+        );
+        let controller = id.chain().unwrap().head_controller().to_string();
+        assert_ne!(controller, id.public_key_hex());
+        verify_b64(&lk.sign(&id, &payload).unwrap(), &payload, &controller);
+    }
+
+    #[test]
+    fn a_linked_device_cannot_sign_a_listing() {
+        let master = Identity::create(crate::identity::CreateIdentityOptions::default()).unwrap();
+        let seed = [0x22; 32];
+        let subkey = hex::encode(
+            ed25519_dalek::SigningKey::from_bytes(&seed)
+                .verifying_key()
+                .to_bytes(),
+        );
+        let cert = master
+            .issue_cert(&subkey, "phone", crate::identity::CertOptions::default())
+            .unwrap();
+        let phone =
+            Identity::from_pairing(seed, cert, &master.control_chain(), "phone", None).unwrap();
+        let err = ListingKey::of(&phone).sign(&phone, "x").unwrap_err();
+        assert!(matches!(err, Error::NotMaster(_)), "{err:?}");
     }
 
     #[test]

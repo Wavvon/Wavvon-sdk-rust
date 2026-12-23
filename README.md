@@ -120,6 +120,10 @@ listings of people and programs that want to be found and invited
 `publish_listing` builds the document with `pubkey` from the identity (the
 same bytes the Wavvon clients build), signs it and posts it;
 `unpublish_listing` sends the signed delete. The seed never leaves the process.
+A controlled identity is filed under its identity id: the listing carries
+the control chain and is signed by the controller key, so only the master
+device publishes or removes it; a linked device gets `Error::NotMaster`
+before anything is sent.
 
 ```rust
 use wavvon_sdk::{publish_listing, unpublish_listing, Contact, Identity, Listing};
