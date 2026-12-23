@@ -26,7 +26,7 @@ futures = "0.3"
 tokio = { version = "1.53.3", features = ["rt", "time", "sync", "macros", "net"] }
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect"] }
 ed25519-dalek = "3.0.0"
-wavvon-identity = { version = "0.10.0", git = "https://github.com/Wavvon/Wavvon-server", rev = "e079a4bcd31cb0a13e2631899c6a719dcb27c126" }
+wavvon-identity = { version = "0.10.0", git = "https://github.com/Wavvon/Wavvon-server", rev = "4a57b7ddc64c4646244c95eb3cba5cc5ee9a4bb3" }
 hex = "0.4.3"
 aes-gcm = "0.10"
 flate2 = "1"
