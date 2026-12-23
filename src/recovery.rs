@@ -491,6 +491,16 @@ pub struct RecoveryAttemptState {
     pub device_label: String,
 }
 
+impl std::fmt::Debug for RecoveryAttemptState {
+    /// The seeds stay out of logs.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecoveryAttemptState")
+            .field("identity_id", &self.identity_id)
+            .field("request_hash", &self.request_hash)
+            .finish_non_exhaustive()
+    }
+}
+
 const ATTEMPT_FORMAT: &str = "wavvon.recovery-attempt";
 
 #[derive(Clone, Debug, Default)]
@@ -501,6 +511,9 @@ pub struct StartRecovery {
     /// The policy to recover under, one of [`recovery_policies`]. Default: the
     /// first of them.
     pub from: Option<RecoveryStartPoint>,
+    /// An attempt of this device that the new one takes the place of: the same
+    /// keys sign it, and the hubs close the older request.
+    pub replaces: Option<RecoveryAttemptState>,
     /// Any hub that knows the identity, to read the chain, home hubs and
     /// policy from. Default: the policy's own.
     pub via: Option<String>,
@@ -542,8 +555,18 @@ pub async fn start_recovery(
         home_hubs: list,
         until,
     } = start;
-    let controller_seed = seed32();
-    let subkey_seed = seed32();
+    let (controller_seed, subkey_seed) = match &spec.replaces {
+        Some(before) if before.identity_id != identity_id => {
+            return Err(Error::Request(
+                "the attempt to replace is for another identity".into(),
+            ))
+        }
+        Some(before) => (
+            seed_from_hex(&before.controller_seed_hex)?,
+            seed_from_hex(&before.subkey_seed_hex)?,
+        ),
+        None => (seed32(), seed32()),
+    };
     let controller = ControllerKey::from_secret_bytes(&controller_seed);
     let subkey = DeviceSubkey::from_secret_bytes(&subkey_seed, spec.device_label.clone());
     let candidates: Vec<PolicyHub> = match &spec.running_hub {

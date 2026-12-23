@@ -578,9 +578,12 @@ async fn a_policy_replaced_since_still_recovers_with_every_guardian() {
     assert_eq!(policies[1].policy, w.policy);
     let spec = StartRecovery {
         from: policies.into_iter().nth(1),
+        replaces: Some(live.state().clone()),
         ..start(&w)
     };
     let attempt = start_recovery(&id, &hubs, spec, &call()).await.unwrap();
+    assert_eq!(attempt.new_controller(), live.new_controller());
+    assert_ne!(attempt.request_id(), live.request_id());
     assert!(attempt.state().earlier);
     assert_eq!(attempt.state().request.based_on_seq, 1);
     assert_eq!(attempt.guardians_needed(), 2);
