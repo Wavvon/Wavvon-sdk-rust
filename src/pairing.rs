@@ -10,7 +10,9 @@ use reqwest::Method;
 use wavvon_identity::ControlChain;
 
 use crate::client::encode;
-use crate::control::{from_every_hub, get_control_chain, to_every_hub};
+use crate::control::{
+    compare_chains, from_every_hub, get_control_chain, to_every_hub, ChainVerdict,
+};
 use crate::ecies;
 use crate::error::{Error, PairingError, Result};
 use crate::history::{
@@ -380,13 +382,32 @@ impl std::fmt::Debug for ClaimedPairing {
     }
 }
 
+/// Whether the identity's master signed the offer before its control chain
+/// moved on.
+fn is_outdated_offer(offer: &PairingOffer, chain: &ControlChain) -> bool {
+    let records = chain.records();
+    offer.control_seq < chain.sequence()
+        && records
+            .get(offer.control_seq as usize)
+            .and_then(|r| r.hash().ok())
+            .is_some_and(|h| h == offer.head_hash)
+        && chain
+            .verify_controller_signature(
+                offer.control_seq,
+                &offer.to_signing_bytes(),
+                &offer.signature,
+            )
+            .is_ok()
+}
+
 /// New device, step 1: on its first reachable home hub, reads the identity's
 /// chain, checks the offer was signed by the head's controller against that
 /// head, and claims it with a fresh subkey (any home hub can take it, so one
 /// hostile or down hub does not block pairing). `subkey_seed` supplies the
 /// seed instead of drawing one. Errors with `PairingError::WrongIdentity` when
-/// no hub serves a chain the offer verifies under, `Unreachable` when none
-/// answers.
+/// no hub serves a chain the offer verifies under, `Expired` when the chain
+/// moved on since the offer (the master makes a new one), `Unreachable` when
+/// none answers.
 pub async fn claim_pairing(
     offer: &PairingOffer,
     device_label: &str,
@@ -405,7 +426,7 @@ pub async fn claim_pairing(
     }
     .to_string();
     let claim = build_pairing_claim(&seed, &offer.pairing_token, &subkey_pubkey, &label);
-    let mut mismatch = false;
+    let (mut mismatch, mut outdated) = (false, false);
     let chains = from_every_hub(&offer.home_hubs, |hub| async move {
         get_control_chain(&hub, &offer.identity_id, opts).await
     })
@@ -416,7 +437,11 @@ pub async fn claim_pairing(
         };
         let chain = chain.clone();
         if !verify_pairing_offer(offer, &chain) {
-            mismatch = true;
+            if is_outdated_offer(offer, &chain) {
+                outdated = true;
+            } else {
+                mismatch = true;
+            }
             continue;
         }
         if post_pairing_claim(hub, &claim, opts).await.is_err() {
@@ -432,7 +457,9 @@ pub async fn claim_pairing(
             hub_url: hub.trim_end_matches('/').to_string(),
         });
     }
-    Err(if mismatch {
+    Err(if outdated {
+        PairingError::Expired
+    } else if mismatch {
         PairingError::WrongIdentity
     } else {
         PairingError::Unreachable
@@ -465,7 +492,9 @@ impl std::fmt::Debug for PairedDevice {
 /// New device, step 2: waits for the master to approve, then checks what came
 /// back. The cert must name the identity the code named and this device's
 /// subkey, signed by the head's controller: the hub must not pick which
-/// identity this device joins (`PairingError::WrongIdentity` otherwise).
+/// identity this device joins. A chain that moved on since the claim is read
+/// again and must extend the one the code verified under
+/// (`PairingError::WrongIdentity` otherwise).
 pub async fn await_pairing_complete(
     claimed: &ClaimedPairing,
     opts: &PairingPollOptions,
@@ -486,11 +515,22 @@ pub async fn await_pairing_complete(
     else {
         return Err(PairingError::WrongIdentity.into());
     };
-    if cert.identity_id != claimed.offer.identity_id
-        || cert.subkey_pubkey != claimed.subkey_pubkey
-        || claimed.chain.verify_cert(&cert).is_err()
+    if cert.identity_id != claimed.offer.identity_id || cert.subkey_pubkey != claimed.subkey_pubkey
     {
         return Err(PairingError::WrongIdentity.into());
+    }
+    let mut chain = claimed.chain.clone();
+    if chain.verify_cert(&cert).is_err() {
+        let id = &claimed.offer.identity_id;
+        chain = get_control_chain(&claimed.hub_url, id, &opts.call)
+            .await?
+            .filter(|c| {
+                matches!(
+                    compare_chains(&claimed.chain, c, None),
+                    Ok(ChainVerdict::Advances)
+                ) && c.verify_cert(&cert).is_ok()
+            })
+            .ok_or(PairingError::WrongIdentity)?;
     }
     // A missing or corrupt wrap degrades this device to a fresh prefs blob or
     // no history; the pairing still stands.
@@ -521,7 +561,7 @@ pub async fn await_pairing_complete(
     let identity = Identity::from_pairing(
         claimed.subkey_seed,
         cert.clone(),
-        claimed.chain.records(),
+        chain.records(),
         &claimed.device_label,
         blob_key,
     )?;
