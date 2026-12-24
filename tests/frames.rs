@@ -69,7 +69,7 @@ fn fixtures() -> Vec<(Value, &'static str)> {
             "Typing",
         ),
         (
-            json!({"type":"dm","conversation_id":"c","sender":PK,"sender_name":null,"content":"[encrypted]","timestamp":4}),
+            json!({"type":"dm","conversation_id":"c","message_id":"m","sender":PK,"sender_name":null,"content":"[encrypted]","timestamp":4}),
             "Dm",
         ),
         (

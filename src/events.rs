@@ -225,6 +225,9 @@ pub enum Event {
     #[serde(rename = "dm")]
     Dm {
         conversation_id: String,
+        /// `None` from a hub before 0.13.
+        #[serde(default)]
+        message_id: Option<String>,
         sender: String,
         #[serde(default)]
         sender_name: Option<String>,
