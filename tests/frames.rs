@@ -73,6 +73,10 @@ fn fixtures() -> Vec<(Value, &'static str)> {
             "Dm",
         ),
         (
+            json!({"type":"dm_delivery_failed","conversation_id":"c","message_id":"m"}),
+            "DmDeliveryFailed",
+        ),
+        (
             json!({"type":"dm_typing","conversation_id":"c","sender":PK,"sender_name":"Ann","typing":false}),
             "DmTyping",
         ),
@@ -315,7 +319,7 @@ fn every_frame_decodes_to_its_own_variant() {
             "{frame} decoded as {dbg}, wanted {variant}"
         );
     }
-    assert_eq!(types.len(), 71);
+    assert_eq!(types.len(), 72);
 }
 
 #[test]
