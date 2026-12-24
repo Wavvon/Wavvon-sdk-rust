@@ -319,7 +319,7 @@ fn every_frame_decodes_to_its_own_variant() {
             "{frame} decoded as {dbg}, wanted {variant}"
         );
     }
-    assert_eq!(types.len(), 71);
+    assert_eq!(types.len(), 72);
 }
 
 #[test]

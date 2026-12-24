@@ -278,6 +278,23 @@ pub struct DmPlaintext {
         deserialize_with = "lenient_sticker"
     )]
     pub sticker: Option<DmSticker>,
+    /// Ids of messages of the other person that this device could not open,
+    /// for them to know; `content` still reads as a sentence. At most 50.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "lenient_unreadable"
+    )]
+    pub unreadable: Vec<String>,
+}
+
+fn lenient_unreadable<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Vec<String>, D::Error> {
+    let v = Value::deserialize(d)?;
+    let ids = serde_json::from_value::<Vec<String>>(v).unwrap_or_default();
+    let ok = ids.len() <= 50 && ids.iter().all(|id| is_item_id(id));
+    Ok(if ok { ids } else { Vec::new() })
 }
 
 fn lenient_guardian<'de, D: serde::Deserializer<'de>>(
@@ -1079,10 +1096,7 @@ impl Dms {
                 &DmPlaintext {
                     content: m.content.clone(),
                     attachments: m.attachments.clone(),
-                    guardian: None,
-                    poll: None,
-                    event: None,
-                    sticker: None,
+                    ..Default::default()
                 },
             )?;
         }
@@ -1227,10 +1241,7 @@ impl Dms {
             return Ok(DmPlaintext {
                 content: row.content.clone().unwrap_or_default(),
                 attachments: row.attachments.clone(),
-                guardian: None,
-                poll: None,
-                event: None,
-                sticker: None,
+                ..Default::default()
             });
         }
         if let Some(hit) = self.cached(&row.id)? {
@@ -1510,6 +1521,23 @@ mod tests {
         }
         let plain: DmPlaintext = serde_json::from_str(r#"{"content":"y"}"#).unwrap();
         assert_eq!(serde_json::to_string(&plain).unwrap(), r#"{"content":"y"}"#);
+    }
+
+    #[test]
+    fn unreadable_ids_round_trip_and_a_wrong_shape_is_dropped() {
+        let sent = DmPlaintext {
+            content: "x".into(),
+            unreadable: vec!["m1".into(), "m2".into()],
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&sent).unwrap();
+        assert_eq!(json, r#"{"content":"x","unreadable":["m1","m2"]}"#);
+        assert_eq!(serde_json::from_str::<DmPlaintext>(&json).unwrap(), sent);
+        for odd in ["[7]", "[\"\"]", "\"m1\""] {
+            let json = format!(r#"{{"content":"x","unreadable":{odd}}}"#);
+            let p: DmPlaintext = serde_json::from_str(&json).unwrap();
+            assert_eq!(p, DmPlaintext::text("x"));
+        }
     }
 
     #[test]
