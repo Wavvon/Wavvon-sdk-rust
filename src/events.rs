@@ -234,6 +234,13 @@ pub enum Event {
         content: String,
         timestamp: i64,
     },
+    /// No home hub of the recipient took a DM of yours, after about 35 minutes
+    /// of tries.
+    #[serde(rename = "dm_delivery_failed")]
+    DmDeliveryFailed {
+        conversation_id: String,
+        message_id: String,
+    },
     #[serde(rename = "dm_typing")]
     DmTyping {
         conversation_id: String,

@@ -73,6 +73,10 @@ fn fixtures() -> Vec<(Value, &'static str)> {
             "Dm",
         ),
         (
+            json!({"type":"dm_delivery_failed","conversation_id":"c","message_id":"m"}),
+            "DmDeliveryFailed",
+        ),
+        (
             json!({"type":"dm_typing","conversation_id":"c","sender":PK,"sender_name":"Ann","typing":false}),
             "DmTyping",
         ),

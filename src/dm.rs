@@ -1236,21 +1236,24 @@ impl Dms {
         if let Some(hit) = self.cached(&row.id)? {
             return Ok(hit);
         }
-        let plain = match self.decrypt(conv, row, me).await {
-            Ok(p) => p,
+        match self.decrypt(conv, row, me).await {
+            Ok(p) => Ok(p),
             Err(e) => {
                 // Sent before this device was linked: the history handed over at pairing has it.
                 if let Some(h) = get_json::<DmPlaintext>(self.store(), &format!("hist/{}", row.id))?
                 {
                     return Ok(h);
                 }
-                return Err(e);
+                Err(e)
             }
-        };
+        }
+    }
+
+    fn keep_read(&self, id: &str, plain: &DmPlaintext) {
         {
             let mut cache = self.shared.plain.lock().unwrap_or_else(|e| e.into_inner());
-            if cache.map.insert(row.id.clone(), plain.clone()).is_none() {
-                cache.order.push_back(row.id.clone());
+            if cache.map.insert(id.to_string(), plain.clone()).is_none() {
+                cache.order.push_back(id.to_string());
                 if cache.order.len() > PLAIN_CACHE {
                     if let Some(old) = cache.order.pop_front() {
                         cache.map.remove(&old);
@@ -1258,9 +1261,7 @@ impl Dms {
                 }
             }
         }
-        // A ratchet message key is spent by its first read: keep the plaintext.
-        let _ = put_json(self.store(), &format!("rx/{}", row.id), &plain);
-        Ok(plain)
+        let _ = put_json(self.store(), &format!("rx/{id}"), plain);
     }
 
     async fn decrypt(&self, conv: &str, row: &Row, me: &str) -> Result<DmPlaintext> {
@@ -1287,23 +1288,28 @@ impl Dms {
             .iter()
             .find(|s| s.device_id == own.device_id)
             .ok_or(DmError::NotForThisDevice)?;
-        let k = {
-            let _guard = self.shared.lock.lock().await;
-            self.open_slot(
-                conv,
-                &own.device_id,
-                &env.sender_device_id,
-                &sender_dh,
-                slot,
-            )?
-        };
         let nonce = hex::decode(&env.body_nonce_hex)
             .map_err(|_| DmError::Malformed("body_nonce_hex".into()))?;
         let ct =
             hex::decode(&env.body_ct_hex).map_err(|_| DmError::Malformed("body_ct_hex".into()))?;
+        // A ratchet message key is spent by its first read, so the plaintext is
+        // kept before the lock goes: a second read at the same moment finds it.
+        let _guard = self.shared.lock.lock().await;
+        if let Some(read) = self.cached(&row.id)? {
+            return Ok(read);
+        }
+        let k = self.open_slot(
+            conv,
+            &own.device_id,
+            &env.sender_device_id,
+            &sender_dh,
+            slot,
+        )?;
         let bytes = crypto::dm_v3_body_open(&k, &nonce, conv, &env.message_id, &ct)
             .map_err(|_| DmError::DecryptionFailed)?;
-        Ok(parse_plaintext(&bytes)?)
+        let plain = parse_plaintext(&bytes)?;
+        self.keep_read(&row.id, &plain);
+        Ok(plain)
     }
 
     /// The sender's chain as pinned (refreshed through its device list), to

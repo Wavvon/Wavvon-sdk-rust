@@ -478,6 +478,19 @@ async fn messages_round_trip_out_of_order_and_across_a_ratchet_step() {
     assert_eq!(env["signer_cert"]["identity_id"], w.alice_id.identity_id());
 }
 
+/// An app opens a conversation while it counts what is unread: both reads need
+/// the same message key, which is good for one.
+#[tokio::test]
+async fn a_message_read_twice_at_the_same_moment_opens_both_times() {
+    let w = setup().await;
+    w.alice.dms().send_text("conv1", "one").await.unwrap();
+    w.alice.dms().send_text("conv1", "two").await.unwrap();
+    let (a, b, c) = tokio::join!(texts(&w.bob), texts(&w.bob), texts(&w.bob));
+    for read in [a, b, c] {
+        assert_eq!(read, s(&["one", "two"]));
+    }
+}
+
 #[tokio::test]
 async fn every_device_of_both_users_reads_and_writes() {
     let w = setup().await;
