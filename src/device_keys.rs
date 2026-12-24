@@ -1239,7 +1239,13 @@ impl Devices {
             behind_hubs,
         };
         self.pin_devices(&mut list)?;
-        lock(&self.shared.cache).insert(identity_id.clone(), (Instant::now(), list.clone()));
+        // An empty list is about to change: someone who has just chosen a home
+        // hub publishes the first device there.
+        if list.devices.is_empty() {
+            lock(&self.shared.cache).remove(&identity_id);
+        } else {
+            lock(&self.shared.cache).insert(identity_id.clone(), (Instant::now(), list.clone()));
+        }
         if self.own_identity_opt().as_deref() == Some(identity_id.as_str()) {
             self.own_housekeeping(&list).await?;
         }
