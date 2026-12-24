@@ -405,8 +405,8 @@ fn is_outdated_offer(offer: &PairingOffer, chain: &ControlChain) -> bool {
 /// head, and claims it with a fresh subkey (any home hub can take it, so one
 /// hostile or down hub does not block pairing). `subkey_seed` supplies the
 /// seed instead of drawing one. Errors with `PairingError::WrongIdentity` when
-/// no hub serves a chain the offer verifies under, `Expired` when the chain
-/// moved on since the offer (the master makes a new one), `Unreachable` when
+/// no hub serves a chain the offer verifies under, `Expired` when any hub
+/// shows the chain moved on since the offer (the master makes a new one), `Unreachable` when
 /// none answers.
 pub async fn claim_pairing(
     offer: &PairingOffer,
@@ -426,22 +426,26 @@ pub async fn claim_pairing(
     }
     .to_string();
     let claim = build_pairing_claim(&seed, &offer.pairing_token, &subkey_pubkey, &label);
-    let (mut mismatch, mut outdated) = (false, false);
+    let mut mismatch = false;
     let chains = from_every_hub(&offer.home_hubs, |hub| async move {
         get_control_chain(&hub, &offer.identity_id, opts).await
     })
     .await;
+    // One hub showing the newer chain settles it: the master no longer takes
+    // this code, even where a hub that is behind still would.
+    if chains
+        .iter()
+        .any(|(_, c)| matches!(c, Ok(Some(c)) if is_outdated_offer(offer, c)))
+    {
+        return Err(PairingError::Expired.into());
+    }
     for (hub, chain) in &chains {
         let Ok(Some(chain)) = chain else {
             continue;
         };
         let chain = chain.clone();
         if !verify_pairing_offer(offer, &chain) {
-            if is_outdated_offer(offer, &chain) {
-                outdated = true;
-            } else {
-                mismatch = true;
-            }
+            mismatch = true;
             continue;
         }
         if post_pairing_claim(hub, &claim, opts).await.is_err() {
@@ -457,9 +461,7 @@ pub async fn claim_pairing(
             hub_url: hub.trim_end_matches('/').to_string(),
         });
     }
-    Err(if outdated {
-        PairingError::Expired
-    } else if mismatch {
+    Err(if mismatch {
         PairingError::WrongIdentity
     } else {
         PairingError::Unreachable

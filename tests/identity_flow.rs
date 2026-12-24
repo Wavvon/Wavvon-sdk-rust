@@ -918,6 +918,34 @@ async fn a_pairing_code_is_out_of_date_once_the_master_saved_its_guardians() {
 }
 
 #[tokio::test]
+async fn one_home_hub_with_the_newer_chain_is_enough_to_call_a_code_out_of_date() {
+    let (ahead, _a) = spawn().await;
+    let (behind, _b) = spawn().await;
+    for hubs in [
+        [ahead.clone(), behind.clone()],
+        [behind.clone(), ahead.clone()],
+    ] {
+        let master = new_master();
+        seed_chain(&[&ahead, &behind], &master).await;
+        let offer = CreatePairingOffer {
+            now: 100,
+            ..Default::default()
+        };
+        let host = create_pairing_offer(&master, &hubs, offer, &call())
+            .await
+            .unwrap();
+        let mut chain = master.control_chain();
+        chain.push(master.sign_policy_transfer(&[], &[], Some(101)).unwrap());
+        master.adopt_chain(&chain, None).unwrap();
+        seed_chain(&[&ahead], &master).await;
+        let e = claim_pairing(&host.offer, "tablet", None, &call())
+            .await
+            .unwrap_err();
+        assert!(matches!(e, Error::Pairing(PairingError::Expired)), "{e:?}");
+    }
+}
+
+#[tokio::test]
 async fn a_hub_cannot_pick_which_identity_a_device_joins() {
     let (url, hub) = spawn().await;
     let master = new_master();
