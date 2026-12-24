@@ -1025,6 +1025,23 @@ async fn a_device_that_retired_itself_is_retired_for_the_master_that_had_seen_it
 }
 
 #[tokio::test]
+async fn an_empty_list_is_not_kept() {
+    let (url, hub) = spawn(CAPS.to_vec()).await;
+    let alice = started(&url, new_identity(&url, &hub)).await;
+    let bob_id = new_identity(&url, &hub);
+    let id = bob_id.identity_id();
+    let chain = bob_id.control_chain();
+    hub.chains.lock().unwrap().insert(id.clone(), chain);
+    let read = || async {
+        let list = alice.devices().list(&id, &ListOptions::default()).await;
+        list.unwrap().devices.len()
+    };
+    assert_eq!(read().await, 0);
+    let _bob = started(&url, bob_id).await;
+    assert_eq!(read().await, 1);
+}
+
+#[tokio::test]
 async fn dm_devices_changed_reads_the_list_again() {
     let w = setup().await;
     w.alice.dms().send_text("conv1", "hi").await.unwrap();
