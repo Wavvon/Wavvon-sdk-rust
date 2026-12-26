@@ -44,6 +44,7 @@ struct Hub {
     rows: Mutex<Vec<Value>>,
     posts: Mutex<Vec<Value>>,
     lists_down: AtomicBool,
+    answers_lost: AtomicBool,
 }
 
 type S = Arc<Hub>;
@@ -323,6 +324,9 @@ async fn post_msg(State(h): State<S>, hd: HeaderMap, body: Bytes) -> Response {
         row["encrypted_envelope"] = env.clone();
     }
     rows.push(row);
+    if h.answers_lost.load(Ordering::SeqCst) {
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
     (
         StatusCode::CREATED,
         Json(json!({ "id": id, "created_at": created_at })),
@@ -506,6 +510,21 @@ async fn a_message_sent_again_under_its_id_is_stored_once() {
     let taken = w.bob.dms().send_with_id("conv1", id, &one).await;
     assert!(taken.is_err());
     assert_eq!(w.hub.rows.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_message_whose_answer_was_lost_is_still_readable_by_the_one_who_sent_it() {
+    let w = setup().await;
+    w.hub.answers_lost.store(true, Ordering::SeqCst);
+    let sent = w.alice.dms().send_text("conv1", "did it go?").await;
+    assert!(sent.is_err());
+    w.hub.answers_lost.store(false, Ordering::SeqCst);
+    let theirs = w.bob.dms().send_text("conv1", "from bob").await.unwrap();
+    // An id that belongs to somebody else's message does not show ours there.
+    let mine = wavvon_sdk::DmPlaintext::text("mine");
+    let taken = w.alice.dms().send_with_id("conv1", &theirs.id, &mine).await;
+    assert!(taken.is_err());
+    assert_eq!(texts(&w.alice).await, s(&["did it go?", "from bob"]));
 }
 
 /// An app opens a conversation while it counts what is unread: both reads need

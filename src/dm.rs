@@ -874,6 +874,11 @@ impl Dms {
                 .map(|d| d.record.device_id.as_str())
                 .collect();
             let body = json!({ "encrypted_envelope": env, "left_out_devices": left_out });
+            // A ratchet cannot read its own output: keep what we send, and
+            // before the hub is asked, since the answer may be what gets lost.
+            let own = format!("own/{message_id}");
+            let is_new = matches!(self.store().get(&own), Ok(None));
+            let stashed = put_json(self.store(), &own, message).is_ok();
             let resp = self
                 .client
                 .request(
@@ -886,9 +891,15 @@ impl Dms {
             if resp.status == 409 {
                 let text = resp.text();
                 // `message_id_taken` on a hub before 0.13.
-                if given.is_none() && text.contains("id_taken") {
-                    message_id = new_uuid();
-                    continue;
+                if text.contains("id_taken") {
+                    // The id is another message's: ours must not be read in its place.
+                    if is_new {
+                        let _ = self.store().delete(&own);
+                    }
+                    if given.is_none() {
+                        message_id = new_uuid();
+                        continue;
+                    }
                 }
                 let parsed: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
                 if parsed["error"] == "devices_changed" {
@@ -906,8 +917,6 @@ impl Dms {
             let v: Value =
                 serde_json::from_slice(&resp.body).map_err(|e| Error::Decode(e.to_string()))?;
             let id = v["id"].as_str().unwrap_or_default().to_string();
-            // A ratchet cannot read its own output: keep what we sent.
-            let stashed = put_json(self.store(), &format!("own/{id}"), message).is_ok();
             return Ok(Sent {
                 id,
                 created_at: v["created_at"].as_i64().unwrap_or_default(),
