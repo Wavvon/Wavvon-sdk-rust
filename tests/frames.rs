@@ -89,6 +89,10 @@ fn fixtures() -> Vec<(Value, &'static str)> {
             "ForumEvent",
         ),
         (
+            json!({"type":"poll_deleted","channel_id":CH,"poll_id":"p"}),
+            "PollDeleted",
+        ),
+        (
             json!({"type":"poll_vote_updated","channel_id":CH,"poll_id":"p","totals":{"a":2,"b":0}}),
             "PollVoteUpdated",
         ),
@@ -319,7 +323,7 @@ fn every_frame_decodes_to_its_own_variant() {
             "{frame} decoded as {dbg}, wanted {variant}"
         );
     }
-    assert_eq!(types.len(), 72);
+    assert_eq!(types.len(), 73);
 }
 
 #[test]

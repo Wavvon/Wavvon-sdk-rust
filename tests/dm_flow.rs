@@ -250,8 +250,19 @@ async fn post_msg(State(h): State<S>, hd: HeaderMap, body: Bytes) -> Response {
     let env = &b["encrypted_envelope"];
     if !env.is_null() {
         let id = env["message_id"].as_str().unwrap();
-        if h.rows.lock().unwrap().iter().any(|r| r["id"] == id) {
-            return (StatusCode::CONFLICT, "message_id_taken").into_response();
+        let stored = h
+            .rows
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id)
+            .cloned();
+        if let Some(row) = stored {
+            return if row["sender"] == me {
+                (StatusCode::CREATED, Json(row)).into_response()
+            } else {
+                (StatusCode::CONFLICT, "id_taken").into_response()
+            };
         }
         let mut masters: Vec<String> = Vec::new();
         if let Some(m) = env["signer_cert"]["identity_id"].as_str() {
@@ -476,6 +487,25 @@ async fn messages_round_trip_out_of_order_and_across_a_ratchet_step() {
     assert_eq!(env["v"], 3);
     assert_eq!(env["slots"].as_array().unwrap().len(), 1);
     assert_eq!(env["signer_cert"]["identity_id"], w.alice_id.identity_id());
+}
+
+#[tokio::test]
+async fn a_message_sent_again_under_its_id_is_stored_once() {
+    let w = setup().await;
+    let id = "7f0c6a52-6d0e-4c0f-9d53-1f1f0a3c2b11";
+    let one = wavvon_sdk::DmPlaintext::text("one");
+    let dms = w.alice.dms();
+    let first = dms.send_with_id("conv1", id, &one).await.unwrap();
+    let again = dms.send_with_id("conv1", id, &one).await.unwrap();
+    assert_eq!((first.id.as_str(), again.id.as_str()), (id, id));
+    assert_eq!(w.hub.rows.lock().unwrap().len(), 1);
+    assert_eq!(texts(&w.bob).await, s(&["one"]));
+    dms.send_text("conv1", "two").await.unwrap();
+    assert_eq!(texts(&w.bob).await, s(&["one", "two"]));
+    // Somebody else's id is refused, never swapped for a new one.
+    let taken = w.bob.dms().send_with_id("conv1", id, &one).await;
+    assert!(taken.is_err());
+    assert_eq!(w.hub.rows.lock().unwrap().len(), 2);
 }
 
 /// An app opens a conversation while it counts what is unread: both reads need
