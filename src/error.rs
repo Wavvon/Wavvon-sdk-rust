@@ -232,6 +232,9 @@ pub enum PairingError {
     InvalidCode,
     #[error("expired")]
     Expired,
+    /// The master turned this device down.
+    #[error("refused")]
+    Refused,
     /// No home hub in the offer took the claim.
     #[error("unreachable")]
     Unreachable,

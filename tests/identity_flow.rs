@@ -28,7 +28,7 @@ use wavvon_sdk::identity_control::{
 use wavvon_sdk::identity_wire::{verify_pairing_offer, verify_revocation, verify_subkey_cert};
 use wavvon_sdk::pairing::{
     approve_pairing, await_pairing_claim, await_pairing_complete, claim_pairing,
-    create_pairing_offer, parse_pairing_code, ApprovePairing, CreatePairingOffer,
+    create_pairing_offer, parse_pairing_code, refuse_pairing, ApprovePairing, CreatePairingOffer,
     PairingPollOptions,
 };
 use wavvon_sdk::prefs_blob::{
@@ -52,6 +52,7 @@ struct Hub {
     offers: HashMap<String, PairingOffer>,
     claims: HashMap<String, PairingClaim>,
     completes: HashMap<String, PairingComplete>,
+    refused: Vec<String>,
     designations: HashMap<String, HomeHubList>,
     prefs: HashMap<String, SignedPrefsBlob>,
     candidates: HashMap<String, Vec<ControllerCandidate>>,
@@ -319,6 +320,15 @@ async fn pairing_complete(
     Ok(StatusCode::OK)
 }
 
+async fn pairing_refuse(
+    State(h): State<Shared>,
+    Json(b): Json<serde_json::Value>,
+) -> Reply<StatusCode> {
+    let token = b["pairing_token"].as_str().unwrap_or_default().to_string();
+    h.lock().unwrap().refused.push(token);
+    Ok(StatusCode::OK)
+}
+
 async fn pairing_status(
     State(h): State<Shared>,
     Path(token): Path<String>,
@@ -326,6 +336,9 @@ async fn pairing_status(
     let hub = h.lock().unwrap();
     if !hub.offers.contains_key(&token) {
         return Err((StatusCode::NOT_FOUND, "Unknown token".into()));
+    }
+    if hub.refused.contains(&token) {
+        return Ok(Json(PairingStatus::Refused));
     }
     if let Some(c) = hub.completes.get(&token) {
         return Ok(Json(PairingStatus::Complete {
@@ -407,6 +420,7 @@ async fn spawn() -> (String, Shared) {
         .route("/identity/pairing/offer", post(pairing_offer))
         .route("/identity/pairing/claim", post(pairing_claim))
         .route("/identity/pairing/complete", post(pairing_complete))
+        .route("/identity/pairing/refuse", post(pairing_refuse))
         .route("/identity/pairing/status/{token}", get(pairing_status))
         .with_state(hub.clone());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -605,6 +619,7 @@ async fn a_chain_below_the_pin_is_a_rollback_and_changes_nothing() {
     let id = master.identity_id();
     seed_chain(&[&a], &master).await;
     let device = link(&master, "phone");
+    let tablet = link(&master, "tablet");
     let (candidate, _) = offer_to_become_master(&device, std::slice::from_ref(&a), &call())
         .await
         .unwrap();
@@ -615,6 +630,12 @@ async fn a_chain_below_the_pin_is_a_rollback_and_changes_nothing() {
     longer.push(record);
     master.adopt_chain(&longer, None).unwrap();
     assert_eq!(master.chain().unwrap().sequence(), 1);
+
+    // A device the transfer left out still opens its keys, to say it is cut off.
+    tablet.adopt_chain(&longer, None).unwrap();
+    let reopened = Identity::load(&tablet.to_file().unwrap()).unwrap();
+    let cert = reopened.subkey_cert().unwrap();
+    assert!(reopened.chain().unwrap().verify_cert(&cert).is_err());
 
     let e = refresh_control(&master, std::slice::from_ref(&a), &call())
         .await
@@ -845,6 +866,28 @@ async fn a_pairing_without_a_blob_key_leaves_the_device_to_start_fresh() {
     .unwrap();
     let paired = await_pairing_complete(&claimed, &poll()).await.unwrap();
     assert!(paired.blob_key.is_none());
+}
+
+#[tokio::test]
+async fn a_device_the_master_turned_down_stops_waiting() {
+    let (url, _hub) = spawn().await;
+    let master = new_master();
+    seed_chain(&[&url], &master).await;
+    let mut host = create_pairing_offer(
+        &master,
+        std::slice::from_ref(&url),
+        CreatePairingOffer::default(),
+        &call(),
+    )
+    .await
+    .unwrap();
+    let claimed = claim_pairing(&host.offer, "phone", None, &call())
+        .await
+        .unwrap();
+    await_pairing_claim(&mut host, &poll()).await.unwrap();
+    refuse_pairing(&host, &call()).await.unwrap();
+    let e = await_pairing_complete(&claimed, &poll()).await.unwrap_err();
+    assert!(matches!(e, Error::Pairing(PairingError::Refused)), "{e:?}");
 }
 
 #[tokio::test]

@@ -3202,7 +3202,7 @@ dependencies = [
 [[package]]
 name = "wavvon-identity"
 version = "0.10.0"
-source = "git+https://github.com/Wavvon/Wavvon-server?rev=1a885c487627a476d565d8262f3dc157a21e40a6#1a885c487627a476d565d8262f3dc157a21e40a6"
+source = "git+https://github.com/Wavvon/Wavvon-server?rev=268158a3232b3b45558957c9e8f9f558cb86188e#268158a3232b3b45558957c9e8f9f558cb86188e"
 dependencies = [
  "aes-gcm",
  "anyhow",

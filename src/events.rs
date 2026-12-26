@@ -329,7 +329,12 @@ pub enum Event {
     #[serde(rename = "member_online")]
     MemberOnline { public_key: String },
     #[serde(rename = "member_offline")]
-    MemberOffline { public_key: String },
+    MemberOffline {
+        public_key: String,
+        /// No longer a member: they left, or were kicked or banned.
+        #[serde(default)]
+        left: bool,
+    },
     #[serde(rename = "member_updated")]
     MemberUpdated {
         public_key: String,

@@ -157,6 +157,23 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Whether `cert` linked its subkey before a later record cut it off. A
+/// recovery may have replaced the very record the cert was signed under.
+fn linked_once(chain: &wavvon_identity::ControlChain, cert: &SubkeyCert) -> bool {
+    let until = usize::try_from(cert.control_seq).unwrap_or(usize::MAX);
+    let then: Vec<ControlRecord> = chain
+        .records()
+        .iter()
+        .take(until.saturating_add(1))
+        .cloned()
+        .collect();
+    chain_of(chain.identity_id(), &then).is_ok_and(|c| c.verify_cert(cert).is_ok())
+        || chain
+            .records()
+            .iter()
+            .any(|r| r.kind == ControlKind::Recovery)
+}
+
 fn seed_of(hex_str: &str, what: &str) -> Result<[u8; 32]> {
     hex::decode(hex_str.trim())
         .ok()
@@ -227,9 +244,10 @@ impl Identity {
         ))
     }
 
-    /// Loads a key file: the chain is verified, the cert must name the subkey
-    /// and be live at the head, and a controller key that is not the head's is
-    /// dropped. Errors on anything else.
+    /// Loads a key file: the chain is verified, the cert must name the subkey,
+    /// and a controller key that is not the head's is dropped. Errors on
+    /// anything else. A device a recovery or a transfer has since cut off
+    /// still loads, so the app can say so: `chain().verify_cert()` refuses it.
     pub fn load(file: &IdentityKeyFile) -> Result<Self> {
         if file.format != IDENTITY_KEYS_FORMAT || file.v != 1 {
             return Err(Error::Crypto("not a Wavvon identity key file".into()));
@@ -238,7 +256,8 @@ impl Identity {
         let subkey = seed_of(&file.subkey_seed_hex, "subkey seed")?;
         let key = SigningKey::from_bytes(&subkey);
         if file.cert.subkey_pubkey != hex::encode(key.verifying_key().to_bytes())
-            || chain.verify_cert(&file.cert).is_err()
+            || file.cert.identity_id != file.identity_id
+            || !(chain.verify_cert(&file.cert).is_ok() || linked_once(&chain, &file.cert))
         {
             return Err(Error::ControlChain(
                 "the cert does not link this device's subkey under the chain's head".into(),
