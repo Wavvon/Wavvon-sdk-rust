@@ -104,6 +104,7 @@ async fn poll_status_any(
         for (hub, poll) in polls {
             match poll {
                 Ok(PairingStatus::Expired) => return Err(PairingError::Expired.into()),
+                Ok(PairingStatus::Refused) => return Err(PairingError::Refused.into()),
                 Ok(status) if done(&status) => return Ok((hub.clone(), status)),
                 Ok(_) => {}
                 // "not now" is not an answer: keep polling until the offer lapses
@@ -289,6 +290,20 @@ impl Default for ApprovePairing {
             include_attachments: true,
         }
     }
+}
+
+/// Master, instead of step 3, when the fingerprints do not match or the device
+/// is not wanted: ends the offer on every home hub that took it, so the new
+/// device stops waiting (`PairingError::Refused`). A hub older than this
+/// answers 404 and the new device waits until the offer expires.
+pub async fn refuse_pairing(host: &PairingHost, opts: &HubCallOptions) -> Result<()> {
+    let body = serde_json::json!({ "pairing_token": host.offer.pairing_token });
+    let body = &body;
+    to_every_hub(&host.hubs, |hub| async move {
+        post(&hub, "/identity/pairing/refuse", body, opts).await
+    })
+    .await;
+    Ok(())
 }
 
 /// Master, step 3, after the user has matched the fingerprints: issues the new

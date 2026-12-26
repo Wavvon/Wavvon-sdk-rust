@@ -581,7 +581,18 @@ pub async fn start_recovery(
                 url: trim(h),
                 hub_pubkey: String::new(),
             })],
-        None => policy.home_hubs.clone(),
+        None => {
+            // The hub the user went to comes first (identity-recovery-flow.md §1).
+            let mut hubs = policy.home_hubs.clone();
+            hubs.sort_by_key(|h| {
+                let url = trim(&h.url);
+                where_
+                    .iter()
+                    .position(|w| *w == url)
+                    .unwrap_or(where_.len())
+            });
+            hubs
+        }
     };
     let policy_hash = policy.record_hash().map_err(chain_err)?;
     let home_hubs_hash = home_hub_list_hash(&list)?;
