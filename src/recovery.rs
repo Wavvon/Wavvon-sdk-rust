@@ -41,8 +41,18 @@ fn seed32() -> [u8; 32] {
     b
 }
 
+/// One spelling per hub: scheme and host in lower case, no slash at the end.
 fn trim(u: &str) -> String {
-    u.trim_end_matches('/').to_string()
+    let u = u.trim().trim_end_matches('/');
+    let Some((scheme, rest)) = u.split_once("://") else {
+        return u.to_string();
+    };
+    let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    format!(
+        "{}://{}{path}",
+        scheme.to_ascii_lowercase(),
+        host.to_ascii_lowercase()
+    )
 }
 
 fn chain_err(e: impl std::fmt::Display) -> Error {
@@ -1494,7 +1504,7 @@ pub async fn decide_admin_recovery(
 
 #[cfg(test)]
 mod guardians_tests {
-    use super::RecoveryGuardians;
+    use super::{trim, RecoveryGuardians};
 
     #[test]
     fn the_guardian_offer_carries_the_admins_text_when_the_hub_has_one() {
@@ -1513,5 +1523,14 @@ mod guardians_tests {
         assert_eq!(unset.admin_guardian_text, None);
         let older: RecoveryGuardians = serde_json::from_value(serde_json::json!({})).unwrap();
         assert_eq!(older.admin_guardian_text, None);
+    }
+
+    #[test]
+    fn a_hub_address_has_one_spelling() {
+        assert_eq!(trim(" HTTPS://Hub.Example/ "), "https://hub.example");
+        assert_eq!(
+            trim("https://Hub.Example/hub/Slug/"),
+            "https://hub.example/hub/Slug"
+        );
     }
 }
