@@ -14,8 +14,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 use wavvon_identity::{
-    ControlChain, ControlRecord, ControllerCandidate, HomeHubList, PairingClaim, PairingComplete,
-    PairingOffer, PairingStatus, RevocationEntry, SignedPrefsBlob, SubkeyCert,
+    ControlChain, ControlRecord, ControllerCandidate, ControllerKey, HomeHubList, PairingClaim,
+    PairingComplete, PairingOffer, PairingStatus, RevocationEntry, SignedPrefsBlob, SubkeyCert,
 };
 use wavvon_sdk::control::{
     chain_of, get_control_chain, post_control_chain, read_control_chain, ChainVerdict,
@@ -32,8 +32,8 @@ use wavvon_sdk::pairing::{
     PairingPollOptions,
 };
 use wavvon_sdk::prefs_blob::{
-    build_prefs_blob, encrypt_prefs_blob, get_prefs_blob, put_prefs_blob, PrefsBlobContents,
-    PrefsBlobSync,
+    build_prefs_blob, encrypt_prefs_blob, get_prefs_blob, is_ended_era_prefs_blob, put_prefs_blob,
+    PrefsBlobContents, PrefsBlobSync,
 };
 use wavvon_sdk::retry::RetryPolicy;
 use wavvon_sdk::{
@@ -1116,6 +1116,53 @@ async fn a_device_without_the_blob_key_cannot_open_the_blob_and_one_without_hubs
         .err()
         .unwrap();
     assert!(matches!(e, Error::NoHomeHub), "{e:?}");
+}
+
+#[tokio::test]
+async fn a_blob_of_an_ended_era_is_written_over_and_read_only_with_its_key() {
+    let (url, hub) = spawn().await;
+    let master = new_master();
+    seed_chain(&[&url], &master).await;
+    let id = master.identity_id();
+    let mut old =
+        PrefsBlobSync::new(link(&master, "phone"), None, vec![url.clone()], call()).unwrap();
+    for name in ["a", "b", "c"] {
+        assert!(old.push(|c| *c = contents(name)).await.unwrap());
+    }
+    let stored = hub.lock().unwrap().prefs[&id].clone();
+
+    let outgoing: [u8; 32] = hex::decode(master.to_file().unwrap().controller_seed_hex.unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let subkey = Identity::from_seed([42; 32]).public_key_hex();
+    let mut control = master.control_chain();
+    control.push(
+        ControlRecord::transfer(
+            control.last().unwrap(),
+            &ControllerKey::from_secret_bytes(&outgoing),
+            &ControllerKey::from_secret_bytes(&[41; 32]).public_key_hex(),
+            &subkey,
+            vec![master.public_key_hex(), subkey.clone()],
+            vec![],
+            5,
+        )
+        .unwrap(),
+    );
+    let next = Identity::from_recovery([41; 32], [42; 32], &control, "new", None).unwrap();
+    seed_chain(&[&url], &next).await;
+    assert!(is_ended_era_prefs_blob(&stored, &next.chain().unwrap()));
+
+    let mut same_key =
+        PrefsBlobSync::new(next.clone(), master.blob_key(), vec![url.clone()], call()).unwrap();
+    let snap = same_key.pull().await.unwrap().unwrap();
+    assert_eq!(snap.contents.blocked_users, vec!["c".to_string()]);
+
+    let mut fresh = PrefsBlobSync::new(next, None, vec![url.clone()], call()).unwrap();
+    assert!(fresh.pull().await.unwrap().is_none());
+    assert!(fresh.push(|c| *c = contents("new")).await.unwrap());
+    assert_eq!(fresh.version(), 4);
+    assert_eq!(hub.lock().unwrap().prefs[&id].blob_version, 4);
 }
 
 #[tokio::test]

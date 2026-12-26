@@ -96,6 +96,25 @@ pub fn verify_prefs_blob(blob: &SignedPrefsBlob, chain: &ControlChain) -> bool {
         && blob.verify_signature().is_ok()
 }
 
+/// A blob a device of this identity really signed, whose era has since ended (a
+/// recovery, or a transfer that did not carry the device).
+/// [`verify_prefs_blob`] refuses it, but the hub still counts its version.
+/// False for a live one.
+pub fn is_ended_era_prefs_blob(blob: &SignedPrefsBlob, chain: &ControlChain) -> bool {
+    let cert = &blob.signer_cert;
+    blob.identity_id == chain.identity_id()
+        && cert.identity_id == blob.identity_id
+        && !chain.is_live_subkey(cert.control_seq, &cert.subkey_pubkey)
+        && chain
+            .verify_controller_signature(
+                cert.control_seq,
+                &cert.to_signing_bytes(),
+                &cert.signature,
+            )
+            .is_ok()
+        && blob.verify_signature().is_ok()
+}
+
 /// Ciphertext hex: `nonce[12] || AES-256-GCM(ciphertext + tag)`, the layout the
 /// desktop's `prefs_blob.rs` reads.
 pub fn encrypt_prefs_blob(contents: &PrefsBlobContents, blob_key: &[u8; 32]) -> Result<String> {
@@ -169,6 +188,8 @@ pub struct PrefsBlobSync {
     targets: Vec<String>,
     call: HubCallOptions,
     version: u64,
+    /// The highest version of an ended era: the hub refuses anything not above it.
+    ended_version: u64,
     base: PrefsBlobContents,
 }
 
@@ -197,6 +218,7 @@ impl PrefsBlobSync {
             targets,
             call,
             version: 0,
+            ended_version: 0,
             base: PrefsBlobContents::default(),
         })
     }
@@ -210,9 +232,16 @@ impl PrefsBlobSync {
         &self.base
     }
 
+    /// The version last read or written, 0 before either.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
     /// The highest-versioned blob any target holds, decrypted. A blob whose
     /// signature does not verify, or that does not open, is skipped: the hub is
-    /// not trusted to hold it faithfully. A hub that cannot be read (unreachable,
+    /// not trusted to hold it faithfully. One of an ended era counts for its
+    /// version, and for its contents when no live one is found and it opens:
+    /// after a recovery the key is new and it does not. A hub that cannot be read (unreachable,
     /// or refusing) is skipped, but `Ok(None)` needs at least one target to have
     /// answered: when none did, this is `Error::Transient`, so "no blob
     /// anywhere" is never concluded from an outage.
@@ -223,6 +252,7 @@ impl PrefsBlobSync {
             .chain()
             .ok_or_else(|| Error::Request("a bare key has no identity".into()))?;
         let mut best: Option<PrefsSnapshot> = None;
+        let mut ended: Option<PrefsSnapshot> = None;
         let mut answered = false;
         let mut last: Option<Error> = None;
         let call = &self.call;
@@ -243,17 +273,22 @@ impl PrefsBlobSync {
             let Some(blob) = blob else {
                 continue;
             };
-            if blob.identity_id != id || !verify_prefs_blob(&blob, &chain) {
-                continue;
+            let live = verify_prefs_blob(&blob, &chain);
+            if !live {
+                if !is_ended_era_prefs_blob(&blob, &chain) {
+                    continue;
+                }
+                self.ended_version = self.ended_version.max(blob.blob_version);
             }
-            if best
+            let known = if live { &mut best } else { &mut ended };
+            if known
                 .as_ref()
                 .is_some_and(|b| blob.blob_version <= b.version)
             {
                 continue;
             }
             if let Ok(contents) = decrypt_prefs_blob(&blob.ciphertext_hex, &self.key) {
-                best = Some(PrefsSnapshot {
+                *known = Some(PrefsSnapshot {
                     version: blob.blob_version,
                     contents,
                 });
@@ -274,6 +309,7 @@ impl PrefsBlobSync {
                 },
             });
         }
+        let best = best.or(ended);
         if let Some(b) = &best {
             if b.version >= self.version {
                 self.version = b.version;
@@ -290,7 +326,7 @@ impl PrefsBlobSync {
     pub async fn push(&mut self, edit: impl FnOnce(&mut PrefsBlobContents)) -> Result<bool> {
         let mut contents = self.base.clone();
         edit(&mut contents);
-        let version = self.version + 1;
+        let version = self.version.max(self.ended_version) + 1;
         let blob = build_prefs_blob(
             &self.identity,
             version,
