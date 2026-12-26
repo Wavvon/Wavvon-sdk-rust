@@ -813,6 +813,22 @@ impl Dms {
     /// with `RecipientHasNoDevices`, `IdentityConflict` or a hub error (a
     /// transient lookup failure included) rather than ever sending in the clear.
     pub async fn send(&self, conv: &str, message: &DmPlaintext) -> Result<Sent> {
+        self.send_as(conv, message, None).await
+    }
+
+    /// [`Dms::send`] under an id (a UUID) the caller made. Keep it for every
+    /// attempt at the same message: the hub stores it once and answers a
+    /// repeat with what is stored.
+    pub async fn send_with_id(&self, conv: &str, id: &str, message: &DmPlaintext) -> Result<Sent> {
+        self.send_as(conv, message, Some(id)).await
+    }
+
+    async fn send_as(
+        &self,
+        conv: &str,
+        message: &DmPlaintext,
+        given: Option<&str>,
+    ) -> Result<Sent> {
         self.client.require("dms.devices")?;
         self.devices.ensure_published().await?;
         let me = self.me();
@@ -825,7 +841,7 @@ impl Dms {
         let plaintext = serde_json::to_vec(message).map_err(|e| Error::Request(e.to_string()))?;
         let cert = self.devices.own_cert()?;
         let own_identity = self.devices.own_identity()?;
-        let mut message_id = new_uuid();
+        let mut message_id = given.map_or_else(new_uuid, str::to_string);
         let mut fresh = false;
         for _ in 0..SEND_ATTEMPTS {
             let opts = ListOptions { hub: None, fresh };
@@ -869,7 +885,8 @@ impl Dms {
                 .await?;
             if resp.status == 409 {
                 let text = resp.text();
-                if text.contains("message_id_taken") {
+                // `message_id_taken` on a hub before 0.13.
+                if given.is_none() && text.contains("id_taken") {
                     message_id = new_uuid();
                     continue;
                 }
@@ -983,6 +1000,19 @@ impl Dms {
         content: &str,
         attachments: &[Value],
     ) -> Result<Sent> {
+        self.send_plaintext_with_id(conv, &new_uuid(), content, attachments)
+            .await
+    }
+
+    /// [`Dms::send_plaintext_with`] under an id the caller made; see
+    /// [`Dms::send_with_id`].
+    pub async fn send_plaintext_with_id(
+        &self,
+        conv: &str,
+        message_id: &str,
+        content: &str,
+        attachments: &[Value],
+    ) -> Result<Sent> {
         let me = self.me();
         let c = self.conversation(conv).await?;
         let caps = self.client.capabilities();
@@ -991,25 +1021,24 @@ impl Dms {
         let as_self = id.public_key_hex() == me;
         let cert = id.subkey_cert();
         let cert_ok = !as_self && cert.is_some() && caps.has("dms.plaintext.signercert");
-        let message_id = new_uuid();
         let created_at = unix_now();
         let signing = if v2 {
             federated_plaintext_dm_v2_signing_bytes(
                 conv,
                 &c.conv_type,
                 content,
-                &message_id,
+                message_id,
                 created_at,
                 &c.members,
             )
         } else {
             federated_plaintext_dm_signing_bytes(conv, &c.conv_type, content)
         };
-        let mut body = json!({ "content": content, "attachments": attachments });
+        let mut body =
+            json!({ "content": content, "attachments": attachments, "message_id": message_id });
         if as_self || cert_ok {
             body["plaintext_signature"] = json!(id.sign_hex(&signing));
             if v2 {
-                body["message_id"] = json!(message_id);
                 body["created_at"] = json!(created_at);
             }
         }

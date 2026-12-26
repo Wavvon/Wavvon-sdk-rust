@@ -85,6 +85,9 @@ pub struct ChatMessage {
     pub masquerade: Option<Value>,
     #[serde(default)]
     pub sticker: Option<Value>,
+    /// The poll this message is the card of.
+    #[serde(default)]
+    pub poll_id: Option<String>,
 }
 
 /// One voice participant as the hub lists them.
@@ -311,6 +314,9 @@ pub enum Event {
     /// A forum post or reply; `event` carries the typed payload as JSON.
     #[serde(rename = "forum_event")]
     ForumEvent { channel_id: String, event: Value },
+    /// The card message stays, with no poll to show.
+    #[serde(rename = "poll_deleted")]
+    PollDeleted { channel_id: String, poll_id: String },
     #[serde(rename = "poll_vote_updated")]
     PollVoteUpdated {
         channel_id: String,
