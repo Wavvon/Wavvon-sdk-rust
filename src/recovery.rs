@@ -21,7 +21,7 @@ use crate::control::{
 };
 use crate::error::{Error, Result};
 use crate::home_hub::{get_home_hub_designation, home_hub_list_hash, HomeHubList};
-use crate::hub_http::{hub_base, hub_call, hub_json, HubCallOptions};
+use crate::hub_http::{hub_base, hub_call, hub_json, hub_now, HubCallOptions};
 use crate::identity::{unix_now, ChainChange, Identity, RecoveryPolicyBody};
 use crate::identity_control::{live_state, refresh_control};
 
@@ -623,6 +623,16 @@ pub async fn start_recovery(
         } else {
             hub.hub_pubkey.clone()
         };
+        let opened_at = match spec.now {
+            Some(now) => now,
+            None => match hub_now(&hub.url, opts).await {
+                Ok(now) => now,
+                Err(e) => {
+                    last = Some(e);
+                    continue;
+                }
+            },
+        };
         let mut request = RecoveryRequest {
             identity_id: identity_id.to_string(),
             request_id: spec.request_id.clone().unwrap_or_else(|| rand_hex(16)),
@@ -634,7 +644,7 @@ pub async fn start_recovery(
             new_subkey: subkey.public_key_hex(),
             device_label: spec.device_label.clone(),
             // Later than the one it replaces, so every hub agrees on the newest.
-            opened_at: spec.now.unwrap_or_else(unix_now).max(
+            opened_at: opened_at.max(
                 spec.replaces
                     .as_ref()
                     .map_or(0, |b| b.request.opened_at + 1),

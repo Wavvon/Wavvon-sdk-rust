@@ -18,7 +18,7 @@ use crate::error::{Error, PairingError, Result};
 use crate::history::{
     download_history, open_history, seal_history, upload_history, HistoryMessage,
 };
-use crate::hub_http::{hub_base, hub_call, hub_json, HubCallOptions};
+use crate::hub_http::{hub_base, hub_call, hub_json, hub_now, HubCallOptions};
 use crate::identity::{unix_now, CertOptions, Identity};
 use crate::identity_wire::{
     build_pairing_claim, verify_pairing_offer, PairingClaim, PairingComplete, PairingOffer,
@@ -167,7 +167,8 @@ pub struct PairingHost {
 pub struct CreatePairingOffer {
     /// Seconds the offer lives. Default 300.
     pub ttl_seconds: u64,
-    pub now: u64,
+    /// When it was issued. Default: the clock of the first home hub that answers.
+    pub now: Option<u64>,
     /// Default: a fresh random token.
     pub token: Option<String>,
 }
@@ -176,7 +177,7 @@ impl Default for CreatePairingOffer {
     fn default() -> Self {
         Self {
             ttl_seconds: 300,
-            now: unix_now(),
+            now: None,
             token: None,
         }
     }
@@ -199,11 +200,15 @@ pub async fn create_pairing_offer(
     if hubs.is_empty() {
         return Err(Error::NoHomeHub);
     }
+    let now = match spec.now {
+        Some(now) => now,
+        None => first_hub_now(&hubs, opts).await?,
+    };
     let offer = identity.sign_pairing_offer(
         hubs.clone(),
         &spec.token.unwrap_or_else(generate_pairing_token),
-        spec.now,
-        spec.now + spec.ttl_seconds,
+        now,
+        now + spec.ttl_seconds,
     )?;
     let out = to_every_hub(&hubs, |hub| {
         let offer = offer.clone();
@@ -224,6 +229,17 @@ pub async fn create_pairing_offer(
         hub_url: out.accepted[0].clone(),
         hubs: out.accepted,
     })
+}
+
+async fn first_hub_now(hubs: &[String], opts: &HubCallOptions) -> Result<u64> {
+    let mut refused = None;
+    for (_, answer) in from_every_hub(hubs, |hub| async move { hub_now(&hub, opts).await }).await {
+        match answer {
+            Ok(now) => return Ok(now),
+            Err(e) => refused = refused.or(Some(e)),
+        }
+    }
+    Err(refused.unwrap_or_else(|| PairingError::Unreachable.into()))
 }
 
 #[derive(Clone, Debug)]
@@ -361,15 +377,12 @@ pub async fn approve_pairing(
 /// seconds). The signature is checked by [`claim_pairing`] against the
 /// identity's chain, which it reads first. Errors with
 /// `PairingError::{InvalidCode, Expired}`.
-pub fn parse_pairing_code(code: &str, now: u64) -> Result<PairingOffer> {
+pub fn parse_pairing_code(code: &str) -> Result<PairingOffer> {
     let offer: PairingOffer =
         serde_json::from_str(code.trim()).map_err(|_| PairingError::InvalidCode)?;
     let hex64 = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
     if offer.pairing_token.is_empty() || !hex64(&offer.identity_id) || offer.home_hubs.is_empty() {
         return Err(PairingError::InvalidCode.into());
-    }
-    if offer.expires_at <= now {
-        return Err(PairingError::Expired.into());
     }
     Ok(offer)
 }
@@ -442,6 +455,7 @@ pub async fn claim_pairing(
     .to_string();
     let claim = build_pairing_claim(&seed, &offer.pairing_token, &subkey_pubkey, &label);
     let mut mismatch = false;
+    let mut gone = false;
     let chains = from_every_hub(&offer.home_hubs, |hub| async move {
         get_control_chain(&hub, &offer.identity_id, opts).await
     })
@@ -463,7 +477,14 @@ pub async fn claim_pairing(
             mismatch = true;
             continue;
         }
-        if post_pairing_claim(hub, &claim, opts).await.is_err() {
+        if let Err(e) = post_pairing_claim(hub, &claim, opts).await {
+            gone |= matches!(
+                e,
+                Error::Status {
+                    status: 404 | 410,
+                    ..
+                }
+            );
             continue;
         }
         return Ok(ClaimedPairing {
@@ -476,7 +497,9 @@ pub async fn claim_pairing(
             hub_url: hub.trim_end_matches('/').to_string(),
         });
     }
-    Err(if mismatch {
+    Err(if gone {
+        PairingError::Expired
+    } else if mismatch {
         PairingError::WrongIdentity
     } else {
         PairingError::Unreachable

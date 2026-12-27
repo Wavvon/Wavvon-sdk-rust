@@ -81,7 +81,7 @@ impl Hub {
 }
 
 async fn info(State(h): State<S>) -> Json<Value> {
-    Json(json!({ "public_key": "ab".repeat(32), "capabilities": h.caps }))
+    Json(json!({ "public_key": "ab".repeat(32), "capabilities": h.caps, "now": 5_000 }))
 }
 
 async fn challenge() -> Json<Value> {
@@ -923,6 +923,8 @@ async fn plaintext_is_explicit_and_signed() {
     alice.dms().create_conversation(&pk(2)).await.unwrap();
     alice.dms().send_plaintext("conv1", "hi").await.unwrap();
     let body = hub.posts.lock().unwrap()[0].clone();
+    // The hub's clock, not this device's.
+    assert_eq!(body["created_at"], 5_000);
     let want = wavvon_identity::federated_plaintext_dm_v2_signing_bytes(
         "conv1",
         "dm",

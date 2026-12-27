@@ -307,7 +307,7 @@ async fn main() -> Result<(), E> {
     r.step("4a pairing flow", async {
         let mut host =
             create_pairing_offer(&keys_a, &hubs, CreatePairingOffer::default(), &call).await?;
-        let offer = parse_pairing_code(&host.code, now())?;
+        let offer = parse_pairing_code(&host.code)?;
         must!(
             offer.identity_id == id_a && offer.control_seq == 0,
             "the offer names the wrong identity or era"

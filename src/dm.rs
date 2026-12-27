@@ -611,13 +611,6 @@ pub(crate) fn per_message(e: &Error) -> bool {
     )
 }
 
-fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or_default()
-}
-
 fn new_uuid() -> String {
     let mut b = [0u8; 16];
     rand::rng().fill(&mut b);
@@ -1030,7 +1023,13 @@ impl Dms {
         let as_self = id.public_key_hex() == me;
         let cert = id.subkey_cert();
         let cert_ok = !as_self && cert.is_some() && caps.has("dms.plaintext.signercert");
-        let created_at = unix_now();
+        let signs = as_self || cert_ok;
+        // The hub refuses a time far from its own clock, and this device's may be off.
+        let created_at = if v2 && signs {
+            self.client.hub_now().await?
+        } else {
+            0
+        };
         let signing = if v2 {
             federated_plaintext_dm_v2_signing_bytes(
                 conv,
@@ -1045,7 +1044,7 @@ impl Dms {
         };
         let mut body =
             json!({ "content": content, "attachments": attachments, "message_id": message_id });
-        if as_self || cert_ok {
+        if signs {
             body["plaintext_signature"] = json!(id.sign_hex(&signing));
             if v2 {
                 body["created_at"] = json!(created_at);
