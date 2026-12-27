@@ -18,6 +18,7 @@ use crate::connection_stats::RttStats;
 use crate::error::{AuthError, Error, Result};
 use crate::events::{ChatMessage, ClientMessage, Event, HubEvent};
 use crate::generated;
+use crate::identity::unix_now;
 use crate::pager::pager;
 use crate::pow::SecurityProof;
 use crate::retry::{classify, may_repeat, RetryPolicy, Verdict};
@@ -420,6 +421,13 @@ impl Client {
     /// `Err(UnsupportedByHub)` unless `/info` listed exactly this string.
     pub fn require(&self, capability: &str) -> Result<()> {
         self.capabilities().require(capability)
+    }
+
+    /// The hub's clock, unix seconds, read now; this device's when the hub is
+    /// too old to say it.
+    pub(crate) async fn hub_now(&self) -> Result<u64> {
+        let info: Value = self.json(Method::GET, "/info", &[], None, false).await?;
+        Ok(info["now"].as_u64().unwrap_or_else(unix_now))
     }
 
     pub async fn refresh_info(&self) -> Result<()> {

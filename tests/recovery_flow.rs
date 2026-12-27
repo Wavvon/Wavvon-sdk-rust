@@ -57,7 +57,7 @@ fn pubkey(h: &Hub) -> String {
 }
 
 async fn info(State(h): State<Shared>) -> Json<Value> {
-    Json(json!({ "public_key": pubkey(&h.lock().unwrap()), "capabilities": [] }))
+    Json(json!({ "public_key": pubkey(&h.lock().unwrap()), "capabilities": [], "now": 5_000 }))
 }
 
 async fn get_control(State(h): State<Shared>, Path(id): Path<String>) -> Reply<Json<Value>> {
@@ -549,6 +549,20 @@ async fn nothing_is_sent_when_the_new_key_could_not_be_saved() {
     .await
     .unwrap_err();
     assert_eq!(held(), before);
+}
+
+#[tokio::test]
+async fn a_request_opens_at_the_hubs_time_not_this_devices() {
+    let w = world().await;
+    let hubs = vec![w.url.clone()];
+    let spec = StartRecovery {
+        now: None,
+        ..start(&w)
+    };
+    let attempt = start_recovery(&w.master.identity_id(), &hubs, spec, &call())
+        .await
+        .unwrap();
+    assert_eq!(attempt.state().request.opened_at, 5_000);
 }
 
 #[tokio::test]

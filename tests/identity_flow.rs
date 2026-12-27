@@ -82,8 +82,11 @@ fn chain_for(hub: &Hub, id: &str) -> Reply<ControlChain> {
     chain_of(id, records).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))
 }
 
+/// Far from this machine's clock, as a device with a wrong one sees it.
+const HUB_NOW: u64 = 5_000;
+
 async fn info(State(_h): State<Shared>) -> Json<Value> {
-    Json(json!({ "public_key": HUB_KEY, "capabilities": [] }))
+    Json(json!({ "public_key": HUB_KEY, "capabilities": [], "now": HUB_NOW }))
 }
 
 async fn challenge() -> Json<Value> {
@@ -794,14 +797,14 @@ async fn pairing_hands_a_new_device_its_cert_chain_and_blob_key() {
         &master,
         std::slice::from_ref(&url),
         CreatePairingOffer {
-            now: 100,
+            now: Some(100),
             ..Default::default()
         },
         &call(),
     )
     .await
     .unwrap();
-    let offer = parse_pairing_code(&host.code, 150).unwrap();
+    let offer = parse_pairing_code(&host.code).unwrap();
     assert_eq!(offer.identity_id, master.identity_id());
     let claimed = claim_pairing(&offer, "phone", None, &call()).await.unwrap();
     let seen = await_pairing_claim(&mut host, &poll()).await.unwrap();
@@ -840,7 +843,7 @@ async fn a_pairing_without_a_blob_key_leaves_the_device_to_start_fresh() {
         &master,
         std::slice::from_ref(&url),
         CreatePairingOffer {
-            now: 100,
+            now: Some(100),
             ..Default::default()
         },
         &call(),
@@ -892,23 +895,27 @@ async fn a_device_the_master_turned_down_stops_waiting() {
 
 #[tokio::test]
 async fn a_pairing_code_must_be_well_formed_unexpired_and_signed_by_the_head() {
-    let (url, _hub) = spawn().await;
+    let (url, hub) = spawn().await;
     let master = new_master();
     seed_chain(&[&url], &master).await;
     let host = create_pairing_offer(
         &master,
         std::slice::from_ref(&url),
-        CreatePairingOffer {
-            now: 100,
-            ttl_seconds: 300,
-            ..Default::default()
-        },
+        CreatePairingOffer::default(),
         &call(),
     )
     .await
     .unwrap();
-    assert!(parse_pairing_code("not json", 150).is_err());
-    let late = parse_pairing_code(&host.code, 10_000).unwrap_err();
+    assert!(parse_pairing_code("not json").is_err());
+    // Dated by the hub's clock, and only the hub says it expired.
+    assert_eq!(host.offer.issued_at, HUB_NOW);
+    assert_eq!(host.offer.expires_at, HUB_NOW + 300);
+    let offer = parse_pairing_code(&host.code).unwrap();
+    claim_pairing(&offer, "phone", None, &call()).await.unwrap();
+    hub.lock().unwrap().offers.clear();
+    let late = claim_pairing(&offer, "tablet", None, &call())
+        .await
+        .unwrap_err();
     assert!(
         matches!(late, Error::Pairing(PairingError::Expired)),
         "{late:?}"
@@ -931,7 +938,7 @@ async fn a_pairing_code_is_out_of_date_once_the_master_saved_its_guardians() {
     let master = new_master();
     seed_chain(&[&url], &master).await;
     let offer = || CreatePairingOffer {
-        now: 100,
+        now: Some(100),
         ..Default::default()
     };
     let hubs = std::slice::from_ref(&url);
@@ -971,7 +978,7 @@ async fn one_home_hub_with_the_newer_chain_is_enough_to_call_a_code_out_of_date(
         let master = new_master();
         seed_chain(&[&ahead, &behind], &master).await;
         let offer = CreatePairingOffer {
-            now: 100,
+            now: Some(100),
             ..Default::default()
         };
         let host = create_pairing_offer(&master, &hubs, offer, &call())
@@ -999,7 +1006,7 @@ async fn a_hub_cannot_pick_which_identity_a_device_joins() {
         &master,
         std::slice::from_ref(&url),
         CreatePairingOffer {
-            now: 100,
+            now: Some(100),
             ..Default::default()
         },
         &call(),
@@ -1039,7 +1046,7 @@ async fn a_claim_no_hub_takes_is_unreachable_and_a_silent_host_times_out() {
         &master,
         std::slice::from_ref(&url),
         CreatePairingOffer {
-            now: 100,
+            now: Some(100),
             ..Default::default()
         },
         &call(),
