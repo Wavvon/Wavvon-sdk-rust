@@ -335,7 +335,7 @@ fn every_frame_decodes_to_its_own_variant() {
             "{frame} decoded as {dbg}, wanted {variant}"
         );
     }
-    assert_eq!(types.len(), 73);
+    assert_eq!(types.len(), 76);
 }
 
 #[test]
