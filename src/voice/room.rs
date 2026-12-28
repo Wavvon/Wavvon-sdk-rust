@@ -174,6 +174,17 @@ impl Client {
         channel_id: &str,
         opts: VoiceOptions,
     ) -> Result<Voice> {
+        let visitor = self.visit_alliance_room(alliance_id, channel_id).await?;
+        // The visitor shares this client's store, so it joins with this
+        // record and publishes nothing on the owning hub. No home hub is
+        // needed: the record travels inline.
+        self.devices().voice_record().await?;
+        visitor.join_voice_with(channel_id, opts).await
+    }
+
+    /// A session with the hub that owns an ally's voice room, for that room
+    /// only, without joining it: its events carry the room's screen shares.
+    pub async fn visit_alliance_room(&self, alliance_id: &str, channel_id: &str) -> Result<Client> {
         self.require("voice.alliance")?;
         let minted: Minted = self
             .json(
@@ -192,11 +203,7 @@ impl Client {
         ) else {
             return Err(Error::Decode("voice-grant answered without a grant".into()));
         };
-        // The visitor shares this client's store, so it joins with this
-        // record and publishes nothing on the owning hub. No home hub is
-        // needed: the record travels inline.
-        self.devices().voice_record().await?;
-        let visitor = Client::connect_requiring(
+        Client::connect_requiring(
             &owner_url,
             self.identity().clone(),
             ConnectOptions {
@@ -210,7 +217,6 @@ impl Client {
             },
             Some("voice.alliance"),
         )
-        .await?;
-        visitor.join_voice_with(channel_id, opts).await
+        .await
     }
 }

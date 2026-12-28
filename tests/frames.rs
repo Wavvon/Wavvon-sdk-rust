@@ -85,6 +85,14 @@ fn fixtures() -> Vec<(Value, &'static str)> {
             "DmMemberChanged",
         ),
         (
+            json!({"type":"channel_members_changed","channel_id":CH}),
+            "ChannelMembersChanged",
+        ),
+        (
+            json!({"type":"channel_resync","channel_id":CH}),
+            "ChannelResync",
+        ),
+        (
             json!({"type":"forum_event","channel_id":CH,"event":{"type":"post_created","post_id":"p"}}),
             "ForumEvent",
         ),
@@ -239,6 +247,10 @@ fn fixtures() -> Vec<(Value, &'static str)> {
         (
             json!({"type":"video_participants","channel_id":CH,"pubkeys":[PK]}),
             "VideoParticipants",
+        ),
+        (
+            json!({"type":"video_request_in","channel_id":CH,"from_pubkey":PK,"to_pubkey":"b","watch":true}),
+            "VideoRequestIn",
         ),
         (
             json!({"type":"video_offer_in","channel_id":CH,"from_pubkey":PK,"to_pubkey":"b","sdp":"s"}),
