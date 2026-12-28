@@ -114,6 +114,9 @@ pub struct VoiceParticipantInfo {
     pub muted: bool,
     #[serde(default)]
     pub deafened: bool,
+    /// Whether their camera is on; `None` from a hub that does not say.
+    #[serde(default)]
+    pub camera: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -423,6 +426,9 @@ pub enum Event {
         public_key: String,
         muted: bool,
         deafened: bool,
+        /// Whether their camera is on; `None` from a hub that does not say.
+        #[serde(default)]
+        camera: Option<bool>,
     },
     #[serde(rename = "voice_roster_update")]
     VoiceRosterUpdate {
