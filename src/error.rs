@@ -6,7 +6,16 @@
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("hub answered {status}: {body}")]
-    Status { status: u16, body: String },
+    Status {
+        status: u16,
+        body: String,
+        /// The refusal's fixed code (`x-wavvon-error-code`, on a hub with
+        /// `errors.codes`): translate by it, show `body` for one you do not know.
+        code: Option<String>,
+        /// The values the refusal names, in the order its English text has
+        /// them (`x-wavvon-error-args`).
+        args: Vec<String>,
+    },
     /// A definitive refusal from a directory, with the reason it gave.
     #[error("directory answered {status}: {reason}")]
     Directory { status: u16, reason: String },
@@ -34,22 +43,53 @@ pub enum Error {
     Decode(String),
     #[error("the event stream is closed")]
     Closed,
-    /// The peer has published no DH key on this hub, so nothing can be
-    /// encrypted or wrapped to it. Never sent in the clear instead.
-    #[error("{pubkey} has published no DH key on this hub")]
-    RecipientHasNoKey { pubkey: String },
-    /// The peer's DH key differs from the one pinned on first use. Nothing is
-    /// encrypted to it until the program accepts it
-    /// ([`Client::accept_dh_key`](crate::Client::accept_dh_key)).
-    #[error("DH key of {pubkey} changed (pinned {pinned}, hub now has {fetched})")]
-    DhKeyChanged {
-        pubkey: String,
-        pinned: String,
-        fetched: String,
+    /// The peer has no device that can be sealed to (none published, or every
+    /// one left out because its key changed). Never sent in the clear instead.
+    #[error("{pubkey} has no device a message can be sealed to")]
+    RecipientHasNoDevices { pubkey: String },
+    /// A control chain that does not verify, or a record that does not
+    /// extend one.
+    #[error("control chain: {0}")]
+    ControlChain(String),
+    /// A hub served a chain whose head is below the one this program has
+    /// seen: the hub is behind or hiding newer records. Refused.
+    #[error("{} served control sequence {served_sequence} for {identity_id}, below the {pinned_sequence} already seen", hub_url.as_deref().unwrap_or("a hub"))]
+    ControlRollback {
+        identity_id: String,
+        pinned_sequence: u64,
+        served_sequence: u64,
+        hub_url: Option<String>,
     },
-    /// The hub holds a DH record for `pubkey` that `pubkey` did not sign.
-    #[error("DH key record for {pubkey} is not signed by its owner")]
-    DhKeyUnsigned { pubkey: String },
+    /// Two transfers extend the same head of an identity: possible only with
+    /// a stolen controller key. The conversation is blocked until the program
+    /// accepts the head ([`Devices::accept_identity_head`](crate::Devices::accept_identity_head)).
+    #[error("two control records extend the same head of {identity_id}: an identity conflict")]
+    IdentityConflict {
+        identity_id: String,
+        pinned_head: String,
+        fetched_head: String,
+    },
+    /// This device is not the master: only the master signs certs, unlinks,
+    /// the home hub list, the recovery policy, transfers and cancels.
+    #[error("only the master device can {0}")]
+    NotMaster(String),
+    /// The identity has no home hub yet: DMs, linking a device, synced
+    /// preferences and recovery wait for one.
+    #[error("Choose a home hub first: this identity has none")]
+    NoHomeHub,
+    /// A program identity has one device and no recovery.
+    #[error("a program identity has one device and no recovery: it cannot {0}")]
+    ProgramIdentity(String),
+    /// This device was unlinked (for going unused, or retired by another
+    /// device). Its DM key stays until the program calls `Devices::retire`.
+    /// A paired device must then be linked again (`must_relink`); the master
+    /// publishes a new device on its next start.
+    #[error("this device ({device_id}) was unlinked")]
+    DeviceDetached {
+        device_id: String,
+        must_relink: bool,
+        idle_days: Option<u32>,
+    },
     #[error(transparent)]
     Dm(#[from] DmError),
     #[error(transparent)]
@@ -84,10 +124,27 @@ pub enum DmError {
     /// (directly or through a cert that member issued). Not decrypted.
     #[error("envelope is not signed by its sender")]
     NotSignedBySender,
-    /// A ratchet cannot read what it sent itself. Keeping a copy is the
-    /// program's business.
-    #[error("this program sent the message; a ratchet cannot decrypt its own output")]
-    OwnMessage,
+    /// The message has no slot for this device: it was sent before this
+    /// device was linked (the history handed over at pairing has it), or it
+    /// is this device's own and its stored copy is gone.
+    #[error("the message was not sealed to this device")]
+    NotForThisDevice,
+    /// The sending device is not one of its sender's devices.
+    #[error("the sending device is not a known device of its sender")]
+    UnknownDevice,
+    /// The sending device's key changed since it was pinned; left out until
+    /// the program accepts it.
+    #[error("the sending device's key changed since it was pinned")]
+    DeviceBlocked,
+    /// Two transfers of the sender's identity: blocked until accepted.
+    #[error("the sender's identity is in conflict")]
+    IdentityConflict,
+    /// No chain is known for the sender, so its cert cannot be checked.
+    #[error("the sender's control chain is not known")]
+    UnknownChain,
+    /// The device lists kept changing while sending.
+    #[error("the device lists kept changing while sending")]
+    DevicesChanged,
     #[error("malformed envelope: {0}")]
     Malformed(String),
     #[error("decryption failed")]
@@ -96,8 +153,6 @@ pub enum DmError {
     NoPeer,
     #[error("the conversation's other member changed since it was first seen")]
     PeerChanged,
-    #[error("the signing key is not the canonical key and the identity has no subkey cert for it")]
-    NotCanonicalSigner,
     #[error("no ratchet session for this conversation")]
     NoSession,
     #[error("more than 1000 skipped messages")]
@@ -146,8 +201,10 @@ pub enum AuthError {
     BadSeed,
     #[error("the subkey cert names a different device key")]
     CertNotForThisKey,
-    #[error("the subkey cert's master signature does not verify")]
+    #[error("the subkey cert is not signed by its era's controller")]
     CertSignatureInvalid,
+    #[error("the control chain does not verify, or is for another identity")]
+    BadChain,
 }
 
 /// Why a webhook delivery was not accepted.
@@ -175,6 +232,9 @@ pub enum PairingError {
     InvalidCode,
     #[error("expired")]
     Expired,
+    /// The master turned this device down.
+    #[error("refused")]
+    Refused,
     /// No home hub in the offer took the claim.
     #[error("unreachable")]
     Unreachable,
@@ -183,6 +243,43 @@ pub enum PairingError {
     WrongIdentity,
     #[error("timeout")]
     Timeout,
+}
+
+impl Error {
+    /// A refusal that carries no code (built here, or from an older hub).
+    pub(crate) fn status(status: u16, body: String) -> Self {
+        Error::Status {
+            status,
+            body,
+            code: None,
+            args: Vec::new(),
+        }
+    }
+
+    /// A refusal as the hub sent it, with the code and values its headers name.
+    pub(crate) fn refused(status: u16, body: String, headers: &reqwest::header::HeaderMap) -> Self {
+        let (code, args) = refusal_code(headers);
+        Error::Status {
+            status,
+            body,
+            code,
+            args,
+        }
+    }
+}
+
+/// The code and values a hub with `errors.codes` names a refusal by.
+pub(crate) fn refusal_code(headers: &reqwest::header::HeaderMap) -> (Option<String>, Vec<String>) {
+    let code = headers
+        .get("x-wavvon-error-code")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let args = headers
+        .get("x-wavvon-error-args")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| serde_json::from_str::<Vec<String>>(v).ok())
+        .unwrap_or_default();
+    (code, args)
 }
 
 /// Why a `.wavvon-backup` file or an archive did not open.

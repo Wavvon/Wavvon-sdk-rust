@@ -11,6 +11,7 @@ use serde_json::Value;
 
 use crate::client::ok_or_status;
 use crate::error::{Error, Result};
+use crate::identity::unix_now;
 use crate::retry::{classify, may_repeat, RetryPolicy, Verdict};
 
 /// How the session-less calls reach a hub.
@@ -22,7 +23,7 @@ pub struct HubCallOptions {
 }
 
 impl HubCallOptions {
-    fn client(&self) -> Result<reqwest::Client> {
+    pub(crate) fn client(&self) -> Result<reqwest::Client> {
         match &self.http {
             Some(http) => Ok(http.clone()),
             None => reqwest::Client::builder()
@@ -119,6 +120,14 @@ pub(crate) async fn hub_json<T: DeserializeOwned>(
         .json()
         .await
         .map_err(|e| Error::Decode(e.to_string()))
+}
+
+/// The hub's clock, unix seconds, from `GET /info`: what to sign with wherever
+/// the hub compares the signed time with its own, as this device's clock may be
+/// off. A hub too old to say it leaves only the device's clock.
+pub(crate) async fn hub_now(hub: &str, opts: &HubCallOptions) -> Result<u64> {
+    let info: Value = hub_json(hub, Method::GET, "/info", None, opts).await?;
+    Ok(info["now"].as_u64().unwrap_or_else(unix_now))
 }
 
 /// A hub's REST routes with no session: what anyone may read (`/info`,

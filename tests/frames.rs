@@ -69,8 +69,12 @@ fn fixtures() -> Vec<(Value, &'static str)> {
             "Typing",
         ),
         (
-            json!({"type":"dm","conversation_id":"c","sender":PK,"sender_name":null,"content":"[encrypted]","timestamp":4}),
+            json!({"type":"dm","conversation_id":"c","message_id":"m","sender":PK,"sender_name":null,"content":"[encrypted]","timestamp":4}),
             "Dm",
+        ),
+        (
+            json!({"type":"dm_delivery_failed","conversation_id":"c","message_id":"m"}),
+            "DmDeliveryFailed",
         ),
         (
             json!({"type":"dm_typing","conversation_id":"c","sender":PK,"sender_name":"Ann","typing":false}),
@@ -81,8 +85,20 @@ fn fixtures() -> Vec<(Value, &'static str)> {
             "DmMemberChanged",
         ),
         (
+            json!({"type":"channel_members_changed","channel_id":CH}),
+            "ChannelMembersChanged",
+        ),
+        (
+            json!({"type":"channel_resync","channel_id":CH}),
+            "ChannelResync",
+        ),
+        (
             json!({"type":"forum_event","channel_id":CH,"event":{"type":"post_created","post_id":"p"}}),
             "ForumEvent",
+        ),
+        (
+            json!({"type":"poll_deleted","channel_id":CH,"poll_id":"p"}),
+            "PollDeleted",
         ),
         (
             json!({"type":"poll_vote_updated","channel_id":CH,"poll_id":"p","totals":{"a":2,"b":0}}),
@@ -165,12 +181,32 @@ fn fixtures() -> Vec<(Value, &'static str)> {
             "VoiceRtcAnswer",
         ),
         (
-            json!({"type":"voice_key_received","channel_id":CH,"from_sender_id":2,"from_pubkey":PK,"ciphertext_hex":"00","nonce_hex":"11"}),
+            json!({"type":"voice_key_received","channel_id":CH,"from_sender_id":2,"from_pubkey":PK,"sender_device_id":"aa","recipient_device_id":"bb","ciphertext_hex":"00","nonce_hex":"11"}),
             "VoiceKeyReceived",
         ),
         (
-            json!({"type":"voice_key_request","channel_id":CH,"new_sender_id":4,"new_pubkey":PK}),
+            json!({"type":"voice_key_request","channel_id":CH,"new_sender_id":4,"new_pubkey":PK,"new_device_id":"aa"}),
             "VoiceKeyRequest",
+        ),
+        (
+            json!({"type":"dm_devices_changed","master":PK}),
+            "DmDevicesChanged",
+        ),
+        (
+            json!({"type":"identity_control_changed","identity_id":PK,"sequence":2}),
+            "IdentityControlChanged",
+        ),
+        (
+            json!({"type":"identity_recovery_requested","identity_id":PK,"request_id":"r","request_hash":"aa","running_hub":"https://h","device_label":"phone","opened_at":1,"wait_ends_at":99}),
+            "IdentityRecoveryRequested",
+        ),
+        (
+            json!({"type":"recovery_approval_requested","friend_id":PK,"identity_id":PK,"request_id":"r","request_hash":"aa","factor_id":"f","salt":"bb","running_hub_url":"https://h","device_label":"phone","opened_at":1}),
+            "RecoveryApprovalRequested",
+        ),
+        (
+            json!({"type":"recovery_admin_decision_needed","identity_id":PK,"request_id":"r","request_hash":"aa","factor_id":"admin-1","device_label":"phone","opened_at":1}),
+            "RecoveryAdminDecisionNeeded",
         ),
         (
             json!({"type":"voice_move","target_channel_id":"t","target_channel_name":"Lounge","source_channel_id":null,"event_id":null,"auto":false}),
@@ -211,6 +247,10 @@ fn fixtures() -> Vec<(Value, &'static str)> {
         (
             json!({"type":"video_participants","channel_id":CH,"pubkeys":[PK]}),
             "VideoParticipants",
+        ),
+        (
+            json!({"type":"video_request_in","channel_id":CH,"from_pubkey":PK,"to_pubkey":"b","watch":true}),
+            "VideoRequestIn",
         ),
         (
             json!({"type":"video_offer_in","channel_id":CH,"from_pubkey":PK,"to_pubkey":"b","sdp":"s"}),
@@ -282,7 +322,7 @@ fn fixtures() -> Vec<(Value, &'static str)> {
 #[test]
 fn every_frame_decodes_to_its_own_variant() {
     let all = fixtures();
-    assert!(all.len() >= 66, "one fixture per frame type");
+    assert!(all.len() >= 70, "one fixture per frame type");
     let mut types = std::collections::BTreeSet::new();
     for (frame, variant) in all {
         types.insert(frame["type"].as_str().unwrap().to_string());
@@ -295,7 +335,7 @@ fn every_frame_decodes_to_its_own_variant() {
             "{frame} decoded as {dbg}, wanted {variant}"
         );
     }
-    assert_eq!(types.len(), 66);
+    assert_eq!(types.len(), 76);
 }
 
 #[test]
@@ -327,6 +367,28 @@ fn optional_fields_may_be_absent_or_null() {
         json!({"type":"webhook_disabled","webhook_id":"w","reason":"r","last_error":"boom"}),
     );
     assert!(matches!(ev, Event::WebhookDisabled { last_error: Some(e), .. } if e == "boom"));
+}
+
+#[test]
+fn member_updated_tells_a_crest_taken_off_from_a_hub_that_never_sends_one() {
+    let base = json!({"type":"member_updated","public_key":PK,"display_name":"A","avatar":null});
+    let ev = Event::from_value(base.clone());
+    assert!(matches!(ev, Event::MemberUpdated { crest: None, .. }));
+    let mut off = base.clone();
+    off["crest"] = Value::Null;
+    assert!(matches!(
+        Event::from_value(off),
+        Event::MemberUpdated {
+            crest: Some(None),
+            ..
+        }
+    ));
+    let mut worn = base;
+    worn["crest"] = json!({"hub_url":"https://a.example","hub_name":"A","level":0,"level_name":"Member","kind":"editor","text":"ORB9","colors":[],"verified":true});
+    assert!(matches!(
+        Event::from_value(worn),
+        Event::MemberUpdated { crest: Some(Some(c)), .. } if c.text.as_deref() == Some("ORB9")
+    ));
 }
 
 #[test]
@@ -470,7 +532,11 @@ fn client_messages_serialize_as_the_hub_reads_them() {
             json!({"type":"mini_app_message","app_id":"a","channel_id":"c","payload":"{}","to_pubkey":"p"}),
         ),
         (
-            ClientMessage::VoiceJoin { channel_id: s("c") },
+            ClientMessage::VoiceJoin {
+                channel_id: s("c"),
+                device_record: None,
+                device_chain: None,
+            },
             json!({"type":"voice_join","channel_id":"c"}),
         ),
         (
@@ -509,11 +575,12 @@ fn client_messages_serialize_as_the_hub_reads_them() {
                 channel_id: s("c"),
                 bundles: vec![wavvon_sdk::events::VoiceKeyBundle {
                     recipient_pubkey: s("r"),
+                    recipient_device_id: s("d"),
                     ciphertext_hex: s("00"),
                     nonce_hex: s("11"),
                 }],
             },
-            json!({"type":"voice_key_offer","channel_id":"c","bundles":[{"recipient_pubkey":"r","ciphertext_hex":"00","nonce_hex":"11"}]}),
+            json!({"type":"voice_key_offer","channel_id":"c","bundles":[{"recipient_pubkey":"r","recipient_device_id":"d","ciphertext_hex":"00","nonce_hex":"11"}]}),
         ),
         (
             ClientMessage::VoiceWhisperStart {

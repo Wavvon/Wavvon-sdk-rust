@@ -18,6 +18,7 @@ use crate::connection_stats::RttStats;
 use crate::error::{AuthError, Error, Result};
 use crate::events::{ChatMessage, ClientMessage, Event, HubEvent};
 use crate::generated;
+use crate::identity::unix_now;
 use crate::pager::pager;
 use crate::pow::SecurityProof;
 use crate::retry::{classify, may_repeat, RetryPolicy, Verdict};
@@ -63,9 +64,12 @@ pub struct ConnectOptions {
     /// The HTTP client to use, so a program keeps its own proxy, roots or timeouts.
     pub http: Option<reqwest::Client>,
     pub retry: RetryPolicy,
-    /// Where DH pins and DM ratchet sessions live. In memory
-    /// when unset, so a restart forgets them (see [`StateStore`]).
+    /// Where this install's device DM key, the identity and device pins, the
+    /// DM ratchet sessions and read plaintext live. In memory when unset, so
+    /// the program is a new device on every start (see [`StateStore`]).
     pub store: Option<Arc<dyn StateStore>>,
+    /// This device's name ([`crate::Devices`]).
+    pub device: crate::device_keys::DeviceOptions,
 }
 
 /// What a certification provider is told about the login it gathers for.
@@ -73,8 +77,8 @@ pub struct ConnectOptions {
 pub struct CertificationContext {
     /// The key `/auth/verify` presents: the device key for a paired device.
     pub public_key: String,
-    /// The master a paired device belongs to, else the key itself. Certificates are issued to it.
-    pub master_public_key: String,
+    /// The identity a device belongs to, else the key itself. Certificates are issued to it.
+    pub identity_id: String,
     /// The origin the login goes to (the hub, or its farm).
     pub auth_url: String,
 }
@@ -217,6 +221,7 @@ struct Inner {
     reauth: Mutex<Option<Refusal>>,
     state: watch::Sender<ConnectionState>,
     pub(crate) store: Arc<dyn StateStore>,
+    device: crate::device_keys::DeviceOptions,
 }
 
 /// How long a refused login stands for the requests that come after it.
@@ -231,14 +236,19 @@ struct Refusal {
 }
 
 enum RefusedWith {
-    Status(u16, String),
+    Status(u16, String, Option<String>, Vec<String>),
     Auth(AuthError),
 }
 
 impl Refusal {
     fn of(error: &Error) -> Option<Self> {
         let why = match error {
-            Error::Status { status, body } => RefusedWith::Status(*status, body.clone()),
+            Error::Status {
+                status,
+                body,
+                code,
+                args,
+            } => RefusedWith::Status(*status, body.clone(), code.clone(), args.clone()),
             Error::Auth(e) => RefusedWith::Auth(e.clone()),
             _ => return None,
         };
@@ -250,9 +260,11 @@ impl Refusal {
 
     fn error(&self) -> Error {
         match &self.why {
-            RefusedWith::Status(status, body) => Error::Status {
+            RefusedWith::Status(status, body, code, args) => Error::Status {
                 status: *status,
                 body: body.clone(),
+                code: code.clone(),
+                args: args.clone(),
             },
             RefusedWith::Auth(e) => Error::Auth(e.clone()),
         }
@@ -326,6 +338,7 @@ impl Client {
                 info: RwLock::new((String::new(), Capabilities::default())),
                 reauth: Mutex::new(None),
                 state,
+                device: opts.device,
                 store: opts
                     .store
                     .unwrap_or_else(|| Arc::new(MemoryStore::default())),
@@ -341,7 +354,8 @@ impl Client {
         Ok(client)
     }
 
-    pub(crate) fn identity(&self) -> &Identity {
+    /// The identity this client logs in with.
+    pub fn identity(&self) -> &Identity {
         &self.inner.identity
     }
 
@@ -349,7 +363,10 @@ impl Client {
         self.inner.store.as_ref()
     }
 
-    #[cfg(feature = "voice")]
+    pub(crate) fn device_options(&self) -> &crate::device_keys::DeviceOptions {
+        &self.inner.device
+    }
+
     pub(crate) fn http_client(&self) -> reqwest::Client {
         self.inner.http.clone()
     }
@@ -367,8 +384,8 @@ impl Client {
         self.inner.identity.public_key_hex()
     }
 
-    /// The identity the hub attributes this session to: for a paired device the
-    /// master's key, not `public_key()`. `None` only if no session exists.
+    /// The identity the hub attributes this session to: for a device of a controlled
+    /// identity the identity id, not `public_key()`. `None` only if no session exists.
     pub fn canonical_pubkey(&self) -> Option<String> {
         self.session().map(|s| s.canonical_pubkey)
     }
@@ -404,6 +421,13 @@ impl Client {
     /// `Err(UnsupportedByHub)` unless `/info` listed exactly this string.
     pub fn require(&self, capability: &str) -> Result<()> {
         self.capabilities().require(capability)
+    }
+
+    /// The hub's clock, unix seconds, read now; this device's when the hub is
+    /// too old to say it.
+    pub(crate) async fn hub_now(&self) -> Result<u64> {
+        let info: Value = self.json(Method::GET, "/info", &[], None, false).await?;
+        Ok(info["now"].as_u64().unwrap_or_else(unix_now))
     }
 
     pub async fn refresh_info(&self) -> Result<()> {
@@ -528,14 +552,14 @@ impl Client {
             .await;
         let raw = sink.lock().unwrap_or_else(|e| e.into_inner()).take();
         match (typed, raw) {
-            (Ok(_) | Err(Error::Decode(_)), Some((status, body))) => {
+            (Ok(_) | Err(Error::Decode(_)), Some((status, body, _))) => {
                 Ok(HubResponse { status, body })
             }
             (Ok(_), None) => Ok(HubResponse {
                 status: 204,
                 body: Vec::new(),
             }),
-            (Err(Error::Status { status, body }), _) => Ok(HubResponse {
+            (Err(Error::Status { status, body, .. }), _) => Ok(HubResponse {
                 status,
                 body: body.into_bytes(),
             }),
@@ -796,10 +820,8 @@ impl Client {
                 .execute_at(auth_base, Method::GET, path, &[], Body::None, Auth::None)
                 .await?;
             if !resp.status().is_success() {
-                last = Error::Status {
-                    status: resp.status().as_u16(),
-                    body: resp.text().await.unwrap_or_default(),
-                };
+                let (status, headers) = (resp.status().as_u16(), resp.headers().clone());
+                last = Error::refused(status, resp.text().await.unwrap_or_default(), &headers);
                 continue;
             }
             #[derive(Deserialize)]
@@ -834,12 +856,13 @@ impl Client {
             return Ok(());
         }
         let status = probe.status().as_u16();
+        let headers = probe.headers().clone();
         let body = probe.text().await.unwrap_or_default();
         if !(status == 403 && body.to_lowercase().contains("requires an invite code")) {
             return Ok(());
         }
         let Some(code) = &self.inner.invite_code else {
-            return Err(Error::Status { status, body });
+            return Err(Error::refused(status, body, &headers));
         };
         let resp = self
             .execute_at(
@@ -865,7 +888,7 @@ impl Client {
             certifications.extend(
                 (provider.0)(CertificationContext {
                     public_key: pubkey.clone(),
-                    master_public_key: identity.master_public_key_hex(),
+                    identity_id: identity.identity_id(),
                     auth_url: auth_base.clone(),
                 })
                 .await,
@@ -911,7 +934,11 @@ impl Client {
                 body["security_level"] = json!(p.level);
             }
             if let Some(cert) = identity.subkey_cert() {
-                body["subkey_cert"] = to_value(cert)?;
+                body["subkey_cert"] = to_value(&cert)?;
+                let chain = identity.control_chain();
+                if !chain.is_empty() {
+                    body["control_chain"] = to_value(&chain)?;
+                }
             }
             if let Some(t) = &self.inner.challenge_token {
                 body["challenge_token"] = json!(t);
@@ -1371,10 +1398,12 @@ pub(crate) async fn ok_or_status(resp: reqwest::Response) -> Result<reqwest::Res
         return Ok(resp);
     }
     let status = resp.status().as_u16();
-    Err(Error::Status {
+    let headers = resp.headers().clone();
+    Err(Error::refused(
         status,
-        body: resp.text().await.unwrap_or_default(),
-    })
+        resp.text().await.unwrap_or_default(),
+        &headers,
+    ))
 }
 
 /// A request body. A raw one is held in memory, so it can be sent again.
@@ -1431,10 +1460,7 @@ impl HubResponse {
     /// Decodes the body; a non-2xx status is `Error::Status` instead.
     pub fn json<T: DeserializeOwned>(&self) -> Result<T> {
         if !self.is_success() {
-            return Err(Error::Status {
-                status: self.status,
-                body: self.text(),
-            });
+            return Err(Error::status(self.status, self.text()));
         }
         serde_json::from_slice(&self.body).map_err(|e| Error::Decode(e.to_string()))
     }
@@ -1460,10 +1486,10 @@ where
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .take()
-        .filter(|(status, _)| (200..300).contains(status));
+        .filter(|(status, _, _)| (200..300).contains(status));
     match (typed, raw) {
-        (Ok(_) | Err(Error::Decode(_)), Some((_, body))) if body.is_empty() => Ok(Value::Null),
-        (Ok(_) | Err(Error::Decode(_)), Some((_, body))) => {
+        (Ok(_) | Err(Error::Decode(_)), Some((_, body, _))) if body.is_empty() => Ok(Value::Null),
+        (Ok(_) | Err(Error::Decode(_)), Some((_, body, _))) => {
             serde_json::from_slice(&body).map_err(|e| Error::Decode(e.to_string()))
         }
         (Ok(_), None) => Ok(Value::Null),
@@ -1501,24 +1527,32 @@ where
             raw.lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .as_ref()
-                .filter(|(s, _)| *s == status)
-                .map(|(_, body)| String::from_utf8_lossy(body).into_owned())
+                .filter(|(s, _, _)| *s == status)
+                .map(|(_, body, named)| (String::from_utf8_lossy(body).into_owned(), named.clone()))
         };
         let repeat =
             |status: Option<u16>| method.as_ref().is_none_or(|m| may_repeat(m, "", status));
-        let (status, detail) = match outcome {
+        let (status, detail, (code, args)) = match outcome {
             Ok(v) => return Ok(v),
             Err(generated::Error::ErrorResponse(rv)) => {
                 let status = rv.status().as_u16();
-                let detail = raw_body(status).unwrap_or_else(|| format!("{:?}", rv.into_inner()));
-                (status, detail)
+                let named = crate::error::refusal_code(rv.headers());
+                match raw_body(status) {
+                    Some((detail, named)) => (status, detail, named),
+                    None => (status, format!("{:?}", rv.into_inner()), named),
+                }
             }
             Err(generated::Error::UnexpectedResponse(resp)) => {
                 let status = resp.status();
                 if status.is_success() {
                     return Err(Error::Decode(format!("unexpected success status {status}")));
                 }
-                (status.as_u16(), resp.text().await.unwrap_or_default())
+                let named = crate::error::refusal_code(resp.headers());
+                (
+                    status.as_u16(),
+                    resp.text().await.unwrap_or_default(),
+                    named,
+                )
             }
             Err(generated::Error::InvalidRequest(m) | generated::Error::Custom(m)) => {
                 return Err(Error::Request(m))
@@ -1552,6 +1586,8 @@ where
                 return Err(Error::Status {
                     status,
                     body: detail,
+                    code,
+                    args,
                 })
             }
             Verdict::Reauth if !reauthed && session.is_some() => {
@@ -1564,6 +1600,8 @@ where
                 return Err(Error::Status {
                     status,
                     body: detail,
+                    code,
+                    args,
                 })
             }
             Verdict::Retry => {

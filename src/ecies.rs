@@ -31,9 +31,3 @@ pub fn wrap_blob_key_with(
 pub fn unwrap_blob_key(wrapped_hex: &str, recipient_seed: &[u8; 32]) -> Result<[u8; 32]> {
     wavvon_identity::unwrap_blob_key(wrapped_hex, recipient_seed).map_err(crypto)
 }
-
-/// The paired device's side of `wrapped_dh_seed_hex`: the canonical identity's
-/// X25519 DH scalar, ready for [`Identity::device`](crate::Identity::device).
-pub fn unwrap_dh_scalar(wrapped_hex: &str, device_seed: &[u8; 32]) -> Result<[u8; 32]> {
-    unwrap_blob_key(wrapped_hex, device_seed)
-}

@@ -17,6 +17,10 @@ impl Session {
     }
 }
 
+/// An answer as the hub sent it: status, body and the refusal code and
+/// values its headers named.
+pub(crate) type RawAnswer = (u16, Vec<u8>, (Option<String>, Vec<String>));
+
 tokio::task_local! {
     /// Set by [`Client::call`](crate::Client::call) around one attempt so the
     /// pre-hook can tell it which method the generated request used.
@@ -64,7 +68,7 @@ tokio::task_local! {
     /// Set around each attempt of a generated call: the answer's status and
     /// body as the hub sent them, for `call_json` and for the words of a
     /// refusal the spec declares (which the generated code parses away).
-    pub(crate) static RAW_ANSWER: std::sync::Arc<std::sync::Mutex<Option<(u16, Vec<u8>)>>>;
+    pub(crate) static RAW_ANSWER: std::sync::Arc<std::sync::Mutex<Option<RawAnswer>>>;
 }
 
 impl progenitor_client::ClientHooks<Session> for crate::generated::Client {
@@ -84,7 +88,11 @@ impl progenitor_client::ClientHooks<Session> for crate::generated::Client {
         let version = resp.version();
         let headers = resp.headers().clone();
         let body = resp.bytes().await?;
-        *sink.lock().unwrap_or_else(|e| e.into_inner()) = Some((status.as_u16(), body.to_vec()));
+        *sink.lock().unwrap_or_else(|e| e.into_inner()) = Some((
+            status.as_u16(),
+            body.to_vec(),
+            crate::error::refusal_code(&headers),
+        ));
         let mut rebuilt = http::Response::new(body);
         *rebuilt.status_mut() = status;
         *rebuilt.version_mut() = version;

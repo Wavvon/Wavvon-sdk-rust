@@ -33,19 +33,14 @@ pub struct KdfParams {
     pub p: u32,
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupAccount {
     pub label: String,
-    /// The identity's 32-byte seed, hex.
-    pub secret_key_hex: String,
-}
-
-impl std::fmt::Debug for BackupAccount {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("BackupAccount")
-            .field("label", &self.label)
-            .finish_non_exhaustive()
-    }
+    /// The identity id.
+    pub identity_id: String,
+    /// The home hubs the user chose, by URL: where a recovery starts. Under
+    /// identity control the file restores no key.
+    pub home_hubs: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,7 +157,7 @@ pub fn decrypt_backup(
     let ciphertext = B64.decode(&env.ciphertext).map_err(unsupported)?;
     let key = derive_key(passphrase, &salt, env.kdf_params)?;
     let plain = open(&key, &nonce, &ciphertext)?;
-    serde_json::from_slice(&plain).map_err(|_| BackupError::DecryptFailed)
+    serde_json::from_slice(&plain).map_err(|_| BackupError::UnsupportedBackupFormat)
 }
 
 /// `wavvon-<label slug>-<YYYY-MM-DD>.wavvon-backup`. `date` is `YYYY-MM-DD`.
@@ -201,12 +196,13 @@ mod tests {
     const SALT: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
     const NONCE: [u8; 12] = [16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27];
     const PASSPHRASE: &str = "correct horse battery staple";
-    const CIPHERTEXT: &str = "Z09hWEMqmbrPQD9lNMlEFy9pan5hNuegXFeJ2AmOE+YR2F/ghRqpwup+yNHFfVh55NxxC3ebPnQ2udg+wbHqgkRmRr6FmmMZgpUCPpSHuiKQrKd5/zyTgWWpW95UD0UnvH1etfgvvKBnKdO/ADl+5gsyBEb8Upi1FTwHnw==";
+    const CIPHERTEXT: &str = "Z09hWEMqmbrPQD9lNMlEFy9pan5hNuegXE2I3hWfDs0D4k/bz0XzgeE9mIGVLQgptIwhWyfLbiRm6YhukeG60hQ2Fu7VyjNJ0sVSbsTX6nLA/Pcpr2zD0TX5C44EXxV37C0O5ah/7LMqOpmtbLusfPBPFiRNHqV6kFbJW/hUjo1K30kslipvTT3VwIBFmh33de6A1ZuSgcy+9mtoOQ==";
 
     fn account() -> BackupAccount {
         BackupAccount {
             label: "test-account".into(),
-            secret_key_hex: "a1".repeat(32),
+            identity_id: "a1".repeat(32),
+            home_hubs: vec!["https://hub.example".into()],
         }
     }
 
@@ -284,7 +280,7 @@ mod tests {
     }
 
     #[test]
-    fn the_debug_form_hides_the_seed() {
-        assert!(!format!("{:?}", account()).contains("a1a1"));
+    fn the_debug_form_names_the_account() {
+        assert!(format!("{:?}", account()).contains("test-account"));
     }
 }

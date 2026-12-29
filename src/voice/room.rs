@@ -166,14 +166,25 @@ impl Client {
     /// hub re-checks it and admits a voice-only visitor session, on a client
     /// of its own. Needs `voice.alliance` on both hubs, checked before
     /// anything is signed for the owner. The returned [`Voice`] talks to the
-    /// owning hub: its floor and pin calls and its DH key lookups go there
-    /// too, and the DH pins are shared with this client.
+    /// owning hub: its floor and pin calls go there; the device key and its
+    /// pins are this client's, published on the home hubs, not the owner.
     pub async fn join_alliance_voice_with(
         &self,
         alliance_id: &str,
         channel_id: &str,
         opts: VoiceOptions,
     ) -> Result<Voice> {
+        let visitor = self.visit_alliance_room(alliance_id, channel_id).await?;
+        // The visitor shares this client's store, so it joins with this
+        // record and publishes nothing on the owning hub. No home hub is
+        // needed: the record travels inline.
+        self.devices().voice_record().await?;
+        visitor.join_voice_with(channel_id, opts).await
+    }
+
+    /// A session with the hub that owns an ally's voice room, for that room
+    /// only, without joining it: its events carry the room's screen shares.
+    pub async fn visit_alliance_room(&self, alliance_id: &str, channel_id: &str) -> Result<Client> {
         self.require("voice.alliance")?;
         let minted: Minted = self
             .json(
@@ -192,9 +203,9 @@ impl Client {
         ) else {
             return Err(Error::Decode("voice-grant answered without a grant".into()));
         };
-        let visitor = Client::connect_requiring(
+        Client::connect_requiring(
             &owner_url,
-            self.identity().duplicate(),
+            self.identity().clone(),
             ConnectOptions {
                 alliance_voice_grant: Some(grant),
                 hub_public_key: minted.owner_hub_pubkey,
@@ -206,7 +217,6 @@ impl Client {
             },
             Some("voice.alliance"),
         )
-        .await?;
-        visitor.join_voice_with(channel_id, opts).await
+        .await
     }
 }

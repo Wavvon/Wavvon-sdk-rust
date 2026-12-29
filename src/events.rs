@@ -85,12 +85,23 @@ pub struct ChatMessage {
     pub masquerade: Option<Value>,
     #[serde(default)]
     pub sticker: Option<Value>,
+    /// The poll this message is the card of.
+    #[serde(default)]
+    pub poll_id: Option<String>,
 }
 
 /// One voice participant as the hub lists them.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct VoiceParticipantInfo {
     pub public_key: String,
+    /// The device this participant joined with: voice keys are wrapped to its
+    /// key. Absent for a keyless join (nothing is wrapped to it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_record: Option<wavvon_identity::DeviceKeyRecord>,
+    /// The control chain presented with `device_record`; peers check the
+    /// record against it and their pin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_chain: Option<Vec<wavvon_identity::ControlRecord>>,
     #[serde(default)]
     pub display_name: Option<String>,
     #[serde(default)]
@@ -103,6 +114,9 @@ pub struct VoiceParticipantInfo {
     pub muted: bool,
     #[serde(default)]
     pub deafened: bool,
+    /// Whether their camera is on; `None` from a hub that does not say.
+    #[serde(default)]
+    pub camera: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -111,6 +125,10 @@ pub struct VoiceRosterEntry {
     pub public_key: String,
     #[serde(default)]
     pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_record: Option<wavvon_identity::DeviceKeyRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_chain: Option<Vec<wavvon_identity::ControlRecord>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -213,11 +231,21 @@ pub enum Event {
     #[serde(rename = "dm")]
     Dm {
         conversation_id: String,
+        /// `None` from a hub before 0.13.
+        #[serde(default)]
+        message_id: Option<String>,
         sender: String,
         #[serde(default)]
         sender_name: Option<String>,
         content: String,
         timestamp: i64,
+    },
+    /// No home hub of the recipient took a DM of yours, after about 35 minutes
+    /// of tries.
+    #[serde(rename = "dm_delivery_failed")]
+    DmDeliveryFailed {
+        conversation_id: String,
+        message_id: String,
     },
     #[serde(rename = "dm_typing")]
     DmTyping {
@@ -227,6 +255,57 @@ pub enum Event {
         sender_name: Option<String>,
         typing: bool,
     },
+    /// A device of an identity was added, retired or detached: its list is
+    /// fetched again ([`Devices::handle_event`](crate::Devices::handle_event)).
+    /// `master` is the identity id (the hub keeps the old field name).
+    #[serde(rename = "dm_devices_changed")]
+    DmDevicesChanged { master: String },
+    /// The identity's control chain moved (a transfer, a recovery or a new
+    /// controller): re-read it from the home hubs
+    /// ([`refresh_control`](crate::refresh_control)). Sent to the identity's
+    /// own sessions.
+    #[serde(rename = "identity_control_changed")]
+    IdentityControlChanged { identity_id: String, sequence: u64 },
+    /// A recovery request exists for this identity: the master shows Cancel, a
+    /// linked device shows the request and who can cancel it.
+    #[serde(rename = "identity_recovery_requested")]
+    IdentityRecoveryRequested {
+        identity_id: String,
+        request_id: String,
+        request_hash: String,
+        running_hub: String,
+        device_label: String,
+        opened_at: u64,
+        #[serde(default)]
+        wait_ends_at: Option<u64>,
+    },
+    /// A recovery names this hub's admin as a guardian and waits for a
+    /// decision; sent to every member holding `identity.recovery.approve`.
+    /// A hint: the queue is [`list_admin_recovery_requests`](crate::recovery::list_admin_recovery_requests).
+    #[serde(rename = "recovery_admin_decision_needed")]
+    RecoveryAdminDecisionNeeded {
+        identity_id: String,
+        request_id: String,
+        request_hash: String,
+        factor_id: String,
+        device_label: String,
+        opened_at: u64,
+    },
+    /// This member is a recovery guardian of `identity_id` and a request needs
+    /// their approval. A hint: fetch the request from the running hub first
+    /// ([`approve_as_friend`](crate::recovery::approve_as_friend)).
+    #[serde(rename = "recovery_approval_requested")]
+    RecoveryApprovalRequested {
+        friend_id: String,
+        identity_id: String,
+        request_id: String,
+        request_hash: String,
+        factor_id: String,
+        salt: String,
+        running_hub_url: String,
+        device_label: String,
+        opened_at: u64,
+    },
     #[serde(rename = "dm_member_changed")]
     DmMemberChanged {
         conversation_id: String,
@@ -235,9 +314,18 @@ pub enum Event {
         #[serde(default)]
         removed: Vec<String>,
     },
+    /// Who can read the channel, or how they look, changed.
+    #[serde(rename = "channel_members_changed")]
+    ChannelMembersChanged { channel_id: String },
+    /// Events of an ally's channel were missed: read it again.
+    #[serde(rename = "channel_resync")]
+    ChannelResync { channel_id: String },
     /// A forum post or reply; `event` carries the typed payload as JSON.
     #[serde(rename = "forum_event")]
     ForumEvent { channel_id: String, event: Value },
+    /// The card message stays, with no poll to show.
+    #[serde(rename = "poll_deleted")]
+    PollDeleted { channel_id: String, poll_id: String },
     #[serde(rename = "poll_vote_updated")]
     PollVoteUpdated {
         channel_id: String,
@@ -256,7 +344,12 @@ pub enum Event {
     #[serde(rename = "member_online")]
     MemberOnline { public_key: String },
     #[serde(rename = "member_offline")]
-    MemberOffline { public_key: String },
+    MemberOffline {
+        public_key: String,
+        /// No longer a member: they left, or were kicked or banned.
+        #[serde(default)]
+        left: bool,
+    },
     #[serde(rename = "member_updated")]
     MemberUpdated {
         public_key: String,
@@ -266,6 +359,10 @@ pub enum Event {
         avatar: Option<String>,
         #[serde(default)]
         name_color: Option<String>,
+        /// The worn crest: `None` from a hub that does not send it (leave
+        /// the crest as it was), `Some(None)` when the member took it off.
+        #[serde(default, with = "crate::double_option")]
+        crest: Option<Option<Box<crate::generated::types::WornCrest>>>,
     },
     /// `status` is `None` for plain online.
     #[serde(rename = "member_status")]
@@ -329,6 +426,9 @@ pub enum Event {
         public_key: String,
         muted: bool,
         deafened: bool,
+        /// Whether their camera is on; `None` from a hub that does not say.
+        #[serde(default)]
+        camera: Option<bool>,
     },
     #[serde(rename = "voice_roster_update")]
     VoiceRosterUpdate {
@@ -360,6 +460,12 @@ pub enum Event {
         channel_id: String,
         from_sender_id: u16,
         from_pubkey: String,
+        /// The device that wrapped it.
+        #[serde(default)]
+        sender_device_id: String,
+        /// The device it is wrapped to: anything but this one's is not ours.
+        #[serde(default)]
+        recipient_device_id: String,
         ciphertext_hex: String,
         nonce_hex: String,
     },
@@ -368,6 +474,9 @@ pub enum Event {
         channel_id: String,
         new_sender_id: u16,
         new_pubkey: String,
+        /// The device the newcomer joined with.
+        #[serde(default)]
+        new_device_id: Option<String>,
     },
     /// A moderator or the AFK sweep (`auto`) asks this member to move; the hub
     /// moves no one.
@@ -415,6 +524,14 @@ pub enum Event {
     VideoParticipants {
         channel_id: String,
         pubkeys: Vec<String>,
+    },
+    /// Someone opened (or closed) this program's camera.
+    #[serde(rename = "video_request_in")]
+    VideoRequestIn {
+        channel_id: String,
+        from_pubkey: String,
+        to_pubkey: String,
+        watch: bool,
     },
     #[serde(rename = "video_offer_in")]
     VideoOfferIn {
@@ -555,6 +672,7 @@ impl Event {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct VoiceKeyBundle {
     pub recipient_pubkey: String,
+    pub recipient_device_id: String,
     pub ciphertext_hex: String,
     pub nonce_hex: String,
 }
@@ -623,7 +741,14 @@ pub enum ClientMessage {
         to_pubkey: Option<String>,
     },
     #[serde(rename = "voice_join")]
-    VoiceJoin { channel_id: String },
+    VoiceJoin {
+        channel_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        device_record: Option<wavvon_identity::DeviceKeyRecord>,
+        /// The control chain the record verifies under.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        device_chain: Option<Vec<wavvon_identity::ControlRecord>>,
+    },
     #[serde(rename = "voice_leave")]
     VoiceLeave { channel_id: String },
     #[serde(rename = "voice_watch")]
@@ -677,6 +802,12 @@ pub enum ClientMessage {
     VideoEnable { channel_id: String },
     #[serde(rename = "video_disable")]
     VideoDisable { channel_id: String },
+    #[serde(rename = "video_request")]
+    VideoRequest {
+        channel_id: String,
+        to_pubkey: String,
+        watch: bool,
+    },
     #[serde(rename = "video_offer")]
     VideoOffer {
         channel_id: String,

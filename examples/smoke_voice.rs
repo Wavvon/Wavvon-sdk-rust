@@ -12,9 +12,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rand::RngExt;
+use wavvon_sdk::home_hub::publish_home_hubs;
 use wavvon_sdk::voice::{Voice, VoiceEvent};
-use wavvon_sdk::{Client, ConnectOptions, Identity};
+use wavvon_sdk::{Client, ConnectOptions, CreateIdentityOptions, HubCallOptions, Identity};
 
 type Out = Result<(), Box<dyn std::error::Error>>;
 
@@ -94,10 +94,17 @@ fn tone(voice: Voice, frames: usize) -> tokio::task::JoinHandle<Result<(), wavvo
     })
 }
 
-async fn join(hub: &str, owner: &Client) -> Result<Client, Box<dyn std::error::Error>> {
-    let mut seed = [0u8; 32];
-    rand::rng().fill(&mut seed);
-    let identity = Identity::from_seed(seed);
+/// A fresh identity admitted by an invite. With `home_hub` it names this hub
+/// as its home hub first; voice needs none, so one peer joins without.
+async fn join(
+    hub: &str,
+    owner: &Client,
+    home_hub: bool,
+) -> Result<Client, Box<dyn std::error::Error>> {
+    let identity = Identity::create(CreateIdentityOptions {
+        device_label: "smoke".into(),
+        ..Default::default()
+    })?;
     let pubkey = identity.public_key_hex();
     let invite = owner
         .call(|api| {
@@ -115,36 +122,48 @@ async fn join(hub: &str, owner: &Client) -> Result<Client, Box<dyn std::error::E
         invite_code: Some(invite.code),
         ..Default::default()
     };
-    Ok(Client::connect(hub, identity, opts).await?)
+    let client = Client::connect(hub, identity.clone(), opts).await?;
+    if home_hub {
+        publish_home_hubs(
+            &identity,
+            &[hub.to_string()],
+            &[],
+            &HubCallOptions::default(),
+        )
+        .await?;
+    }
+    Ok(client)
 }
 
 #[tokio::main]
 async fn main() -> Out {
     let hub = std::env::var("WAVVON_SMOKE_HUB").map_err(|_| "set WAVVON_SMOKE_HUB")?;
     let seed = std::env::var("WAVVON_SMOKE_SEED").unwrap_or_else(|_| "5a".repeat(32));
-    let a = Client::connect(
+    let owner = Client::connect(
         &hub,
         Identity::from_seed_hex(&seed)?,
         ConnectOptions::default(),
     )
     .await?;
-    let b = join(&hub, &a).await?;
-    let (a_key, b_key) = (a.public_key(), b.public_key());
+    let a = join(&hub, &owner, true).await?;
+    let b = join(&hub, &owner, false).await?;
+    let (a_key, b_key) = (a.identity().identity_id(), b.identity().identity_id());
 
     let name = format!("voice-smoke-{}", &b_key[..6]);
     let channel = {
         let name = name.clone();
-        a.call(|api| {
-            let name = name.clone();
-            async move {
-                api.create_channel()
-                    .body_map(|x| x.name(name).channel_type("voice".to_string()))
-                    .send()
-                    .await
-            }
-        })
-        .await?;
-        let channels = a
+        owner
+            .call(|api| {
+                let name = name.clone();
+                async move {
+                    api.create_channel()
+                        .body_map(|x| x.name(name).channel_type("voice".to_string()))
+                        .send()
+                        .await
+                }
+            })
+            .await?;
+        let channels = owner
             .call(|api| async move { api.list_channels().send().await })
             .await?
             .into_inner();
