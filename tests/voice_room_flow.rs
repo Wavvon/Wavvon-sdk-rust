@@ -408,7 +408,8 @@ async fn alliance_voice_needs_the_capability_on_both_hubs_before_signing() {
         matches!(&e, Error::UnsupportedByHub(c) if c == "voice.alliance"),
         "{e:?}"
     );
-    assert_eq!(calls(&home).len(), 2);
+    // Only the grant: nothing is published for a room that cannot be joined.
+    assert_eq!(calls(&home), [r#"voice-grant al1 "ch9""#]);
     assert!(owner2.verifies.lock().unwrap().is_empty());
     assert!(owner.verifies.lock().unwrap().is_empty());
 }

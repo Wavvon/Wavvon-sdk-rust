@@ -1156,6 +1156,7 @@ fn handle_event(core: &Arc<Core>, ev: Event) {
             public_key,
             muted,
             deafened,
+            ..
         } if ours(&channel_id) => core.emit(VoiceEvent::SelfState {
             public_key,
             muted,

@@ -85,6 +85,14 @@ fn fixtures() -> Vec<(Value, &'static str)> {
             "DmMemberChanged",
         ),
         (
+            json!({"type":"channel_members_changed","channel_id":CH}),
+            "ChannelMembersChanged",
+        ),
+        (
+            json!({"type":"channel_resync","channel_id":CH}),
+            "ChannelResync",
+        ),
+        (
             json!({"type":"forum_event","channel_id":CH,"event":{"type":"post_created","post_id":"p"}}),
             "ForumEvent",
         ),
@@ -241,6 +249,10 @@ fn fixtures() -> Vec<(Value, &'static str)> {
             "VideoParticipants",
         ),
         (
+            json!({"type":"video_request_in","channel_id":CH,"from_pubkey":PK,"to_pubkey":"b","watch":true}),
+            "VideoRequestIn",
+        ),
+        (
             json!({"type":"video_offer_in","channel_id":CH,"from_pubkey":PK,"to_pubkey":"b","sdp":"s"}),
             "VideoOfferIn",
         ),
@@ -323,7 +335,7 @@ fn every_frame_decodes_to_its_own_variant() {
             "{frame} decoded as {dbg}, wanted {variant}"
         );
     }
-    assert_eq!(types.len(), 73);
+    assert_eq!(types.len(), 76);
 }
 
 #[test]

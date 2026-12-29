@@ -114,6 +114,9 @@ pub struct VoiceParticipantInfo {
     pub muted: bool,
     #[serde(default)]
     pub deafened: bool,
+    /// Whether their camera is on; `None` from a hub that does not say.
+    #[serde(default)]
+    pub camera: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -311,6 +314,12 @@ pub enum Event {
         #[serde(default)]
         removed: Vec<String>,
     },
+    /// Who can read the channel, or how they look, changed.
+    #[serde(rename = "channel_members_changed")]
+    ChannelMembersChanged { channel_id: String },
+    /// Events of an ally's channel were missed: read it again.
+    #[serde(rename = "channel_resync")]
+    ChannelResync { channel_id: String },
     /// A forum post or reply; `event` carries the typed payload as JSON.
     #[serde(rename = "forum_event")]
     ForumEvent { channel_id: String, event: Value },
@@ -417,6 +426,9 @@ pub enum Event {
         public_key: String,
         muted: bool,
         deafened: bool,
+        /// Whether their camera is on; `None` from a hub that does not say.
+        #[serde(default)]
+        camera: Option<bool>,
     },
     #[serde(rename = "voice_roster_update")]
     VoiceRosterUpdate {
@@ -512,6 +524,14 @@ pub enum Event {
     VideoParticipants {
         channel_id: String,
         pubkeys: Vec<String>,
+    },
+    /// Someone opened (or closed) this program's camera.
+    #[serde(rename = "video_request_in")]
+    VideoRequestIn {
+        channel_id: String,
+        from_pubkey: String,
+        to_pubkey: String,
+        watch: bool,
     },
     #[serde(rename = "video_offer_in")]
     VideoOfferIn {
@@ -782,6 +802,12 @@ pub enum ClientMessage {
     VideoEnable { channel_id: String },
     #[serde(rename = "video_disable")]
     VideoDisable { channel_id: String },
+    #[serde(rename = "video_request")]
+    VideoRequest {
+        channel_id: String,
+        to_pubkey: String,
+        watch: bool,
+    },
     #[serde(rename = "video_offer")]
     VideoOffer {
         channel_id: String,
