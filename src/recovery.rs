@@ -1224,6 +1224,20 @@ pub async fn replicate_recovery_totp(
     client.json(Method::POST, &path, &[], None, true).await
 }
 
+/// Takes back an enrolment, confirmed or not, that no policy names: a setup the user dropped. The hub
+/// tells the other home hubs, and refuses while a recovery can still ask for the code.
+pub async fn drop_recovery_totp(client: &Client, identity_id: &str, factor_id: &str) -> Result<()> {
+    let path = format!(
+        "/identity/{}/recovery/totp/{}",
+        encode(identity_id),
+        encode(factor_id)
+    );
+    let resp = client
+        .execute(Method::DELETE, &path, &[], None, true)
+        .await?;
+    crate::client::ok_or_status(resp).await.map(|_| ())
+}
+
 /// A recovery-phrase factor for the policy: the phrase's signing and DH public keys.
 pub fn phrase_factor(factor_id: &str, phrase: &RecoveryPhrase) -> Factor {
     Factor {
