@@ -456,7 +456,7 @@ async fn a_policy_is_published_signed_and_read_back() {
         home_hubs: policy_hubs(std::slice::from_ref(&w.url), &call())
             .await
             .unwrap(),
-        factors: vec![phrase_factor("only", &w.phrases[0])],
+        factors: vec![],
         sequence: None,
         issued_at: None,
     };
@@ -465,7 +465,7 @@ async fn a_policy_is_published_signed_and_read_back() {
         .unwrap_err();
     assert!(
         matches!(e, Error::Request(_)),
-        "a policy one guardian could satisfy is refused before signing: {e:?}"
+        "a policy without guardians is refused before signing: {e:?}"
     );
 }
 
@@ -761,4 +761,28 @@ async fn a_recovery_without_a_policy_or_a_home_hub_does_not_start() {
     .await
     .unwrap_err();
     assert!(matches!(e, Error::Request(_)), "{e:?}");
+}
+
+#[test]
+fn a_policy_warns_about_what_it_allows() {
+    let hub = wavvon_identity::PolicyHub {
+        url: "https://hub.example".into(),
+        hub_pubkey: "ab".repeat(32),
+    };
+    let draft = |factors: Vec<wavvon_identity::Factor>, threshold| PolicyDraft {
+        threshold,
+        wait_seconds: 7 * 86_400,
+        home_hubs: vec![hub.clone()],
+        factors,
+        sequence: None,
+        issued_at: None,
+    };
+    let phrase = |id: &str| phrase_factor(id, &RecoveryPhrase::generate());
+    let admin = wavvon_sdk::recovery::admin_factor("a", &hub.hub_pubkey);
+    let of = |d: &PolicyDraft| wavvon_sdk::recovery::recovery_policy_warnings(d).join("; ");
+
+    assert!(of(&draft(vec![admin], 1)).contains("hub.example could complete"));
+    let lone = of(&draft(vec![phrase("p")], 1));
+    assert!(lone.contains("cancel every recovery") && !lone.contains("alone"));
+    assert!(of(&draft(vec![phrase("p"), phrase("q"), phrase("r")], 2)).is_empty());
 }

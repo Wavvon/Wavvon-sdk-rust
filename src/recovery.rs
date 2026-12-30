@@ -319,6 +319,10 @@ pub struct RecoveryRequestView {
     /// The policy was replaced since: every guardian is needed.
     #[serde(default)]
     pub earlier: bool,
+    /// The master may still cancel it. `None` on a hub without
+    /// `recovery.simple`: use [`RecoveryRequestView::can_be_cancelled`].
+    #[serde(default)]
+    pub cancellable: Option<bool>,
     /// How many guardians this request needs.
     pub threshold: u32,
     pub factor_count: u32,
@@ -336,6 +340,14 @@ pub struct RecoveryRequestView {
     /// Present once the running hub vouched.
     #[serde(default)]
     pub proofs: Option<Vec<FactorProof>>,
+}
+
+impl RecoveryRequestView {
+    /// Whether the master may still cancel this request, on any hub.
+    pub fn can_be_cancelled(&self) -> bool {
+        self.cancellable
+            .unwrap_or(self.state == RequestState::Open && !self.locked && !self.earlier)
+    }
 }
 
 fn req_path(identity_id: &str, request_id: &str) -> String {
@@ -1007,6 +1019,26 @@ pub fn recovery_policy_warnings(draft: &PolicyDraft) -> Vec<String> {
     if draft.wait_seconds < 7 * 86_400 {
         out.push("the waiting period is under a week".to_string());
     }
+    let policy = RecoveryPolicy {
+        identity_id: String::new(),
+        control_seq: 0,
+        sequence: 0,
+        threshold: draft.threshold,
+        wait_seconds: draft.wait_seconds,
+        home_hubs: draft.home_hubs.clone(),
+        factors: draft.factors.clone(),
+        issued_at: 0,
+        signature: String::new(),
+    };
+    if let Some(hub) = policy.hub_alone() {
+        out.push(format!(
+            "whoever runs {} could complete a recovery alone",
+            hub.url
+        ));
+    }
+    if !policy.locks_when_all_proven() {
+        out.push("whoever steals the master device could cancel every recovery".to_string());
+    }
     if draft.threshold as usize == draft.factors.len() {
         out.push("every guardian is needed: losing one loses the recovery".to_string());
     }
@@ -1077,8 +1109,9 @@ pub async fn anchor_recovery_policy(
 
 /// The master signs a policy, puts it into the control chain
 /// ([`anchor_recovery_policy`]) and stores it on every home hub. Every hub
-/// refuses one whose home hubs are not the live home hub list, that a single
-/// home hub could satisfy alone, or with fewer than 2 guardians. For 30 days a
+/// refuses one whose home hubs are not the live home hub list, or with no
+/// guardian; one without the capability `recovery.simple` also refuses a lone
+/// guardian and a policy a single home hub could satisfy. For 30 days a
 /// recovery can still start from the policy this one replaces, with all of its
 /// guardians. Show [`recovery_policy_warnings`] first. The key file changes:
 /// save it on [`Identity::on_change`].
